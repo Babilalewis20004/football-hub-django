@@ -98,6 +98,7 @@ TEMPLATES = [
                 'blog.context_processors.sidebar_data',
                 'blog.context_processors.seo_defaults',
                 'chat.context_processors.unread_chat_count',
+                'assistant.context_processors.assistant_widget',
             ],
         },
     },

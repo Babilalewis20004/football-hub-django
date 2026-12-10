@@ -1,0 +1,68 @@
+{% load static %}
+{# Floating AI assistant. Panel/bubble IDs match chat.css so both widgets share their chrome; base.html renders only one of them. #}
+<link rel="stylesheet" href="{% static 'css/components/chat.css' %}">
+<link rel="stylesheet" href="{% static 'css/components/assistant.css' %}">
+
+<div id="chat-widget" class="assistant-widget"
+     data-mode="{{ assistant_widget_mode }}"
+     data-user-id="{{ user.pk|default:'' }}"
+     data-conversations-url="{% url 'assistant:conversations' %}"
+     data-feedback-url="{% url 'assistant:feedback' 0 %}"
+     data-max-chars="{{ assistant_max_input_chars }}">
+
+    <button id="chat-bubble-btn" type="button" aria-label="Open the Football Hub assistant"
+            aria-controls="chat-panel" aria-expanded="false">
+        <i class="bi bi-stars" aria-hidden="true"></i>
+    </button>
+
+    <div id="chat-panel" class="d-none" role="dialog" aria-labelledby="assistant-title">
+
+        <div id="chat-panel-header">
+            <div>
+                <strong id="assistant-title">Football Hub Assistant</strong>
+                <div class="small text-muted">Ask about matches, players or our articles</div>
+            </div>
+            <div class="d-flex align-items-center gap-2">
+                {% if assistant_widget_mode == "assistant" %}
+                    <button id="assistant-new-btn" type="button" class="btn btn-sm btn-outline-light">New chat</button>
+                {% endif %}
+                <button id="chat-close-btn" type="button" aria-label="Close the assistant">&times;</button>
+            </div>
+        </div>
+
+        {% if assistant_widget_mode == "login" %}
+            <div id="assistant-login-cta">
+                <p class="small mb-3">Log in to ask our assistant about matches, players and Football Hub articles. It can also use your saved posts and favourite team.</p>
+                <a class="btn btn-sm btn-success w-100" href="{% url 'login' %}?next={{ request.get_full_path|urlencode }}">Log in</a>
+            </div>
+        {% else %}
+            <div id="assistant-empty">
+                <p class="small mb-2">Hi{% if user.first_name %} {{ user.first_name }}{% endif %}! I answer football questions and point you to our articles. Try:</p>
+                <div class="assistant-suggestions">
+                    <button type="button" class="assistant-suggestion" data-prompt="What's the latest news about my favourite team?">Latest on my team</button>
+                    <button type="button" class="assistant-suggestion" data-prompt="Summarise the articles I've saved.">Summarise my saved articles</button>
+                    <button type="button" class="assistant-suggestion" data-prompt="Explain the offside rule in simple terms.">Explain the offside rule</button>
+                </div>
+            </div>
+
+            <div id="chat-messages" class="d-none" role="log" aria-live="polite" aria-label="Conversation"></div>
+
+            <div id="assistant-notice" class="d-none" role="alert"></div>
+
+            <form id="chat-message-form" class="assistant-form" novalidate>
+                <label for="assistant-input" class="visually-hidden">Ask the assistant</label>
+                <textarea id="assistant-input" rows="1" maxlength="{{ assistant_max_input_chars }}"
+                          placeholder="Ask a football question…" autocomplete="off"></textarea>
+                <button type="submit" id="assistant-send-btn" aria-label="Send">
+                    <i class="bi bi-send-fill" aria-hidden="true"></i>
+                </button>
+                <button type="button" id="assistant-stop-btn" class="d-none" aria-label="Stop the reply">
+                    <i class="bi bi-stop-fill" aria-hidden="true"></i>
+                </button>
+            </form>
+            <p class="assistant-disclaimer">AI answers can be wrong. Check the linked articles.</p>
+        {% endif %}
+    </div>
+</div>
+
+<script src="{% static 'js/assistant_widget.js' %}" defer></script>

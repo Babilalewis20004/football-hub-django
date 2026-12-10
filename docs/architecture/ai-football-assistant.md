@@ -1,8 +1,8 @@
 # Football Hub — AI Football Assistant: Architecture & Migration Plan
 
 > **ADR status:** Accepted, 2026-12-10.
-> **Progress:** Phases 0 (Foundations), 1 (Knowledge base) and 2 (Agent + streaming API) implemented; Phases 3–6 pending.
-> The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`) and has no UI until Phase 3.
+> **Progress:** Phases 0 (Foundations), 1 (Knowledge base), 2 (Agent + streaming API) and 3 (Frontend) implemented; Phases 4–6 pending.
+> The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Everyone it isn't rolled out to keeps the human live chat.
 
 ### Phase 0: implementation notes
 
@@ -70,6 +70,37 @@ The agent, guardrails, memory and the streaming JSON/SSE API live under `/assist
 - **Memory:** the history is built from completed user/assistant turns, newest first, within about 4,000 tokens. Tool output is never replayed. When older turns fall outside that window, an RQ job (`summarize_conversation_job`) folds them into `Conversation.summary`, which is sent to the model as `<conversation_summary>`. `summarized_through_id` only ever moves forward.
 - **Config checks:** `assistant.E003` fails startup if `ASSISTANT_ENABLED` is set without an `ASSISTANT_MODEL` in `"provider:model"` form. `ASSISTANT_FALLBACK_MODEL` wraps the main model in PydanticAI's `FallbackModel`.
 - **Tests:** 76 offline tests using `FunctionModel`. They cover event order, persistence, cancellation, tool scoping across users, 401, 404 and CSRF responses, rate and budget limits, the canary, sanitization and summaries.
+
+### Phase 3: implementation notes
+
+The floating widget is the assistant for everyone the rollout covers. Everyone else gets the legacy human live chat, which is unchanged.
+
+- **Which widget renders:** `assistant.context_processors.assistant_widget` sets `assistant_widget_mode`, and `base.html` includes one widget accordingly:
+
+  | Situation | Widget |
+  |---|---|
+  | `ASSISTANT_ENABLED=False` | legacy human chat |
+  | Logged in and allowed by the rollout gate | assistant |
+  | Logged in, staff-only rollout, not staff | legacy human chat |
+  | Anonymous, staff-only rollout | legacy human chat |
+  | Anonymous, full rollout | assistant panel with a "Log in" prompt only |
+
+  Any other value, for example on a page rendered without the context processor, falls back to the legacy widget. **Rolling back is `ASSISTANT_ENABLED=False`.** The support inbox and room pages still render no widget.
+- **The plan changed here: the legacy widget was not refactored.** `chat_widget.html`/`.js` stay as they are, because they are the rollback path and still serve users the rollout doesn't reach. The anonymous human-chat path goes in Phase 4 and the old files in Phase 6. The new widget lives in `templates/components/assistant_widget.html`, `static/js/assistant_widget.js` and `static/css/components/assistant.css`. It reuses the bubble and panel IDs from `chat.css` for the shared chrome, and only one widget is ever on a page.
+- **Transport:** `fetch` POST plus a `ReadableStream` parser for the `event:`/`data:` frames. `EventSource` can't POST or send `X-CSRFToken`. Stop calls `AbortController.abort()`, and the server saves the partial reply as `cancelled`.
+- **XSS:** the question and the streamed deltas are set with `textContent` only. The single `innerHTML` assignment is the server's nh3-sanitized `done.html` (or `html` from history). Citation chips accept only site-relative URLs and are built as DOM nodes. A link the sanitizer stripped of its `href` is styled as plain text.
+- **UX:**
+  - suggested prompts;
+  - a tool status ("Reading the article…") with animated dots, which are static when reduced motion is requested;
+  - Enter sends and Shift+Enter adds a new line;
+  - thumbs up/down, saved and restored with the history;
+  - "New chat";
+  - Escape closes the panel;
+  - the input is capped at `ASSISTANT_MAX_INPUT_CHARS`;
+  - a refused question (429, budget, validation) disappears from the thread and goes back into the input, and the notice shows the server's message with the exact wait taken from `Retry-After`.
+- **Conversation persistence:** the current conversation's id is kept in `localStorage`, under a key that includes the user id so a shared browser never shows one account another's thread. A stored id that now returns 404 is forgotten, and a new conversation is started. Escalated conversations are shown read-only, ready for Phase 4.
+- **Verified in a browser:** Microsoft Edge driven by Playwright, against Daphne with a scripted model. 26 checks passed, covering streaming, tool status, sanitization (no `<img>`, `javascript:` stripped), citations, feedback, history after reload, Stop, 429, New chat, Escape, the anonymous prompt, light mode, phone width, and no JS errors or CSP report-only violations.
+- **Known, older issue:** the cookie-consent banner covers the floating bubble until it is dismissed. The legacy widget has the same problem.
 
 ## Context
 

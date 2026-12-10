@@ -122,9 +122,13 @@
     <!-- FOOTER -->
     {% include "components/footer.html" %}
 
-    <!-- LIVE CHAT -->
+    <!-- AI ASSISTANT / LIVE CHAT (assistant.context_processors.assistant_widget picks one) -->
     {% if request.resolver_match.url_name != "support_inbox" and request.resolver_match.url_name != "support_chat_room" %}
-        {% include "components/chat_widget.html" %}
+        {% if assistant_widget_mode == "assistant" or assistant_widget_mode == "login" %}
+            {% include "components/assistant_widget.html" %}
+        {% else %}
+            {% include "components/chat_widget.html" %}
+        {% endif %}
     {% endif %}
 
     <!-- COOKIE CONSENT -->
