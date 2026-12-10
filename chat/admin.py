@@ -14,7 +14,8 @@ class ChatMessageInline(admin.TabularInline):
 class ChatSessionAdmin(admin.ModelAdmin):
     list_display = ('id', 'visitor_name', 'agent', 'status', 'created_at', 'updated_at')
     list_filter = ('status',)
-    search_fields = ('visitor_name', 'session_key')
+    search_fields = ('visitor_name', 'visitor__username')
+    raw_id_fields = ('visitor', 'agent', 'conversation')
     inlines = [ChatMessageInline]
 
 

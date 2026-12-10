@@ -39,6 +39,38 @@
     border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
+#support-room-transcript {
+    margin-bottom: 12px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px dashed rgba(102, 252, 241, 0.35);
+    background: rgba(102, 252, 241, 0.04);
+}
+
+#support-room-transcript summary {
+    cursor: pointer;
+    font-size: 0.85rem;
+    opacity: 0.8;
+}
+
+.support-transcript-messages {
+    max-height: 30vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.support-transcript-messages .chat-message {
+    opacity: 0.85;
+}
+
+body.light-mode #support-room-transcript {
+    border-color: rgba(0, 99, 177, 0.35);
+    background: rgba(0, 99, 177, 0.03);
+}
+
 body.light-mode .support-session-row {
     background: #fff;
     color: #1a1a1a;

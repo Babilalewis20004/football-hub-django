@@ -88,9 +88,9 @@ Flat, field-by-field reference across all project-defined models. For type/const
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `visitor` | FK(CustomUser) | `None` | Set only if the visitor was logged in when the chat started |
-| `visitor_name` | CharField | — | Display name shown to staff; either the account's name or a free-text name entered anonymously |
-| `session_key` | CharField | — | Django session key, used to let an anonymous visitor reconnect after a page reload |
+| `visitor` | FK(CustomUser) | `None` | The logged-in reader whose assistant conversation was handed off; null only after account deletion or for chats from the retired anonymous widget |
+| `visitor_name` | CharField | — | Display name shown to staff (the account's full name or username) |
+| `conversation` | FK(assistant.Conversation) | `None` | The assistant conversation this chat continues; its transcript is shown to staff |
 | `agent` | FK(CustomUser) | `None` | Assigned to the first staff member (`admin`/`editor`) who opens the `ChatConsumer` WebSocket for this session |
 | `status` | CharField | `open` | `open` or `closed` |
 | `created_at` | DateTimeField | now | |

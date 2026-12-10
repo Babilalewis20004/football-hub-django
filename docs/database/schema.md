@@ -115,9 +115,9 @@ No `Meta` class — default ordering (insertion order / PK order).
 | Field | Type | Constraints | Notes |
 |---|---|---|---|
 | `id` | BigAutoField | PK | |
-| `visitor_id` | FK → `CustomUser` | on_delete=SET_NULL, null, blank | related_name `chat_sessions`; null for anonymous visitors |
-| `visitor_name` | CharField(100) | | Display name, always set even for anonymous visitors |
-| `session_key` | CharField(40) | db_index | Django session key, used to reconnect anonymous visitors across page reloads |
+| `visitor_id` | FK → `CustomUser` | on_delete=SET_NULL, null, blank | related_name `chat_sessions`. Always set when a chat is opened, because chats come only from assistant handoffs by logged-in users. Null after the user deletes their account, or for chats from the retired anonymous widget. |
+| `visitor_name` | CharField(100) | | Display name, kept so the inbox stays readable if the user is deleted |
+| `conversation_id` | FK → `assistant.Conversation` (UUID) | on_delete=SET_NULL, null, blank | related_name `handoffs`. The assistant conversation that was handed to staff; the support room shows its transcript. |
 | `agent_id` | FK → `CustomUser` | on_delete=SET_NULL, null, blank | related_name `assigned_chats` — set to the first staff member who opens the session |
 | `status` | CharField(10) | choices: `open`, `closed`; default `open`, db_index | |
 | `created_at` | DateTimeField | auto_now_add | |

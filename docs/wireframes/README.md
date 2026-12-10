@@ -42,7 +42,7 @@ These wireframes describe the **actual rendered templates** in `templates/`, cro
 | [search.md](search.md) | `blog/search_results.html` | `/search/?q=` |
 | [profile.md](profile.md) | `users/profile.html` | `/users/profile/` |
 | [comments.md](comments.md) | (embedded in `post_detail.html`, no standalone page) | n/a — comment form is part of post detail |
-| [live-chat.md](live-chat.md) | `components/chat_widget.html` | Global widget, backed by `/chat/start/`, `/chat/<id>/messages/`, `/chat/<id>/close/`, `ws/chat/<id>/` |
+| [live-chat.md](live-chat.md) | `components/assistant_widget.html` | Global AI assistant widget, backed by `/assistant/…`; after a handoff to staff also `/chat/<id>/messages/` and `ws/chat/<id>/` |
 | [support-inbox.md](support-inbox.md) | `chat/support_inbox.html`, `chat/support_room.html` | `/chat/support/`, `/chat/support/<id>/` |
 | [notifications.md](notifications.md) | (embedded in `author_dashboard.html`/`editor_dashboard.html`) | n/a — no standalone notifications page |
 | [2fa.md](2fa.md) | `users/two_factor_setup.html`, `two_factor_verify.html`, `two_factor_recovery_codes.html` | `/users/2fa/setup/`, `/users/2fa/verify/`, `/users/2fa/recovery-codes/regenerate/` |

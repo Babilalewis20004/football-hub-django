@@ -32,7 +32,7 @@
 
 Each row is an `<a>` to `support_chat_room` for that session's ID. Only `status='open'` sessions are listed (`chat.views.support_inbox`, `.select_related('agent', 'visitor').prefetch_related('messages')`).
 
-**Real-time behavior:** `support_inbox.js` opens `ws/chat/support/` and handles three event types without a page reload: `session.started` (prepend new row), `chat.notify` (bump an existing row to top + brief highlight), `session.closed` (remove the row).
+**Real-time behavior:** `support_inbox.js` opens `ws/chat/support/` and handles three event types without a page reload: `handoff.requested` (prepend a new row with a "From the assistant" badge and the reader's reason, built with `textContent`), `chat.notify` (bump an existing row to top + brief highlight), `session.closed` (remove the row).
 
 ## Support Chat Room
 

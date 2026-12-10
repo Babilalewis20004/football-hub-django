@@ -38,7 +38,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        # pgvector build of Postgres 16 (same image as docker-compose.yml)
+        # so assistant migrations that CREATE EXTENSION vector run in CI.
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_DB: football_hub_ci
           POSTGRES_USER: football_hub_ci
@@ -473,7 +475,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16  # see the test job above
         env:
           POSTGRES_DB: football_hub_ci
           POSTGRES_USER: football_hub_ci

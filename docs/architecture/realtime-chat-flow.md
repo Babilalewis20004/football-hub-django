@@ -1,101 +1,113 @@
 # Real-Time Chat Architecture
 
-Built entirely on **Django Channels** over ASGI. There is no polling fallback — the widget, support inbox, and support room all depend on a live WebSocket connection. Traced from `config/asgi.py`, `chat/routing.py`, `chat/consumers.py`, `chat/views.py`, `chat/services.py`, `chat/permissions.py`, and the three chat-related JS files.
+Readers talk to the **AI Football Assistant** over plain HTTP streaming (`/assistant/…`, see [ai-football-assistant.md](ai-football-assistant.md)). When a conversation needs a person, it is **handed off** to the support team. From then on the reader and staff talk in real time over **Django Channels** WebSockets, and that live part is what this page covers.
+
+A live chat can only start through a handoff. The anonymous "live chat" widget (`chat_widget.js`, `POST /chat/start/`) was retired in assistant Phase 6. Every chat visitor is now a logged-in user.
+
+There is no polling fallback: the widget's human mode, the support inbox and the support room all need a live WebSocket.
+
+Sources: `config/asgi.py`, `chat/routing.py`, `chat/consumers.py`, `chat/views.py`, `chat/services.py`, `chat/permissions.py`, `assistant/views.py`, `assistant/agent.py`, and the JS clients listed below.
 
 ## Components
 
 | Component | File | Role |
 |---|---|---|
-| ASGI entrypoint | `config/asgi.py` | Routes `websocket` scope to `AllowedHostsOriginValidator(AuthMiddlewareStack(URLRouter(chat.routing.websocket_urlpatterns)))` — origin-checked, session/auth-aware |
+| ASGI entrypoint | `config/asgi.py` | Routes the `websocket` scope to `AllowedHostsOriginValidator(AuthMiddlewareStack(URLRouter(chat.routing.websocket_urlpatterns)))`, which checks the origin and knows the session and user. |
 | WebSocket routes | `chat/routing.py` | `ws/chat/support/` → `SupportInboxConsumer`; `ws/chat/<session_id>/` → `ChatConsumer` |
-| Visitor-facing HTTP endpoints | `chat/views.py` | `start_chat` (creates/reuses a `ChatSession`), `chat_messages` (history, GET), `close_chat` (POST) |
-| Staff-facing HTTP endpoints | `chat/views.py` | `support_inbox` (list of open sessions), `support_chat_room` (one session's transcript + reply form) |
-| `ChatConsumer` | `chat/consumers.py` | One instance per connection to a specific `ChatSession`'s room group (`chat_<id>`); shared code path for visitor and staff |
-| `SupportInboxConsumer` | `chat/consumers.py` | One instance per connected staff member, joined to the shared `support_agents` group; pushes new-session/new-message/unread-count events |
-| Channel layer | `config/settings.py: CHANNEL_LAYERS` | `InMemoryChannelLayer` (dev default) or `channels_redis.core.RedisChannelLayer` (if `REDIS_URL` set) |
-| Persistence | `chat/models.py` | `ChatSession`, `ChatMessage` — every message is written to PostgreSQL before being broadcast |
-| `ChatSession` model | | Ties an anonymous visitor to their browser session via `session_key` so a page reload doesn't lose the chat |
-| Client — widget | `static/js/chat_widget.js` | Visitor-facing chat bubble, used on every page except the two staff chat pages |
-| Client — support inbox | `static/js/support_inbox.js` | Live-updating list on `chat/support_inbox.html` |
-| Client — support room | `static/js/support_room.js` | Live message stream on `chat/support_room.html` |
-| Client — badge | `static/js/support_notifications.js` | Unread-count badge in the navbar (`masthead.html`), shown only to `admin`/`editor` roles |
+| Handoff service | `chat/services.py` | `create_handoff(conversation, reason=…)` locks the conversation and either returns the open chat or creates a `ChatSession` with the reason as its first message. It marks the conversation `escalated` and, after commit, sends `handoff.requested` plus `unread.count` to the support group. `release_handoff(session)` puts the conversation back to `active` when the chat closes. |
+| Ways into a handoff | `assistant/views.py`, `assistant/agent.py` | The widget's **Talk to a person** button calls `POST /assistant/conversations/<uuid>/handoff/`. The agent's `request_human_handoff(reason)` tool is the other route. Both call `create_handoff`. |
+| Visitor HTTP endpoints | `chat/views.py` | `chat_messages` returns a chat's history (GET). `close_chat` closes it (POST). Both allow only support staff or the chat's own logged-in visitor. |
+| Staff HTTP endpoints | `chat/views.py` | `support_inbox` lists open chats. `support_chat_room` shows one chat's messages plus the **assistant transcript** from before the handoff, rendered as escaped text. |
+| `ChatConsumer` | `chat/consumers.py` | One room group per chat (`chat_<id>`), used by both the visitor's widget and staff. |
+| `SupportInboxConsumer` | `chat/consumers.py` | One per connected staff member, in the shared `support_agents` group. It pushes `handoff.requested`, `chat.notify`, `session.closed` and `unread.count`. |
+| Channel layer | `config/settings.py: CHANNEL_LAYERS` | `InMemoryChannelLayer` (dev default), or `channels_redis.core.RedisChannelLayer` when `REDIS_URL` is set |
+| Persistence | `chat/models.py` | `ChatSession` (`visitor`, `conversation` → `assistant.Conversation`, `agent`, `status`) and `ChatMessage`. Every message is written to PostgreSQL before it is broadcast. |
+| Client: assistant widget | `static/js/assistant_widget.js` | After a handoff the same panel switches to human mode: it loads history over HTTP, joins the chat socket, reconnects with backoff, keeps an unread badge, and returns to the assistant when staff close the chat. |
+| Client: support inbox | `static/js/support_inbox.js` | Live list on `chat/support_inbox.html`. Rows are built with `textContent`. |
+| Client: support room | `static/js/support_room.js` | Live message stream on `chat/support_room.html` |
+| Client: badge | `static/js/support_notifications.js` | Unread count in the navbar (`masthead.html`), shown only to `admin`/`editor` roles |
 
-## Sequence diagram — visitor message reaching a support agent
+## Sequence diagram: handoff and the first messages
 
 ```mermaid
 sequenceDiagram
-    participant Visitor as Visitor (browser)
-    participant Widget as chat_widget.js
-    participant HTTP as Django (chat.views)
+    participant Reader as Reader (browser)
+    participant Widget as assistant_widget.js
+    participant API as Django (assistant.views / agent)
+    participant Service as chat.services.create_handoff
     participant Consumer as ChatConsumer
     participant Layer as Channel layer<br/>(InMemory or Redis)
     participant InboxConsumer as SupportInboxConsumer
     participant Agent as Support agent (browser)
 
-    Visitor->>Widget: Opens chat, enters name + first message
-    Widget->>HTTP: POST /chat/start/ {name}
-    HTTP->>HTTP: Reuse open ChatSession (by user or session_key)<br/>or create a new one
-    HTTP-->>Widget: {session_id, visitor_name, status}
-    HTTP->>Layer: group_send("support_agents", type=session.started)
-    Layer->>InboxConsumer: session.started event (if agent connected)
-    InboxConsumer-->>Agent: New session row prepended to inbox
+    alt "Talk to a person" button
+        Widget->>API: POST /assistant/conversations/<uuid>/handoff/ {reason}
+    else the agent decides the reader needs staff
+        Widget->>API: POST …/messages/ (streamed turn)
+        API->>API: request_human_handoff(reason) tool
+    end
+    API->>Service: create_handoff(conversation, reason)
+    Service->>Service: Lock conversation; reuse open chat or create ChatSession<br/>+ first ChatMessage (reason); status = escalated
+    Service->>Layer: on commit: group_send("support_agents", handoff.requested)
+    Layer->>InboxConsumer: handoff.requested
+    InboxConsumer-->>Agent: New row "From the assistant" prepended to inbox
+    API-->>Widget: 201 {handoff} or SSE "handoff" event
 
-    Widget->>Consumer: WebSocket connect ws/chat/<session_id>/
-    Consumer->>Consumer: Verify ownership (user id or session_key)
-    Consumer->>Layer: group_add("chat_<session_id>", channel)
+    Widget->>API: GET /chat/<id>/messages/ (history)
+    Widget->>Consumer: WebSocket connect ws/chat/<id>/
+    Consumer->>Consumer: Allow staff or session.visitor == user
+    Consumer->>Layer: group_add("chat_<id>", channel)
 
-    Visitor->>Widget: Types and sends a message
+    Agent->>API: Opens support_chat_room(<id>)
+    API-->>Agent: Chat + assistant transcript; unread marked read
+    Agent->>Consumer: WebSocket connect ws/chat/<id>/ (agent assigned if none)
+
+    Reader->>Widget: Types a message
     Widget->>Consumer: WS send {message}
-    Consumer->>Consumer: Save ChatMessage (PostgreSQL)<br/>Update ChatSession.updated_at
-    Consumer->>Layer: group_send("chat_<session_id>", chat.message)
-    Consumer->>Layer: group_send("support_agents", chat.notify)
-    Layer->>InboxConsumer: chat.notify event
-    InboxConsumer-->>Agent: Row bumped to top + highlighted
-    Consumer->>Layer: group_send("support_agents", unread.count)
-    Layer-->>Agent: Badge count updated (support_notifications.js)
-
-    Agent->>HTTP: Opens support_chat_room (session_id)
-    HTTP->>HTTP: Marks unread visitor messages as read<br/>Notifies support_agents of new unread count
-    Agent->>Consumer: WebSocket connect ws/chat/<session_id>/
-    Consumer->>Layer: group_add("chat_<session_id>", channel)<br/>(agent assigned if session.agent was null)
-
-    Agent->>Consumer: Sends a reply
-    Consumer->>Consumer: Save ChatMessage (is_staff_message=True)
-    Consumer->>Layer: group_send("chat_<session_id>", chat.message)
-    Layer-->>Widget: Message delivered to visitor in real time
+    Consumer->>Consumer: Save ChatMessage (sender = user)
+    Consumer->>Layer: group_send("chat_<id>", chat.message)
+    Consumer->>Layer: group_send("support_agents", chat.notify + unread.count)
+    Agent->>Consumer: Sends a reply (is_staff_message=True)
+    Layer-->>Widget: Delivered in real time ("Football Hub team")
 ```
 
-## Sequence diagram — closing a chat
+## Sequence diagram: closing a chat
 
 ```mermaid
 sequenceDiagram
-    participant Agent as Agent or Visitor
+    participant Agent as Support agent
     participant HTTP as Django (chat.views.close_chat)
     participant Layer as Channel layer
     participant Room as ChatConsumer (both parties)
     participant Inbox as SupportInboxConsumer (all staff)
 
     Agent->>HTTP: POST /chat/<id>/close/
-    HTTP->>HTTP: ChatSession.status = "closed"
+    HTTP->>HTTP: ChatSession.status = "closed"<br/>release_handoff: conversation back to "active"
     HTTP->>Layer: group_send("chat_<id>", system message "This chat has been closed.")
-    Layer-->>Room: Delivered to both visitor and agent widgets
-    HTTP->>Layer: group_send("support_agents", type=session.closed)
-    Layer-->>Inbox: Row removed from the open-sessions list
-    HTTP->>Layer: group_send("support_agents", type=unread.count, recalculated)
-    Layer-->>Inbox: Badge updated
+    Layer-->>Room: Widget shows it and returns to the assistant
+    HTTP->>Layer: group_send("support_agents", session.closed)
+    Layer-->>Inbox: Row removed from the open-chats list
+    HTTP->>Layer: group_send("support_agents", unread.count)
 ```
 
-## Access control on WebSocket connections
+## Access control
 
-- `ChatConsumer.connect()`: closes the socket immediately if the `ChatSession` doesn't exist. For non-staff connections, it further requires that either the authenticated user's ID matches `session.visitor_id`, or the browser's session key matches `session.session_key` — this is how an anonymous visitor's own chat stays private from other anonymous visitors.
-- `SupportInboxConsumer.connect()`: closes immediately unless `chat.permissions.is_support_agent(user)` is true (`user.role in ('admin', 'editor')`).
-- Both consumers rely on `AuthMiddlewareStack` (in `config/asgi.py`) to populate `self.scope['user']` and `self.scope['session']` from the same session cookie used by regular HTTP requests — no separate WebSocket authentication scheme exists.
-- `AllowedHostsOriginValidator` (also in `config/asgi.py`) rejects WebSocket connections whose `Origin` header doesn't match `ALLOWED_HOSTS`.
+- **`ChatConsumer.connect()`:**
+  - closes the socket if the chat doesn't exist;
+  - otherwise accepts only support staff, or an authenticated user whose id equals `session.visitor_id`.
+- **`ChatConsumer.receive()`:** drops a socket whose user is no longer authenticated. The sender name always comes from the server-side user and never from client data.
+- **`SupportInboxConsumer.connect()`:** closes unless `chat.permissions.is_support_agent(user)` is true (`user.role in ('admin', 'editor')`).
+- **Both consumers** rely on `AuthMiddlewareStack` to fill `scope['user']` from the same session cookie that HTTP requests use. `AllowedHostsOriginValidator` rejects foreign `Origin` headers.
+- **Middleware gap:** WebSocket consumers **bypass Django's HTTP middleware**: 2FA enforcement, the inactivity timeout and CSRF. That is one reason the assistant itself runs over HTTP streaming. The socket only carries the human chat, and its access check is an ownership check.
 
-## A structural note (not a bug, but worth documenting for architecture accuracy)
+## A structural note
 
-On `chat/support_inbox.html`, a signed-in `admin`/`editor` viewer has **two independent WebSocket connections open to the same `ws/chat/support/` endpoint simultaneously**: one from `support_notifications.js` (loaded in `masthead.html`, included on every page including the inbox) and one from `support_inbox.js` (loaded specifically by the inbox template). Both are legitimate, independently-authorized connections to the same consumer/group — this doubles the `SupportInboxConsumer` instances (and thus channel-layer group membership) for that one browser tab, though it doesn't cause incorrect behavior since both simply render the same broadcast events.
+On `chat/support_inbox.html`, a signed-in `admin`/`editor` has **two WebSocket connections** to `ws/chat/support/` at the same time:
+- one from `support_notifications.js`, which is in the masthead on every page;
+- one from `support_inbox.js`.
 
-## Why Redis matters here specifically
+That doubles the group membership for that tab but doesn't change behaviour.
 
-`InMemoryChannelLayer` only delivers `group_send()` calls to consumers connected to the **same process**. A `ChatConsumer` and a `SupportInboxConsumer` both need to receive the same `group_send()` call for the flows above to work — if a production deployment runs multiple ASGI worker processes without Redis, a visitor's message could land in a `ChatConsumer` on worker A while the assigned agent's `SupportInboxConsumer`/`ChatConsumer` is connected to worker B, and the broadcast would never cross that boundary. See [deployment-architecture.md](deployment-architecture.md).
+## Why Redis matters here
+
+`InMemoryChannelLayer` only delivers `group_send()` to consumers in the **same process**. The handoff service, `close_chat`, a visitor's `ChatConsumer` and staff's `SupportInboxConsumer` may each run in different ASGI worker processes. Without Redis, a broadcast would never cross from one process to another. Any deployment with more than one Daphne process needs `REDIS_URL`. The assistant's load-test guidance recommends several processes (see [ai-football-assistant.md](ai-football-assistant.md), Phase 5), and [deployment-architecture.md](deployment-architecture.md) covers the setup.

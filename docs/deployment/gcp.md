@@ -1093,17 +1093,17 @@ Verify the full stack end-to-end after any deployment, in this order:
    handle (see [§6](#6-redis--memorystore)). If it only works when both
    sessions happen to land on the same instance, Redis isn't actually
    wired up — recheck `REDIS_URL` and the VPC connector.
-7. **Reconnect behavior — a known client-side limitation, not a
-   deployment bug:** `static/js/chat_widget.js` does **not** implement
-   automatic WebSocket reconnection — a dropped connection (instance
-   recycling, hitting Cloud Run's request `--timeout` ceiling from
-   [§7](#7-application-server), a network blip) requires the user to
-   reload the page to reconnect. This is true locally too; it is not
-   something this cloud deployment introduces or is expected to fix.
-   Don't mistake "chat stops working until I refresh" for a broken
-   deployment — confirm first whether a fresh page load restores it, and
-   whether it correlates with the `--timeout` value if it happens on a
-   predictable schedule.
+7. **Reconnect behavior:** after a handoff, `static/js/assistant_widget.js`
+   reconnects a dropped support-chat WebSocket (instance recycling,
+   hitting Cloud Run's request `--timeout` ceiling from
+   [§7](#7-application-server), a network blip) with exponential backoff,
+   up to 5 attempts (~1 minute), then asks the reader to reload. Drops on
+   a predictable schedule that match the `--timeout` value are expected
+   and should heal on their own; repeated "Lost the connection to the
+   support chat" notices point at the deployment (VPC connector,
+   `REDIS_URL`). The assistant's own answers use plain HTTP streaming,
+   which `--timeout` also caps: keep it above the 120 s that the nginx
+   `/assistant/` location allows a reply.
 
 ## 17. Production Security Checklist
 

@@ -6,16 +6,15 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 
 from .models import ChatSession, ChatMessage
 from .permissions import is_support_agent
-from .services import get_unread_count
+from .services import SUPPORT_GROUP, get_unread_count
 
 logger = logging.getLogger('chat')
 
-SUPPORT_GROUP = 'support_agents'
-
 
 class ChatConsumer(AsyncWebsocketConsumer):
-    """One room per ChatSession, shared by the visitor widget and the
-    staff support room."""
+    """One room per ChatSession, shared by the assistant widget (after a
+    handoff) and the staff support room. Only support staff and the
+    logged-in visitor the chat belongs to may join."""
 
     async def connect(self):
         self.session_id = self.scope['url_route']['kwargs']['session_id']
@@ -29,15 +28,9 @@ class ChatConsumer(AsyncWebsocketConsumer):
         user = self.scope['user']
         staff = is_support_agent(user)
 
-        if not staff:
-            browser_session_key = self.scope['session'].session_key
-            owns_session = (
-                (user.is_authenticated and session.visitor_id == user.id)
-                or (browser_session_key and session.session_key == browser_session_key)
-            )
-            if not owns_session:
-                await self.close()
-                return
+        if not staff and not (user.is_authenticated and session.visitor_id == user.id):
+            await self.close()
+            return
 
         if staff and session.agent_id is None:
             await self._assign_agent(session, user)
@@ -60,13 +53,15 @@ class ChatConsumer(AsyncWebsocketConsumer):
             return
 
         user = self.scope['user']
+        if not user.is_authenticated:  # e.g. logged out in another tab
+            await self.close()
+            return
         staff = is_support_agent(user)
-        sender_name = user.username if user.is_authenticated else (data.get('sender_name') or 'Visitor')
 
         message = await self._save_message(
             session_id=self.session_id,
-            sender=user if user.is_authenticated else None,
-            sender_name=sender_name,
+            sender=user,
+            sender_name=user.username,
             is_staff_message=staff,
             body=body,
         )
@@ -128,7 +123,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
 
 class SupportInboxConsumer(AsyncWebsocketConsumer):
-    """Live feed for the staff support inbox: new sessions and new
+    """Live feed for the staff support inbox: new handoffs and new
     messages across every open chat, so agents don't have to poll."""
 
     async def connect(self):
@@ -149,10 +144,10 @@ class SupportInboxConsumer(AsyncWebsocketConsumer):
     async def chat_notify(self, event):
         await self.send(text_data=json.dumps(event))
 
-    async def session_started(self, event):
+    async def session_closed(self, event):
         await self.send(text_data=json.dumps(event))
 
-    async def session_closed(self, event):
+    async def handoff_requested(self, event):
         await self.send(text_data=json.dumps(event))
 
     async def unread_count(self, event):
