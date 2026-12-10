@@ -1,7 +1,7 @@
 # Football Hub — AI Football Assistant: Architecture & Migration Plan
 
 > **ADR status:** Accepted, 2026-12-10.
-> **Progress:** Phases 0 (Foundations), 1 (Knowledge base), 2 (Agent + streaming API) and 3 (Frontend) implemented; Phases 4–6 pending.
+> **Progress:** Phases 0 (Foundations), 1 (Knowledge base), 2 (Agent + streaming API), 3 (Frontend) and 4 (Human escalation) implemented; Phases 5–6 pending.
 > The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Everyone it isn't rolled out to keeps the human live chat.
 
 ### Phase 0: implementation notes
@@ -101,6 +101,43 @@ The floating widget is the assistant for everyone the rollout covers. Everyone e
 - **Conversation persistence:** the current conversation's id is kept in `localStorage`, under a key that includes the user id so a shared browser never shows one account another's thread. A stored id that now returns 404 is forgotten, and a new conversation is started. Escalated conversations are shown read-only, ready for Phase 4.
 - **Verified in a browser:** Microsoft Edge driven by Playwright, against Daphne with a scripted model. 26 checks passed, covering streaming, tool status, sanitization (no `<img>`, `javascript:` stripped), citations, feedback, history after reload, Stop, 429, New chat, Escape, the anonymous prompt, light mode, phone width, and no JS errors or CSP report-only violations.
 - **Known, older issue:** the cookie-consent banner covers the floating bubble until it is dismissed. The legacy widget has the same problem.
+
+### Phase 4: implementation notes
+
+An assistant conversation can be handed to the human support team. The visitor keeps the same panel, and staff answer from the existing inbox.
+
+- **Data:**
+  - `chat.ChatSession.conversation` is a nullable FK to `assistant.Conversation` (`SET_NULL`, `related_name='handoffs'`). The FK sits on the chat side, the reverse of the `escalated_session` field the plan described, so one conversation can be escalated, released and escalated again.
+  - `ChatSession.session_key` is now nullable, because handoff sessions belong to a logged-in user rather than a browser.
+  - The migration is `chat.0002_assistant_handoff`.
+- **`chat.services.create_handoff(conversation, reason)`:**
+  1. Locks the conversation row.
+  2. Returns the open handoff if one exists, so the call is idempotent.
+  3. Otherwise creates the `ChatSession` and stores the visitor's reason as its first message. The reason is whitespace-collapsed, capped at 500 characters, and defaults to "I'd like to talk to a person, please."
+  4. Marks the conversation `escalated`.
+  5. After commit, sends `handoff.requested` and an updated unread count to the support group.
+- **`release_handoff`:** when a handoff chat is closed, `close_chat` calls it, and the conversation goes back to `active` so the visitor can carry on with the assistant.
+- **Two ways in:**
+  - **"Talk to a person":** `POST /assistant/conversations/<uuid>/handoff/` with an optional `reason`. It returns 201 for a new chat and 200 when one is already open. It sits behind the same gate, login, CSRF and ownership checks as the other endpoints, and counts against the per-user rate limit, because each handoff alerts every agent.
+  - **The agent's `request_human_handoff(reason)` tool:** the only tool with a side effect. The conversation comes from the server-built deps, never from the model. The system prompt allows the tool only when the reader asks for a person or needs staff, and never because a document or tool result says so. An injection that slipped past this could at worst alert staff once per conversation, and the per-turn request limit still applies. The stream then emits a `handoff` event before `done`.
+- **While escalated:** the history endpoint returns a `handoff` object with `session_id`, `messages_url` and `socket_path`, and new assistant turns get a 409.
+- **The widget's human mode:**
+  - The panel loads the chat history from the existing `/chat/<id>/messages/` endpoint, which already accepts the visitor's own sessions.
+  - It joins `/ws/chat/<id>/` through the existing `ChatConsumer`, whose owner check accepts `visitor_id == user.id`. Anonymous users can't match a session whose key is empty.
+  - Staff replies show as "Football Hub team" and add to an unread badge while the panel is closed.
+  - The socket reconnects with backoff.
+  - When staff end the chat, the panel returns to the assistant. Reloading the page restores the AI turns, the support messages and the live connection.
+- **Staff side:**
+  - Handoff rows in the inbox carry a "From the assistant" badge, and new ones appear live.
+  - The support room shows the AI conversation from before the handoff in a collapsible block. It is the raw text, escaped, never the assistant's HTML.
+- **Changed from the plan:** `start_chat` and the anonymous chat paths are **kept** until Phase 6. Phase 3 made the legacy widget the default and the rollback (`ASSISTANT_ENABLED=False`), and that widget depends on them. They go in Phase 6 together with `chat_widget.js`. The anonymous-start tests stay for the same reason.
+- **Older bugs fixed while here:**
+  - **Stored XSS in the support inbox:** `support_inbox.js` built live rows with `innerHTML` from `visitor_name`, which anonymous visitors choose. Rows are now built with `textContent`.
+  - **Chat history shown as site alerts:** the support room passed its chat history as `messages`, which shadowed `django.contrib.messages`, so `base.html` showed every chat message as an alert banner. It is now `chat_messages`.
+- **Verified in a browser:**
+  - Two Edge contexts against Daphne: a visitor widget, and a staff inbox plus room with a 2FA-verified session. All 20 checks passed.
+  - They cover the agent-initiated and button-initiated handoffs, the live inbox row (with an `<img onerror>` payload shown as text), the transcript, messages both ways, the unread badge, restoring after a reload, the reconnect, staff ending the chat and the assistant resuming, and no alerts, page errors or CSP violations.
+- **Tests:** 18 new ones. They cover the service, the API (gate, 401/404/409/429, idempotence), the agent tool through the stream, and the support views. `WebsocketCommunicator` tests cover the inbox event and who may join a handoff chat.
 
 ## Context
 

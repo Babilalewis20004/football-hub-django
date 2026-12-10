@@ -11,7 +11,10 @@ from functools import wraps
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.http import Http404, HttpResponse, JsonResponse, StreamingHttpResponse
+from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
+
+from chat.services import create_handoff, open_handoff
 
 from . import guardrails
 from .guardrails import GuardrailError
@@ -72,6 +75,17 @@ def _conversation_json(conversation: Conversation) -> dict:
     }
 
 
+def _handoff_json(session) -> dict | None:
+    if session is None:
+        return None
+    return {
+        'session_id': session.id,
+        'status': session.status,
+        'messages_url': reverse('chat_messages', args=[session.id]),
+        'socket_path': f'/ws/chat/{session.id}/',
+    }
+
+
 def _message_json(message: Message) -> dict:
     data = {
         'id': message.id,
@@ -120,7 +134,12 @@ async def conversation_messages(request, user, conversation_id):
             _message_json(m)
             async for m in Message.objects.filter(conversation=conversation).order_by('created_at', 'id')
         ]
-        return JsonResponse({'conversation': _conversation_json(conversation), 'messages': messages})
+        handoff = await sync_to_async(open_handoff)(conversation)
+        return JsonResponse({
+            'conversation': _conversation_json(conversation),
+            'messages': messages,
+            'handoff': _handoff_json(handoff),
+        })
 
     prompt = guardrails.clean_input(_json_body(request).get('message'))
     if conversation.status == Conversation.STATUS_ESCALATED:
@@ -141,6 +160,22 @@ async def conversation_messages(request, user, conversation_id):
     response['Cache-Control'] = 'no-cache, no-store'
     response['X-Accel-Buffering'] = 'no'
     return response
+
+
+@assistant_endpoint
+@require_POST
+async def request_handoff(request, user, conversation_id):
+    """"Talk to a human": hand the conversation to the support team."""
+    conversation = await _own_conversation(user, conversation_id)
+    reason = _json_body(request).get('reason', '')
+    if not isinstance(reason, str):
+        raise GuardrailError('invalid_reason', 'Send the reason as text.', 400)
+    reason = guardrails.clean_input(reason) if reason.strip() else ''
+
+    # Each handoff pings every support agent: it shares the question limits.
+    await sync_to_async(guardrails.enforce_rate_limit)(user.id)
+    session, created = await sync_to_async(create_handoff)(conversation, reason=reason)
+    return JsonResponse(_handoff_json(session), status=201 if created else 200)
 
 
 @assistant_endpoint

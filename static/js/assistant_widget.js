@@ -2,6 +2,9 @@
  * Football Hub AI assistant widget.
  *
  * Talks to the /assistant/ JSON + event-stream API (assistant/views.py).
+ * After a handoff ("Talk to a person", or the agent's request_human_handoff
+ * tool) the same panel becomes a live chat with staff over the existing
+ * /ws/chat/<session_id>/ WebSocket, until staff close it.
  * A turn is one POST whose response body is a stream of server-sent events:
  *   meta, tool, delta, citations, done | error   (see assistant/streaming.py)
  * EventSource can't POST or send the CSRF header, so the stream is read with
@@ -50,9 +53,15 @@
     const sendBtn = document.getElementById('assistant-send-btn');
     const stopBtn = document.getElementById('assistant-stop-btn');
     const newBtn = document.getElementById('assistant-new-btn');
+    const humanBtn = document.getElementById('assistant-human-btn');
+    const bannerEl = document.getElementById('assistant-handoff-banner');
+    const badge = document.getElementById('chat-unread-badge');
 
     const conversationsUrl = root.dataset.conversationsUrl;
     const feedbackUrlTemplate = root.dataset.feedbackUrl;
+    const chatMessagesUrlTemplate = root.dataset.chatMessagesUrl;
+    const wsScheme = root.dataset.wsScheme === 'wss' ? 'wss' : 'ws';
+    const ASSISTANT_PLACEHOLDER = input.placeholder;
     const maxChars = parseInt(root.dataset.maxChars, 10) || 2000;
     // Per user, so a shared browser never offers one account another's thread.
     const STORAGE_KEY = `footballhub_assistant_conversation_${root.dataset.userId}`;
@@ -60,6 +69,11 @@
     let conversationId = localStorage.getItem(STORAGE_KEY);
     let historyLoaded = false;
     let controller = null; // AbortController of the turn in flight
+    let handoff = null;    // {session_id, messages_url, socket_path} while staff have the chat
+    let socket = null;
+    let reconnectTimer = null;
+    let reconnectAttempts = 0;
+    let unread = 0;
 
     // ------------------------------------------------------------------
     // HTTP helpers
@@ -82,6 +96,10 @@
 
     function messagesUrl(id) {
         return `${conversationsUrl}${encodeURIComponent(id)}/messages/`;
+    }
+
+    function handoffUrl(id) {
+        return `${conversationsUrl}${encodeURIComponent(id)}/handoff/`;
     }
 
     function feedbackUrl(messageId) {
@@ -301,6 +319,7 @@
     }
 
     function resetThread() {
+        if (handoff || socket) endHumanMode(false);
         messagesEl.replaceChildren();
         showThread(false);
         showNotice('');
@@ -349,7 +368,9 @@
         resetThread();
         data.messages.forEach(renderHistoryMessage);
         if (!data.messages.length) showThread(false);
-        if (data.conversation && data.conversation.status === 'escalated') {
+        if (data.handoff) {
+            await startHumanMode(data.handoff);
+        } else if (data.conversation && data.conversation.status === 'escalated') {
             setInputEnabled(false);
             showNotice('This conversation is with our support team now. Start a new chat to ask the assistant.');
         }
@@ -441,6 +462,14 @@
             showNotice(`Keep questions under ${maxChars} characters.`);
             return;
         }
+        if (handoff) {
+            if (sendHuman(text)) {
+                input.value = '';
+                autosize();
+                showNotice('');
+            }
+            return;
+        }
 
         showNotice('');
         const userEl = renderUserMessage(text);
@@ -450,6 +479,7 @@
         setBusy(true);
 
         let reply = null;
+        let handoffSessionId = null;
         try {
             const res = await postTurn(text, controller.signal);
             if (!res.ok || !res.body) {
@@ -475,6 +505,8 @@
                     reply.text += data.text || '';
                     reply.body.textContent = reply.text;
                     scrollToBottom();
+                } else if (name === 'handoff') {
+                    handoffSessionId = data.session_id;
                 } else if (name === 'citations') {
                     reply.citations = data.citations || [];
                 } else if (name === 'done') {
@@ -515,6 +547,168 @@
             controller = null;
             setBusy(false);
             input.focus();
+            if (handoffSessionId) startHumanMode(handoffFromId(handoffSessionId));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Human support after a handoff: the existing chat WebSocket
+    // ------------------------------------------------------------------
+
+    function handoffFromId(sessionId) {
+        const id = encodeURIComponent(sessionId);
+        return {
+            session_id: sessionId,
+            messages_url: chatMessagesUrlTemplate.replace('/0/messages/', `/${id}/messages/`),
+            socket_path: `/ws/chat/${id}/`,
+        };
+    }
+
+    function setUnread(n) {
+        unread = n;
+        badge.textContent = String(n);
+        badge.classList.toggle('d-none', n <= 0);
+    }
+
+    function formatTime(iso) {
+        const date = new Date(iso);
+        return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+
+    // Chat messages from staff or the visitor (chat.consumers payloads): text only.
+    function renderHumanMessage(msg) {
+        const el = document.createElement('div');
+        if (msg.system) {
+            el.className = 'chat-message chat-message-system';
+            el.textContent = msg.message;
+        } else {
+            el.className = msg.is_staff_message
+                ? 'chat-message chat-message-other assistant-staff-message'
+                : 'chat-message chat-message-self assistant-user-message';
+            const body = document.createElement('span');
+            body.textContent = msg.message;
+            el.appendChild(body);
+            const meta = document.createElement('small');
+            meta.className = 'chat-message-meta';
+            meta.textContent = `${msg.is_staff_message ? 'Football Hub team' : 'You'} · ${formatTime(msg.timestamp)}`;
+            el.appendChild(meta);
+        }
+        messagesEl.appendChild(el);
+        showThread(true);
+        scrollToBottom();
+    }
+
+    function setHumanMode(on) {
+        bannerEl.classList.toggle('d-none', !on);
+        humanBtn.classList.toggle('d-none', on);
+        input.placeholder = on ? 'Message the Football Hub team…' : ASSISTANT_PLACEHOLDER;
+    }
+
+    function closeSocket() {
+        clearTimeout(reconnectTimer);
+        if (socket) {
+            const ws = socket;
+            socket = null;
+            ws.close();
+        }
+    }
+
+    function openSocket() {
+        if (!handoff || socket) return;
+        const ws = new WebSocket(`${wsScheme}://${window.location.host}${handoff.socket_path}`);
+        socket = ws;
+
+        ws.addEventListener('open', () => { reconnectAttempts = 0; });
+        ws.addEventListener('message', (event) => {
+            if (socket !== ws) return;
+            let data;
+            try {
+                data = JSON.parse(event.data);
+            } catch (e) {
+                return;
+            }
+            renderHumanMessage(data);
+            if (data.system) {
+                endHumanMode(true);
+            } else if (data.is_staff_message && panel.classList.contains('d-none')) {
+                setUnread(unread + 1);
+            }
+        });
+        ws.addEventListener('close', () => {
+            if (socket !== ws) return; // closed on purpose
+            socket = null;
+            if (!handoff) return;
+            if (reconnectAttempts < 5) {
+                reconnectAttempts += 1;
+                reconnectTimer = setTimeout(openSocket, 1000 * 2 ** reconnectAttempts);
+            } else {
+                showNotice('Lost the connection to the support chat. Reload the page to reconnect.');
+            }
+        });
+    }
+
+    async function startHumanMode(details) {
+        if (handoff && handoff.session_id === details.session_id) return;
+        closeSocket();
+        handoff = details;
+        reconnectAttempts = 0;
+        setHumanMode(true);
+        setInputEnabled(true);
+        try {
+            const res = await request(details.messages_url);
+            if (res.ok) {
+                const data = await res.json();
+                if (data.status === 'closed') {
+                    endHumanMode(false);
+                    return;
+                }
+                data.messages.forEach(renderHumanMessage);
+            }
+        } catch (e) { /* new messages still arrive over the socket */ }
+        openSocket();
+    }
+
+    function endHumanMode(announce) {
+        handoff = null;
+        closeSocket();
+        setHumanMode(false);
+        if (announce) {
+            renderHumanMessage({ system: true, message: "You're back with the assistant. Ask another question any time." });
+        }
+    }
+
+    function sendHuman(text) {
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+            showNotice('Connecting to the support chat. Try again in a moment.');
+            openSocket();
+            return false;
+        }
+        socket.send(JSON.stringify({ message: text }));
+        return true;
+    }
+
+    async function requestHuman() {
+        if (controller || handoff) return;
+        showNotice('');
+        humanBtn.disabled = true;
+        try {
+            if (!conversationId) await createConversation();
+            const post = () => request(handoffUrl(conversationId), { method: 'POST', body: JSON.stringify({ reason: '' }) });
+            let res = await post();
+            if (res.status === 404) {
+                await createConversation();
+                res = await post();
+            }
+            if (!res.ok) {
+                showNotice(await describeFailure(res));
+                return;
+            }
+            await startHumanMode(await res.json());
+        } catch (err) {
+            const res = err && err.response;
+            showNotice(res ? await describeFailure(res) : 'Could not reach the support team. Check your connection.');
+        } finally {
+            humanBtn.disabled = false;
         }
     }
 
@@ -548,6 +742,8 @@
         btn.addEventListener('click', () => send(btn.dataset.prompt || btn.textContent));
     });
 
+    humanBtn.addEventListener('click', requestHuman);
+
     newBtn.addEventListener('click', () => {
         if (controller) controller.abort();
         rememberConversation(null);
@@ -557,6 +753,7 @@
     });
 
     onOpen = function () {
+        setUnread(0);
         if (!historyLoaded) {
             historyLoaded = true;
             loadHistory();

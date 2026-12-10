@@ -4,6 +4,7 @@ Events (each `event: <name>\\ndata: <json>\\n\\n`):
   meta       {message_id, conversation_id}           once, first
   tool       {name, label}                           when a tool is called
   delta      {text}                                  streamed answer text
+  handoff    {session_id}                            the agent handed the chat to staff
   citations  {citations: [{post_id, slug, title, url}]}
   done       {message_id, html, usage}               final sanitized reply
   error      {code, message}                         instead of citations/done
@@ -98,7 +99,12 @@ async def stream_turn(turn: Turn):
     Stop arrives here as GeneratorExit (or CancelledError while awaiting).
     """
     started = time.monotonic()
-    deps = AssistantDeps(user_id=turn.user_id, canary=guardrails.canary(), summary=turn.history.summary)
+    deps = AssistantDeps(
+        user_id=turn.user_id,
+        canary=guardrails.canary(),
+        summary=turn.history.summary,
+        conversation_id=turn.conversation_id,
+    )
     streamed: list[str] = []
     persisted = False
 
@@ -148,6 +154,10 @@ async def stream_turn(turn: Turn):
         responses = [m for m in result.new_messages() if isinstance(m, ModelResponse)] if result else []
         cost = guardrails.turn_cost(input_tokens, output_tokens, responses)
         model_name = (responses[-1].model_name if responses and responses[-1].model_name else settings.ASSISTANT_MODEL)
+
+        if deps.handoff:
+            # Already committed by the tool, whatever happens to the answer.
+            yield sse('handoff', deps.handoff)
 
         if status == Message.STATUS_BLOCKED:
             guardrails.log_canary_leak(turn.user_id, turn.conversation_id)

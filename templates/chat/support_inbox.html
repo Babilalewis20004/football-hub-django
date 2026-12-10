@@ -33,6 +33,9 @@
                 {% endif %}
             {% endwith %}
 
+            {% if session.conversation_id %}
+                <span class="badge bg-info text-dark mt-1 support-handoff-badge">From the assistant</span>
+            {% endif %}
             {% if session.agent %}
                 <span class="badge bg-secondary mt-1">{{ session.agent.username }}</span>
             {% else %}

@@ -17,7 +17,10 @@
 
     <div id="support-room-header" class="d-flex justify-content-between align-items-center mb-2">
         <div>
-            <h4 class="mb-0">{{ session.visitor_name }}</h4>
+            <h4 class="mb-0">
+                {{ session.visitor_name }}
+                {% if session.conversation_id %}<span class="badge bg-info text-dark align-middle support-handoff-badge">From the assistant</span>{% endif %}
+            </h4>
             <small class="text-muted" id="support-room-status">
                 {% if session.status == 'open' %}Chat open{% else %}Chat closed{% endif %}
             </small>
@@ -28,8 +31,26 @@
         </button>
     </div>
 
+    {% if assistant_transcript %}
+        <details id="support-room-transcript" open>
+            <summary>Conversation with the AI assistant before the handoff ({{ assistant_transcript|length }} message{{ assistant_transcript|length|pluralize }})</summary>
+            <div class="support-transcript-messages">
+                {% for message in assistant_transcript %}
+                    <div class="chat-message {% if message.role == 'assistant' %}chat-message-other support-transcript-ai{% else %}chat-message-self support-transcript-visitor{% endif %}">
+                        <span>{{ message.content|linebreaksbr }}</span>
+                        <small class="chat-message-meta">
+                            {% if message.role == 'assistant' %}Assistant{% else %}{{ session.visitor_name }}{% endif %}
+                            &middot; {{ message.created_at|date:"H:i" }}
+                            {% if message.status != 'complete' and message.role == 'assistant' %}&middot; {{ message.get_status_display|lower }}{% endif %}
+                        </small>
+                    </div>
+                {% endfor %}
+            </div>
+        </details>
+    {% endif %}
+
     <div id="support-room-messages">
-        {% for message in messages %}
+        {% for message in chat_messages %}
             <div class="chat-message {% if message.is_staff_message %}chat-message-self{% else %}chat-message-other{% endif %}">
                 <span>{{ message.body }}</span>
                 <small class="chat-message-meta">{{ message.sender_name }} &middot; {{ message.created_at|date:"H:i" }}</small>

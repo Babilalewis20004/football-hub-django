@@ -6,11 +6,9 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 
 from .models import ChatSession, ChatMessage
 from .permissions import is_support_agent
-from .services import get_unread_count
+from .services import SUPPORT_GROUP, get_unread_count
 
 logger = logging.getLogger('chat')
-
-SUPPORT_GROUP = 'support_agents'
 
 
 class ChatConsumer(AsyncWebsocketConsumer):
@@ -153,6 +151,9 @@ class SupportInboxConsumer(AsyncWebsocketConsumer):
         await self.send(text_data=json.dumps(event))
 
     async def session_closed(self, event):
+        await self.send(text_data=json.dumps(event))
+
+    async def handoff_requested(self, event):
         await self.send(text_data=json.dumps(event))
 
     async def unread_count(self, event):

@@ -20,8 +20,19 @@ class ChatSession(models.Model):
     visitor_name = models.CharField(max_length=100)
 
     # Ties an anonymous visitor's browser session to this chat so they
-    # can reconnect (e.g. after a page reload) without an account.
-    session_key = models.CharField(max_length=40, db_index=True)
+    # can reconnect (e.g. after a page reload) without an account. Empty
+    # for assistant handoffs, which belong to a logged-in visitor.
+    session_key = models.CharField(max_length=40, db_index=True, null=True, blank=True)
+
+    # Set when the AI assistant handed this conversation to staff; the
+    # support room shows its transcript for context.
+    conversation = models.ForeignKey(
+        'assistant.Conversation',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='handoffs',
+    )
 
     agent = models.ForeignKey(
         settings.AUTH_USER_MODEL,
