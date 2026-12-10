@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     'users',
     'chat',
     'pages',
+    'assistant',
 ]
 
 MIDDLEWARE = [
@@ -179,8 +180,10 @@ ASSISTANT_MODEL = config('ASSISTANT_MODEL', default='')
 # Cheaper model for conversation summaries and as a fallback.
 ASSISTANT_FALLBACK_MODEL = config('ASSISTANT_FALLBACK_MODEL', default='')
 
-# Embedding model for article retrieval. DIMS fixes the pgvector column
-# size, so changing either requires a reindex (manage.py reindex_posts).
+# Embedding model for article retrieval ("<provider>:<model>"); blank means
+# posts are not indexed. DIMS must match assistant.models.EMBEDDING_DIMENSIONS
+# (system check assistant.E001). After changing the model, run
+# `manage.py reindex_posts --all`.
 ASSISTANT_EMBEDDING_MODEL = config('ASSISTANT_EMBEDDING_MODEL', default='')
 ASSISTANT_EMBEDDING_DIMS = config('ASSISTANT_EMBEDDING_DIMS', default=1536, cast=int)
 
@@ -309,6 +312,12 @@ LOGGING = {
         },
 
         "chat": {
+            "handlers": ["activity_file", "console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+
+        "assistant": {
             "handlers": ["activity_file", "console"],
             "level": "INFO",
             "propagate": False,

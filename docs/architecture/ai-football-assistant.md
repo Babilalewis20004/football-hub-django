@@ -1,7 +1,7 @@
 # Football Hub — AI Football Assistant: Architecture & Migration Plan
 
 > **ADR status:** Accepted, 2026-12-10.
-> **Progress:** Phase 0 (Foundations) implemented; Phases 1–6 pending.
+> **Progress:** Phases 0 (Foundations) and 1 (Knowledge base) implemented; Phases 2–6 pending.
 > The assistant is off (`ASSISTANT_ENABLED=False`) until Phase 2 ships behind that flag.
 
 ### Phase 0: implementation notes
@@ -21,6 +21,25 @@ Decisions made while implementing Phase 0, which refine the plan below:
 - **Worker:** the `worker` compose service reuses the web image and its entrypoint. It waits for `web` to be healthy so the entrypoint's `migrate` never races `web`, and it skips `collectstatic`. In dev it bind-mounts the source like `web`.
 - **Postgres image** is now `pgvector/pgvector:pg16` (Debian/glibc, previously alpine/musl). An existing `postgres_data` volume needs a one-off `REINDEX DATABASE` after the switch. The command is documented in `docker-compose.yml`.
 - **nginx** exposes `location /assistant/` with buffering disabled. There is no Django route behind it yet.
+
+### Phase 1: implementation notes
+
+The knowledge base is in the new `assistant` app. It does nothing until `ASSISTANT_EMBEDDING_MODEL` is set.
+
+- **Published means `is_published=True`.** That is the rule every reader-facing view uses, so the assistant can only cite what a reader can open. Both retrieval legs filter on it at query time, so a post pulled from the site disappears from results immediately, even before its chunks are deleted.
+- **Embeddings go through PydanticAI's `Embedder`.** `ASSISTANT_EMBEDDING_MODEL` uses the same `"<provider>:<model>"` form as the chat model, and `ASSISTANT_EMBEDDING_DIMS` is passed to the provider as the requested vector size. `assistant.embeddings.PostEmbedder` batches requests (64 texts per request) and rejects vectors of the wrong size.
+- **Vector size is fixed in the schema.** The HNSW index needs a fixed size, so `PostChunk.embedding` is 1536-dimensional, set by `assistant.models.EMBEDDING_DIMENSIONS`. A system check (`assistant.E001`) fails startup if `ASSISTANT_EMBEDDING_DIMS` disagrees. Changing the size means a migration plus `reindex_posts --all`. A second check (`assistant.E002`) requires the provider prefix on the model name.
+- **Chunking:** windows of 300 words (≈400 tokens) with a 50-word overlap. Each window is prefixed with the title, category and tags, so it stands on its own.
+- **Re-embedding is incremental.** Chunks are keyed by the SHA-256 of their text plus the embedding model. An edit re-embeds only the chunks whose text changed, and a model change re-embeds everything.
+- **Indexing triggers:**
+  - `post_save` on `Post` queues `assistant.tasks.index_post_job` after the database commit.
+  - Drafts with nothing indexed are skipped.
+  - Deletes cascade.
+  - A Redis outage is logged and never breaks publishing.
+  - `manage.py reindex_posts` repairs anything missed. It supports `--all` to force re-embedding, `--post ID` for one post and `--queue` to hand the work to the worker.
+- **Retrieval:** `assistant.retrieval.hybrid_search` takes the top 20 by cosine distance and the top 20 by Postgres `websearch` full-text rank (English configuration), merges them with Reciprocal Rank Fusion (k = 60) and returns 6. Vectors from a different embedding model are ignored.
+- **Migration** `assistant.0001_initial` runs `CREATE EXTENSION IF NOT EXISTS vector` first. On a managed Postgres where the app role can't create extensions, an admin must enable `vector` once before migrating.
+- **Tests:** 40 offline tests. A deterministic bag-of-words fake embedder makes retrieval rankings meaningful without network calls.
 
 ## Context
 
