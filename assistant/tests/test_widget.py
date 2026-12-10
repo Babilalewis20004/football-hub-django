@@ -1,4 +1,7 @@
-"""Which floating widget base.html renders (Phase 3 rollout switch)."""
+"""Whether and how base.html renders the assistant widget (rollout switch).
+
+Since Phase 6 there is no fallback: the human-only chat widget is gone and
+people outside the rollout see no chat widget at all."""
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -10,7 +13,7 @@ from .agent_helpers import ENABLED
 User = get_user_model()
 
 ASSISTANT_JS = 'js/assistant_widget.js'
-LEGACY_JS = 'js/chat_widget.js'
+LEGACY_JS = 'js/chat_widget.js'  # retired in Phase 6; must never come back
 
 
 def make_user(username, **extra):
@@ -26,28 +29,29 @@ class WidgetSelectionTests(TestCase):
         self.assertEqual(response.status_code, 200)
         return response
 
-    def assertLegacyWidget(self, response):
-        self.assertContains(response, LEGACY_JS)
+    def assertNoWidget(self, response):
+        self.assertNotContains(response, 'id="chat-widget"')
         self.assertNotContains(response, ASSISTANT_JS)
+        self.assertNotContains(response, LEGACY_JS)
 
     def assertAssistantWidget(self, response, mode):
         self.assertContains(response, ASSISTANT_JS)
         self.assertNotContains(response, LEGACY_JS)
         self.assertContains(response, f'data-mode="{mode}"')
 
-    def test_feature_off_keeps_the_human_chat(self):
-        self.assertLegacyWidget(self.home())
+    def test_feature_off_shows_no_widget(self):
+        self.assertNoWidget(self.home())
 
         self.client.force_login(self.reader)
-        self.assertLegacyWidget(self.home())
+        self.assertNoWidget(self.home())
 
     @ENABLED
     @override_settings(ASSISTANT_STAFF_ONLY=True)
     def test_staff_only_rollout(self):
-        self.assertLegacyWidget(self.home())  # anonymous
+        self.assertNoWidget(self.home())  # anonymous
 
         self.client.force_login(self.reader)
-        self.assertLegacyWidget(self.home())
+        self.assertNoWidget(self.home())
 
         self.client.force_login(make_user('staffer', is_staff=True))
         self.assertAssistantWidget(self.home(), 'assistant')

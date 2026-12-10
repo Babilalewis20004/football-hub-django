@@ -8,7 +8,7 @@ Football Hub is a Django monolith (server-rendered templates + HTMX partials) wi
 - [application-architecture.md](application-architecture.md) — internal Django structure: URL routing, views, forms, services, mixins, middleware, signals, permissions, per-app breakdown.
 - [security-architecture.md](security-architecture.md) — authentication, authorization (roles vs. Django Groups/Permissions), session security, application security controls, with a security flow diagram.
 - [deployment-architecture.md](deployment-architecture.md) — the current Docker architecture (containers, volumes, networking), plus the original pre-Docker analysis of what's implied vs. absent (still no CI/CD), environment variables, dev-vs-prod differences. See also [docs/docker.md](../docker.md) for commands.
-- [data-flow.md](data-flow.md) — six data flow diagrams: authentication, blog publishing workflow, search, live chat, Telegram announcements, feedback/subscription.
+- [data-flow.md](data-flow.md) — six data flow diagrams: authentication, blog publishing workflow, search, assistant handoff and live chat, Telegram announcements, feedback/subscription.
 - [authentication-flow.md](authentication-flow.md) — the complete login → lockout/CAPTCHA → 2FA → session flow as a single Mermaid flowchart.
 - [realtime-chat-flow.md](realtime-chat-flow.md) — Django Channels architecture in detail, with sequence diagrams for message delivery and chat closure.
 - [technology-stack.md](technology-stack.md) — every confirmed technology, grouped by layer, with what's explicitly absent.
@@ -38,20 +38,21 @@ Documented only where the codebase (comments, docstrings, or the project's own `
 Major features traced from requirement/feature down to database and UI, confirming nothing here is invented.
 
 ```text
-Live Chat
+AI Assistant + human handoff
   |
-  +--> chat app
+  +--> assistant app: Conversation, Message, PostChunk; agent.py (PydanticAI),
+  |     retrieval.py (pgvector + full-text), streaming.py, guardrails.py
   |
-  +--> Models: ChatSession, ChatMessage
+  +--> HTTP streaming endpoints: assistant/views.py (/assistant/...)
   |
-  +--> Consumers: ChatConsumer, SupportInboxConsumer (chat/consumers.py)
+  +--> Handoff to staff: chat/services.py create_handoff -> chat app
+  |     Models: ChatSession (conversation FK), ChatMessage
+  |     Consumers: ChatConsumer, SupportInboxConsumer (chat/consumers.py)
+  |     Channels/WebSockets: chat/routing.py, config/asgi.py
+  |     HTTP endpoints: chat/views.py (chat_messages, close_chat,
+  |       support_inbox, support_chat_room)
   |
-  +--> Channels/WebSockets: chat/routing.py, config/asgi.py
-  |
-  +--> HTTP endpoints: chat/views.py (start_chat, chat_messages, close_chat,
-  |     support_inbox, support_chat_room)
-  |
-  +--> UI: components/chat_widget.html (visitor), chat/support_inbox.html,
+  +--> UI: components/assistant_widget.html (readers), chat/support_inbox.html,
         chat/support_room.html (staff)
 
 Editorial Workflow (draft -> review -> approved -> published)

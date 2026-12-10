@@ -1,5 +1,7 @@
 /* ==========================================================
-   LIVE CHAT — bubble, panel, shared message-thread styles
+   CHAT CHROME — the assistant widget's bubble and panel, and
+   the message-thread styles shared with the staff support room
+   (assistant.css layers the assistant's own styles on top)
 ========================================================== */
 
 #chat-widget {
@@ -94,11 +96,6 @@
     cursor: pointer;
 }
 
-#chat-prechat {
-    padding: 14px;
-    overflow-y: auto;
-}
-
 #chat-messages {
     flex: 1;
     overflow-y: auto;
@@ -115,10 +112,6 @@
     border-top: 1px solid rgba(255, 255, 255, 0.12);
 }
 
-#chat-message-form input {
-    flex: 1;
-}
-
 #chat-message-form button {
     border: none;
     background: linear-gradient(135deg, #66fcf1, #0099ff);
@@ -126,11 +119,6 @@
     width: 36px;
     border-radius: 8px;
     cursor: pointer;
-}
-
-#chat-ended-actions {
-    padding: 10px;
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 /* Shared message-bubble styles — also used by the staff support room */

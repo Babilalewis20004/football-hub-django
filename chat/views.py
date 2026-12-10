@@ -1,4 +1,3 @@
-import json
 import logging
 
 from asgiref.sync import async_to_sync
@@ -15,68 +14,17 @@ from .services import SUPPORT_GROUP, get_unread_count, notify_support, release_h
 logger = logging.getLogger('chat')
 
 
-def _ensure_session_key(request):
-    if not request.session.session_key:
-        request.session.save()
-    return request.session.session_key
-
-
 def _can_access_session(request, session):
-    if is_support_agent(request.user):
-        return True
-    if request.user.is_authenticated and session.visitor_id == request.user.id:
-        return True
-
-    session_key = request.session.session_key
-    return bool(session_key) and session.session_key == session_key
+    """Support staff, or the logged-in visitor the chat belongs to. Chats
+    are only opened by an assistant handoff (chat.services.create_handoff),
+    so every visitor has an account."""
+    user = request.user
+    return is_support_agent(user) or (user.is_authenticated and session.visitor_id == user.id)
 
 
 # ---------------------------------------------------------
-# Visitor-facing widget endpoints
+# Visitor endpoints (used by the assistant widget after a handoff)
 # ---------------------------------------------------------
-
-@require_POST
-def start_chat(request):
-    session_key = _ensure_session_key(request)
-
-    try:
-        payload = json.loads(request.body or '{}')
-    except json.JSONDecodeError:
-        payload = {}
-
-    session = None
-    if request.user.is_authenticated:
-        session = ChatSession.objects.filter(visitor=request.user, status='open').first()
-    if session is None:
-        session = ChatSession.objects.filter(session_key=session_key, status='open').first()
-
-    if session is None:
-        if request.user.is_authenticated:
-            visitor_name = request.user.get_full_name() or request.user.username
-        else:
-            visitor_name = (payload.get('name') or '').strip() or 'Visitor'
-
-        session = ChatSession.objects.create(
-            visitor=request.user if request.user.is_authenticated else None,
-            visitor_name=visitor_name,
-            session_key=session_key,
-        )
-
-        logger.info(f'Chat session #{session.id} started by {visitor_name}')
-
-        notify_support({
-            'type': 'session.started',
-            'session_id': session.id,
-            'visitor_name': session.visitor_name,
-            'created_at': session.created_at.isoformat(),
-        })
-
-    return JsonResponse({
-        'session_id': session.id,
-        'visitor_name': session.visitor_name,
-        'status': session.status,
-    })
-
 
 @require_GET
 def chat_messages(request, session_id):
@@ -111,7 +59,7 @@ def close_chat(request, session_id):
     session.save(update_fields=['status', 'updated_at'])
     release_handoff(session)
 
-    logger.info(f'Chat session #{session.id} closed by {request.user if request.user.is_authenticated else "visitor"}')
+    logger.info('Chat session #%s closed by %s', session.id, request.user)
 
     channel_layer = get_channel_layer()
     if channel_layer is not None:

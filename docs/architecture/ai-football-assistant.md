@@ -1,8 +1,8 @@
 # Football Hub — AI Football Assistant: Architecture & Migration Plan
 
 > **ADR status:** Accepted, 2026-12-10.
-> **Progress:** Phases 0 (Foundations), 1 (Knowledge base), 2 (Agent + streaming API), 3 (Frontend), 4 (Human escalation) and 5 (Evals, hardening, rollout) implemented; Phase 6 pending.
-> The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Everyone it isn't rolled out to keeps the human live chat.
+> **Progress:** All phases (0–6) implemented.
+> The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Since Phase 6 the human-only chat widget is gone: anyone the assistant isn't rolled out to sees **no chat widget**, and staff are reached only through the assistant's handoff. The Phase 3–5 notes below describe the legacy widget as the fallback; that was true until Phase 6.
 
 ### Phase 0: implementation notes
 
@@ -175,7 +175,7 @@ Phase 5 adds an offline eval suite, a load test, a percentage rollout and daily 
   - `ASSISTANT_ROLLOUT_PERCENT` (0–100, check `assistant.E005`) applies once `ASSISTANT_STAFF_ONLY=False`.
   - A reader is in if `rollout_bucket(user_id) < percent`. The bucket is an HMAC of the id under `SECRET_KEY`, so it is stable, uniform and can't be guessed from the id. Raising the percentage never removes anyone.
   - Staff always get it.
-  - Logged-out visitors see the assistant's login prompt only at 100%, because their bucket is unknown until they log in. Below that they keep the human chat widget.
+  - Logged-out visitors see the assistant's login prompt only at 100%, because their bucket is unknown until they log in. Below that they kept the human chat widget; since Phase 6 they see no widget.
 - **Refusal counters:**
   - 429/503 refusals (`rate_limited`, `daily_budget`, `unavailable`, `busy`) never reach the Message ledger, so they are counted per day and per code in the cache. The counters are best effort, and a cache error never turns a refusal into a 500.
   - Validation errors (400) are not counted.
@@ -211,10 +211,39 @@ Phase 5 adds an offline eval suite, a load test, a percentage rollout and daily 
    - spend/day × 30 well under `ASSISTANT_MONTHLY_BUDGET_USD`, sized for the full rollout (≈10×);
    - latency p95 steady.
 4. **100%:** `ASSISTANT_ROLLOUT_PERCENT=100`. Logged-out visitors now see the login prompt. Raise the monthly budget first if step 3's projection requires it.
-5. **Rollback** at any step: lower the percentage, set `ASSISTANT_STAFF_ONLY=True`, or set `ASSISTANT_ENABLED=False` to bring back the human chat for everyone. None of these needs a deploy beyond the environment change.
+5. **Rollback** at any step: lower the percentage, set `ASSISTANT_STAFF_ONLY=True`, or set `ASSISTANT_ENABLED=False`. None of these needs a deploy beyond the environment change. Before Phase 6, the people taken out of the rollout get the human live chat back. With Phase 6 deployed, they get **no chat widget** and no way to reach staff from the site (see Phase 6 below).
 6. **Ongoing:**
    - Re-run the evals nightly, or at least before any model, prompt or tool change, and compare against the baseline.
    - Re-run the load test after infrastructure changes.
+7. **Then Phase 6:** deploy the Phase 6 commit only after step 4 has been stable for a while. Steps 2–3 rely on the legacy widget for everyone outside the rollout.
+
+### Phase 6: implementation notes
+
+Phase 6 retires the human-only chat widget and the anonymous chat path. A live chat with staff now starts only from an assistant handoff.
+
+- **Removed:**
+  - `templates/components/chat_widget.html` and `static/js/chat_widget.js`;
+  - the `start_chat` view and its `chat/start/` route (now a 404);
+  - the `session.started` inbox event (server handler and `support_inbox.js` branch);
+  - the anonymous-start tests;
+  - dead CSS in `chat.css`: `#chat-prechat`, `#chat-ended-actions`, `#chat-message-form input`. The rest of `chat.css` is the assistant widget's chrome and the support room's thread styles.
+- **Access is logged-in only:**
+  - `_can_access_session` (HTTP) and `ChatConsumer.connect()` (WebSocket) allow only support staff or the logged-in user who owns the chat. Matching on the browser session key is gone.
+  - `ChatConsumer.receive()` closes the socket if the user has logged out. The sender is always the server-side user; the client-supplied `sender_name` fallback is gone.
+- **Data:** migration `chat.0003_retire_legacy_widget`:
+  - closes chats still open from the old widget (`conversation IS NULL`), because their visitors can no longer reach them and they would sit in the inbox forever. Their history is kept;
+  - then drops `ChatSession.session_key`.
+
+  It is reversible (the column comes back empty and chats stay closed). It was checked forwards, backwards and forwards again on Postgres.
+- **Widget selection:** `assistant_widget` returns `''` instead of `'support'`, and `base.html` renders nothing in that case. So `ASSISTANT_ENABLED=False`, staff-only mode for readers, readers outside the percentage, and logged-out visitors before 100% all mean **no chat widget**. This is the trade-off the plan accepted. The kill switch now removes support chat from the site rather than falling back to it, so it is for emergencies, not routine rollback. Open handoff chats keep working for staff in the inbox, but the visitor's widget disappears while the switch is off. They see the staff replies when it comes back on, because the history is in the database.
+- **Kept:** `chat_messages` and `close_chat` (used by the widget's human mode and by staff), both consumers, the inbox, the support room, `support_notifications.js` and `ChatSession.visitor` (nullable, because of `SET_NULL` on account deletion).
+- **Docs updated:**
+  - `realtime-chat-flow.md`, with new handoff sequence diagrams;
+  - `docs/wireframes/live-chat.md`, now the assistant widget: its modes, wireframes and data flow;
+  - data-flow §4, the architecture README traceability tree, `application-architecture.md`, the support-inbox wireframe;
+  - the database schema, ERD and data dictionary (`conversation` FK in, `session_key` out);
+  - the reconnect notes in the AWS and GCP deployment guides.
+
 
 ## Context
 

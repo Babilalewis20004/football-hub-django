@@ -171,8 +171,9 @@ RQ_QUEUES = {
 }
 
 # AI Football Assistant (docs/architecture/ai-football-assistant.md).
-# Off by default: while ASSISTANT_ENABLED is False the existing live chat
-# widget is unchanged and no assistant endpoint is exposed.
+# Off by default: while ASSISTANT_ENABLED is False no assistant endpoint is
+# exposed and pages show no chat widget at all (the human-only widget was
+# retired in Phase 6; staff are reached through the assistant's handoff).
 ASSISTANT_ENABLED = config('ASSISTANT_ENABLED', default=False, cast=bool)
 
 # Provider-agnostic model ids in PydanticAI "<provider>:<model>" form, e.g.
@@ -205,7 +206,7 @@ ASSISTANT_MONTHLY_BUDGET_USD = config('ASSISTANT_MONTHLY_BUDGET_USD', default=50
 ASSISTANT_STAFF_ONLY = config('ASSISTANT_STAFF_ONLY', default=True, cast=bool)
 
 # Once ASSISTANT_STAFF_ONLY is False: the share of logged-in users (0-100)
-# who get the assistant; the rest keep the human live chat. Users are
+# who get the assistant; the rest see no chat widget. Users are
 # bucketed by a stable keyed hash of their id, so raising the percentage
 # only ever adds people. Staff always have it. Logged-out visitors see the
 # assistant's log-in prompt only at 100.

@@ -1031,14 +1031,15 @@ Verify the full stack end-to-end after any deployment, in this order:
    [§5](#5-redis--amazon-elasticache)). If it only works when both
    sessions happen to land on the same task, Redis isn't actually wired
    up — recheck `REDIS_URL`.
-7. **Reconnect behavior — a known client-side limitation, not a
-   deployment bug:** `static/js/chat_widget.js` does **not** implement
-   automatic WebSocket reconnection — a dropped connection (ECS task
-   replacement during a deploy, an idle timeout, a network blip) requires
-   the user to reload the page to reconnect. This is true locally too; it
-   is not something this cloud deployment introduces or is expected to
-   fix. Don't mistake "chat stops working until I refresh" for a broken
-   deployment — confirm first whether a fresh page load restores it.
+7. **Reconnect behavior:** after a handoff, `static/js/assistant_widget.js`
+   reconnects a dropped support-chat WebSocket (ECS task replacement
+   during a deploy, an idle timeout, a network blip) with exponential
+   backoff, up to 5 attempts (~1 minute), then asks the reader to reload.
+   A drop during a deploy should therefore heal on its own; repeated
+   "Lost the connection to the support chat" notices point at the
+   deployment (load balancer idle timeout, WebSocket upgrade headers,
+   `REDIS_URL`). The assistant's own answers use plain HTTP streaming and
+   are unaffected by WebSocket problems.
 
 ## 17. Production Security Checklist
 

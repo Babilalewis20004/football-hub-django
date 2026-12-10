@@ -5,6 +5,11 @@ SUPPORT_ROLES = ('admin', 'editor')
 
 
 class ChatSession(models.Model):
+    """A live chat between a visitor and the support team. Opened only by
+    an AI assistant handoff (chat.services.create_handoff), so the visitor
+    is always a logged-in user. `visitor` is nulled if they delete their
+    account; `visitor_name` keeps the inbox readable."""
+
     STATUS_CHOICES = [
         ('open', 'Open'),
         ('closed', 'Closed'),
@@ -19,13 +24,9 @@ class ChatSession(models.Model):
     )
     visitor_name = models.CharField(max_length=100)
 
-    # Ties an anonymous visitor's browser session to this chat so they
-    # can reconnect (e.g. after a page reload) without an account. Empty
-    # for assistant handoffs, which belong to a logged-in visitor.
-    session_key = models.CharField(max_length=40, db_index=True, null=True, blank=True)
-
-    # Set when the AI assistant handed this conversation to staff; the
-    # support room shows its transcript for context.
+    # The assistant conversation that was handed to staff; the support room
+    # shows its transcript for context. Null only for chats from the retired
+    # human-only widget (before Phase 6) or if the conversation was deleted.
     conversation = models.ForeignKey(
         'assistant.Conversation',
         on_delete=models.SET_NULL,

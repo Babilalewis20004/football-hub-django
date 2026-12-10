@@ -54,7 +54,6 @@ class CreateHandoffTests(TestCase):
         self.assertEqual(session.conversation, self.conversation)
         self.assertEqual(session.visitor, self.reader)
         self.assertEqual(session.visitor_name, 'Rae Reader')
-        self.assertIsNone(session.session_key)
         self.assertEqual(session.status, 'open')
         first = session.messages.get()
         self.assertEqual(first.body, 'My account is locked')
@@ -264,7 +263,7 @@ class SupportViewsTests(TestCase):
         self.assertNotContains(response, 'alert-dismissible')
 
     def test_room_for_a_legacy_chat_has_no_transcript(self):
-        legacy = ChatSession.objects.create(visitor_name='Visitor', session_key='abc')
+        legacy = ChatSession.objects.create(visitor_name='Visitor')  # from the retired widget
 
         response = self.client.get(reverse('support_chat_room', args=[legacy.id]))
 

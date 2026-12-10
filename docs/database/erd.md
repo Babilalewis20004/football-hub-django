@@ -108,7 +108,7 @@ erDiagram
         bigint id PK
         bigint visitor_id FK "nullable"
         string visitor_name
-        string session_key
+        uuid conversation_id FK "nullable, assistant.Conversation"
         bigint agent_id FK "nullable"
         string status "open|closed"
         datetime created_at

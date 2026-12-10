@@ -88,7 +88,7 @@ class RolloutAccessTests(TestCase):
 
         with override_settings(ASSISTANT_ROLLOUT_PERCENT=self.bucket):
             self.assertEqual(self.client.get(reverse('assistant:conversations')).status_code, 404)
-            self.assertContains(self.client.get(reverse('home')), 'js/chat_widget.js')
+            self.assertNotContains(self.client.get(reverse('home')), 'id="chat-widget"')
         with override_settings(ASSISTANT_ROLLOUT_PERCENT=self.bucket + 1):
             self.assertEqual(self.client.get(reverse('assistant:conversations')).status_code, 200)
             self.assertContains(self.client.get(reverse('home')), 'data-mode="assistant"')
@@ -97,9 +97,7 @@ class RolloutAccessTests(TestCase):
         # Logged out, we can't know a visitor's bucket: advertising the
         # assistant to them only makes sense once everyone has it.
         with override_settings(ASSISTANT_ROLLOUT_PERCENT=99):
-            response = self.client.get(reverse('home'))
-            self.assertContains(response, 'js/chat_widget.js')
-            self.assertNotContains(response, 'data-mode="login"')
+            self.assertNotContains(self.client.get(reverse('home')), 'id="chat-widget"')
         with override_settings(ASSISTANT_ROLLOUT_PERCENT=100):
             self.assertContains(self.client.get(reverse('home')), 'data-mode="login"')
 

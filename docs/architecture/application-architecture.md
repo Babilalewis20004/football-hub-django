@@ -79,7 +79,7 @@ HTTP Response --> Browser
 | Layer | Files |
 |---|---|
 | Models | `chat/models.py` — `ChatSession`, `ChatMessage` |
-| Views (HTTP) | `chat/views.py` — `start_chat`, `chat_messages`, `close_chat` (visitor-facing, JSON), `support_inbox`, `support_chat_room` (staff-facing, HTML) |
+| Views (HTTP) | `chat/views.py` — `chat_messages`, `close_chat` (visitor-facing JSON, used by the assistant widget after a handoff; chats are opened by `chat.services.create_handoff`), `support_inbox`, `support_chat_room` (staff-facing, HTML) |
 | Consumers (WebSocket) | `chat/consumers.py` — `ChatConsumer` (one instance per `ChatSession`, shared by visitor and assigned staff), `SupportInboxConsumer` (live feed of new sessions/messages across all open chats for staff) |
 | Routing | `chat/routing.py` — `websocket_urlpatterns`, included from `config/asgi.py` |
 | Permissions | `chat/permissions.py` — `is_support_agent(user)`, `support_agent_required` decorator |

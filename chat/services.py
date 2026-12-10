@@ -58,7 +58,6 @@ def create_handoff(conversation, *, reason=''):
         session = ChatSession.objects.create(
             visitor=user,
             visitor_name=visitor_name,
-            session_key=None,
             conversation=conversation,
         )
         ChatMessage.objects.create(

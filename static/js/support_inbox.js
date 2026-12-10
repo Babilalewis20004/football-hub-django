@@ -59,9 +59,7 @@
     socket.addEventListener('message', (event) => {
         const data = JSON.parse(event.data);
 
-        if (data.type === 'session.started') {
-            addRow(data.session_id, data.visitor_name);
-        } else if (data.type === 'handoff.requested') {
+        if (data.type === 'handoff.requested') {
             addRow(data.session_id, data.visitor_name, { fromAssistant: true, preview: data.reason });
         } else if (data.type === 'chat.notify') {
             bumpRow(data.session_id);

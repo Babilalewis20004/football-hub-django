@@ -162,29 +162,33 @@ blog/search_results.html
 
 Note: `blog/services/search.py: search_posts_queryset` implements the same query independently but is **not called** by this view — the view builds its own queryset inline. This is a duplicated/dead code path, not a real second search flow.
 
-## 4. Live chat (visitor to support agent)
+## 4. Assistant handoff and live chat (reader to support agent)
+
+Readers normally talk to the AI assistant over HTTP streaming (see [ai-football-assistant.md](ai-football-assistant.md)). A live chat with staff can only start from that conversation. The anonymous `/chat/start/` widget was retired in assistant Phase 6.
 
 ```text
-Visitor (anonymous or authenticated)
+Logged-in reader in the assistant widget (components/assistant_widget.html + assistant_widget.js)
  |
  v
-Chat widget (components/chat_widget.html + chat_widget.js)
+"Talk to a person": POST /assistant/conversations/<uuid>/handoff/
+   or the agent's request_human_handoff tool during a streamed turn
  |
  v
-POST /chat/start/  (chat.views.start_chat)
+chat.services.create_handoff(conversation, reason)
  |
- +--> Reuses an existing open ChatSession for this user/session_key if one exists
- +--> Otherwise creates a new ChatSession row --> PostgreSQL
- +--> Notifies support agents via channel layer group "support_agents"
-       (type: session.started) -- only reaches other processes if REDIS_URL is set
+ +--> Locks the conversation; returns the open ChatSession if there is one
+ +--> Otherwise creates ChatSession(visitor, conversation) + first ChatMessage (reason)
+ +--> Conversation.status = escalated
+ +--> On commit: notifies "support_agents" (type: handoff.requested, unread.count)
+       -- only reaches other processes if REDIS_URL is set
  |
  v
-Browser opens WebSocket: ws(s)://<host>/ws/chat/<session_id>/
+Widget loads GET /chat/<id>/messages/ and opens ws(s)://<host>/ws/chat/<session_id>/
  |
  v
 chat.consumers.ChatConsumer.connect()
  |
- +--> Ownership check (visitor's user id or browser session_key must match)
+ +--> Ownership check (support staff, or the logged-in visitor of the chat)
  +--> If staff and session.agent is None: assigns this staff member as agent
  +--> Joins channel-layer group "chat_<session_id>"
  |
