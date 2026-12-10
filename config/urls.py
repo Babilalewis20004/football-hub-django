@@ -48,6 +48,8 @@ urlpatterns = [
     path('', include('blog.urls')),
     path('users/', include('users.urls')),
     path('chat/', include('chat.urls')),
+    # AI assistant API. Every endpoint 404s while ASSISTANT_ENABLED is off.
+    path('assistant/', include('assistant.urls')),
     path('captcha/', include('captcha.urls')),
     path('', include('pages.urls')),
 

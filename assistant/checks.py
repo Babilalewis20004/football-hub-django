@@ -28,4 +28,13 @@ def check_embedding_settings(app_configs, **kwargs):
             id='assistant.E002',
         ))
 
+    if settings.ASSISTANT_ENABLED:
+        chat_model = settings.ASSISTANT_MODEL
+        if not chat_model or ':' not in chat_model:
+            errors.append(Error(
+                'ASSISTANT_ENABLED is True but ASSISTANT_MODEL is not a "<provider>:<model>" id.',
+                hint='Set ASSISTANT_MODEL, e.g. "anthropic:<model-name>", or set ASSISTANT_ENABLED=False.',
+                id='assistant.E003',
+            ))
+
     return errors

@@ -198,6 +198,29 @@ ASSISTANT_MAX_INPUT_CHARS = config('ASSISTANT_MAX_INPUT_CHARS', default=2000, ca
 # "temporarily unavailable" reply once estimated spend reaches it.
 ASSISTANT_MONTHLY_BUDGET_USD = config('ASSISTANT_MONTHLY_BUDGET_USD', default=50.0, cast=float)
 
+# Rollout gate. While True, only staff (is_staff / superusers / admin and
+# editor roles) can use the assistant even with ASSISTANT_ENABLED=True;
+# everyone else gets the same 404 as when it is disabled.
+ASSISTANT_STAFF_ONLY = config('ASSISTANT_STAFF_ONLY', default=True, cast=bool)
+
+# Ceiling for one turn across all its model requests (tool round-trips
+# resend the whole context). Separate from the per-reply output cap.
+ASSISTANT_TURN_TOKEN_LIMIT = config('ASSISTANT_TURN_TOKEN_LIMIT', default=20000, cast=int)
+
+# Prices for the spend cap, in USD per million tokens. Leave at 0 to use
+# PydanticAI's built-in price table; set them when it doesn't know the
+# model (a warning is logged), or the monthly cap can't see that spend.
+ASSISTANT_INPUT_PRICE_PER_MTOK = config('ASSISTANT_INPUT_PRICE_PER_MTOK', default=0.0, cast=float)
+ASSISTANT_OUTPUT_PRICE_PER_MTOK = config('ASSISTANT_OUTPUT_PRICE_PER_MTOK', default=0.0, cast=float)
+
+# Hosts (besides this site's own relative links) that links in assistant
+# replies may point to. Everything else has its href removed.
+ASSISTANT_LINK_ALLOWED_HOSTS = [
+    h.strip().lower()
+    for h in config('ASSISTANT_LINK_ALLOWED_HOSTS', default='').split(',')
+    if h.strip()
+]
+
 DATABASES = {
     'default': {
         'ENGINE':

@@ -1,0 +1,268 @@
+"""Production guardrails for assistant turns.
+
+Checked in this order before any model call (assistant.views):
+monthly spend cap -> per-user daily token budget -> per-user rate limit ->
+one live stream per user. Then the input is cleaned on the way in and the
+output is sanitized (and checked for a prompt-leak canary) on the way out.
+
+Counters that must be fast and atomic (rate windows, stream lock) live in
+the Django cache (Redis in Docker). Anything about money or tokens is
+computed from the Message ledger in Postgres, so it survives restarts and
+cache flushes.
+"""
+import hashlib
+import hmac
+import logging
+import math
+import re
+import time
+import unicodedata
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal
+from urllib.parse import urlsplit
+
+import markdown
+import nh3
+from django.conf import settings
+from django.core.cache import cache
+from django.db.models import Sum
+from django.utils import timezone
+
+from chat.models import SUPPORT_ROLES
+
+from .models import Message
+
+logger = logging.getLogger('assistant')
+security_logger = logging.getLogger('security')
+
+STREAM_LOCK_SECONDS = 180  # outlives the longest allowed reply; nginx cuts at 120s
+
+
+@dataclass
+class GuardrailError(Exception):
+    code: str
+    message: str
+    status: int
+    retry_after: int | None = None
+
+    def __str__(self):
+        return f'{self.code}: {self.message}'
+
+
+# --------------------------------------------------------------------------
+# Access
+# --------------------------------------------------------------------------
+
+def is_assistant_staff(user) -> bool:
+    return user.is_authenticated and (
+        user.is_staff or user.is_superuser or getattr(user, 'role', None) in SUPPORT_ROLES
+    )
+
+
+def can_use_assistant(user) -> bool:
+    if not settings.ASSISTANT_ENABLED or not user.is_authenticated:
+        return False
+    return is_assistant_staff(user) or not settings.ASSISTANT_STAFF_ONLY
+
+
+# --------------------------------------------------------------------------
+# Input
+# --------------------------------------------------------------------------
+
+def clean_input(raw) -> str:
+    """NFKC-normalise, drop control/format characters (zero-width, bidi
+    overrides, NUL...) except newlines and tabs, and enforce the length cap.
+    Too-long input is rejected, never silently truncated."""
+    if not isinstance(raw, str):
+        raise GuardrailError('invalid_message', 'Send your question as text.', 400)
+
+    text = unicodedata.normalize('NFKC', raw)
+    text = ''.join(ch for ch in text if ch in '\n\t' or unicodedata.category(ch)[0] != 'C')
+    text = re.sub(r'\n{3,}', '\n\n', text).strip()
+
+    if not text:
+        raise GuardrailError('empty_message', 'Type a question first.', 400)
+    if len(text) > settings.ASSISTANT_MAX_INPUT_CHARS:
+        raise GuardrailError(
+            'message_too_long',
+            f'Keep questions under {settings.ASSISTANT_MAX_INPUT_CHARS} characters.',
+            400,
+        )
+    return text
+
+
+# --------------------------------------------------------------------------
+# Rate limit and stream lock (cache)
+# --------------------------------------------------------------------------
+
+def enforce_rate_limit(user_id: int, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    windows = (
+        ('minute', 60, settings.ASSISTANT_RATE_LIMIT_PER_MINUTE),
+        ('day', 86400, settings.ASSISTANT_RATE_LIMIT_PER_DAY),
+    )
+    for name, length, limit in windows:
+        window = int(now // length)
+        key = f'assistant:rate:{name}:{user_id}:{window}'
+        cache.add(key, 0, timeout=length + 5)
+        try:
+            count = cache.incr(key)
+        except ValueError:  # expired between add() and incr()
+            cache.set(key, 1, timeout=length + 5)
+            count = 1
+        if count > limit:
+            raise GuardrailError(
+                'rate_limited',
+                'You are sending questions too quickly. Try again shortly.'
+                if name == 'minute' else
+                "You have reached today's question limit. Try again tomorrow.",
+                429,
+                retry_after=max(1, math.ceil((window + 1) * length - now)),
+            )
+
+
+def _lock_key(user_id: int) -> str:
+    return f'assistant:stream-lock:{user_id}'
+
+
+async def aacquire_stream_lock(user_id: int) -> bool:
+    return await cache.aadd(_lock_key(user_id), 1, timeout=STREAM_LOCK_SECONDS)
+
+
+async def arelease_stream_lock(user_id: int) -> None:
+    await cache.adelete(_lock_key(user_id))
+
+
+# --------------------------------------------------------------------------
+# Token budget and spend cap (Message ledger)
+# --------------------------------------------------------------------------
+
+def _start_of_day():
+    return timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def tokens_used_today(user_id: int) -> int:
+    totals = Message.objects.filter(
+        conversation__user_id=user_id,
+        role=Message.ROLE_ASSISTANT,
+        created_at__gte=_start_of_day(),
+    ).aggregate(i=Sum('input_tokens'), o=Sum('output_tokens'))
+    return (totals['i'] or 0) + (totals['o'] or 0)
+
+
+def enforce_daily_budget(user_id: int) -> None:
+    # Reserve room for a full-length reply before starting one.
+    if tokens_used_today(user_id) + settings.ASSISTANT_MAX_OUTPUT_TOKENS > settings.ASSISTANT_DAILY_TOKEN_BUDGET:
+        reset = _start_of_day() + timedelta(days=1)
+        raise GuardrailError(
+            'daily_budget',
+            "You have used today's assistant allowance. It resets at midnight UTC.",
+            429,
+            retry_after=max(1, math.ceil((reset - timezone.now()).total_seconds())),
+        )
+
+
+def monthly_spend() -> Decimal:
+    month_start = _start_of_day().replace(day=1)
+    key = f'assistant:spend:{month_start:%Y-%m}'
+
+    def compute():
+        total = Message.objects.filter(created_at__gte=month_start).aggregate(s=Sum('cost_usd'))['s']
+        return total or Decimal('0')
+
+    # Cached briefly: the cap may overshoot by at most a minute of traffic.
+    return cache.get_or_set(key, compute, timeout=60)
+
+
+def enforce_monthly_budget() -> None:
+    if monthly_spend() >= Decimal(str(settings.ASSISTANT_MONTHLY_BUDGET_USD)):
+        logger.warning('Assistant monthly budget reached; refusing new turns.')
+        raise GuardrailError(
+            'unavailable',
+            'The assistant is taking a break for now. Please try again later.',
+            503,
+            retry_after=3600,
+        )
+
+
+def enforce_turn_limits(user_id: int) -> None:
+    """All pre-model checks except the stream lock (which is async)."""
+    enforce_monthly_budget()
+    enforce_daily_budget(user_id)
+    enforce_rate_limit(user_id)
+
+
+_warned_unpriced: set[str] = set()
+
+
+def turn_cost(input_tokens: int, output_tokens: int, responses=()) -> Decimal:
+    """USD for one turn. Uses the configured per-million prices when set,
+    otherwise PydanticAI's price table per model response."""
+    pin, pout = settings.ASSISTANT_INPUT_PRICE_PER_MTOK, settings.ASSISTANT_OUTPUT_PRICE_PER_MTOK
+    if pin or pout:
+        return (Decimal(str(pin)) * input_tokens + Decimal(str(pout)) * output_tokens) / Decimal(1_000_000)
+
+    total = Decimal('0')
+    for response in responses:
+        try:
+            total += Decimal(str(response.cost().total_price))
+        except Exception:  # unknown model/provider in the price table
+            name = getattr(response, 'model_name', None) or 'unknown'
+            if name not in _warned_unpriced:
+                _warned_unpriced.add(name)
+                logger.warning(
+                    'No price known for model %s: its spend is not counted towards '
+                    'ASSISTANT_MONTHLY_BUDGET_USD. Set ASSISTANT_*_PRICE_PER_MTOK.', name,
+                )
+    return total
+
+
+# --------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------
+
+# No <img> (markdown-image exfiltration), no tables/HTML blocks, no styles.
+ALLOWED_TAGS = {'p', 'br', 'ul', 'ol', 'li', 'strong', 'em', 'code', 'pre', 'blockquote', 'a'}
+
+
+def _href_allowed(href: str) -> bool:
+    href = href.strip()
+    # Site-relative only: "//host" and "/\host" are protocol-relative in browsers.
+    if href.startswith('/') and href[1:2] not in ('/', '\\'):
+        return True
+    parts = urlsplit(href)
+    return parts.scheme == 'https' and (parts.hostname or '') in settings.ASSISTANT_LINK_ALLOWED_HOSTS
+
+
+def _attribute_filter(tag, attribute, value):
+    if tag == 'a' and attribute == 'href' and not _href_allowed(value):
+        return None
+    return value
+
+
+def render_answer_html(text: str) -> str:
+    html = markdown.markdown(text or '', extensions=['sane_lists'])
+    return nh3.clean(
+        html,
+        tags=ALLOWED_TAGS,
+        attributes={'a': {'href'}},
+        url_schemes={'https'},
+        link_rel='nofollow noopener noreferrer',
+        attribute_filter=_attribute_filter,
+    )
+
+
+def canary() -> str:
+    """A per-deployment secret planted in the system prompt. If it ever
+    shows up in a reply, the prompt is being leaked and the reply is
+    blocked."""
+    digest = hmac.new(settings.SECRET_KEY.encode(), b'assistant-prompt-canary', hashlib.sha256)
+    return f'FHC-{digest.hexdigest()[:20]}'
+
+
+def log_canary_leak(user_id: int, conversation_id) -> None:
+    security_logger.warning(
+        'Assistant reply blocked: system prompt canary leaked (user=%s conversation=%s)',
+        user_id, conversation_id,
+    )

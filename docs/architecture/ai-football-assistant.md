@@ -1,8 +1,8 @@
 # Football Hub — AI Football Assistant: Architecture & Migration Plan
 
 > **ADR status:** Accepted, 2026-12-10.
-> **Progress:** Phases 0 (Foundations) and 1 (Knowledge base) implemented; Phases 2–6 pending.
-> The assistant is off (`ASSISTANT_ENABLED=False`) until Phase 2 ships behind that flag.
+> **Progress:** Phases 0 (Foundations), 1 (Knowledge base) and 2 (Agent + streaming API) implemented; Phases 3–6 pending.
+> The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`) and has no UI until Phase 3.
 
 ### Phase 0: implementation notes
 
@@ -40,6 +40,36 @@ The knowledge base is in the new `assistant` app. It does nothing until `ASSISTA
 - **Retrieval:** `assistant.retrieval.hybrid_search` takes the top 20 by cosine distance and the top 20 by Postgres `websearch` full-text rank (English configuration), merges them with Reciprocal Rank Fusion (k = 60) and returns 6. Vectors from a different embedding model are ignored.
 - **Migration** `assistant.0001_initial` runs `CREATE EXTENSION IF NOT EXISTS vector` first. On a managed Postgres where the app role can't create extensions, an admin must enable `vector` once before migrating.
 - **Tests:** 40 offline tests. A deterministic bag-of-words fake embedder makes retrieval rankings meaningful without network calls.
+
+### Phase 2: implementation notes
+
+The agent, guardrails, memory and the streaming JSON/SSE API live under `/assistant/`.
+
+- **Gate:** every endpoint returns 404 while `ASSISTANT_ENABLED=False`, including the wrong-method responses. Anonymous callers get a 401 JSON response, not a login redirect, because the widget calls these endpoints with `fetch`. With `ASSISTANT_STAFF_ONLY=True`, only staff, superusers and `admin`/`editor` roles get through; anyone else sees a 404. The 2FA, inactivity and CSRF middleware all still apply, which is why the design chose HTTP streaming.
+- **Endpoints:**
+  - `GET/POST conversations/` lists conversations or creates one.
+  - `POST conversations/<uuid>/delete/` deletes one.
+  - `GET conversations/<uuid>/messages/` returns the history.
+  - `POST conversations/<uuid>/messages/` streams one turn.
+  - `POST messages/<id>/feedback/` takes −1, 0 or 1.
+  - Every lookup is scoped to `request.user`, and another user's object returns 404.
+- **Stream events:** `meta` (ids), `tool` (a status label such as "Searching articles…"), `delta` (text), `citations`, `done` (sanitized HTML plus usage) and `error` (a stable `code`). The response is `text/event-stream` with `Cache-Control: no-cache, no-store` and `X-Accel-Buffering: no`. A live run through Daphne showed each event arriving as its own chunk.
+- **Order of checks before the model is called:**
+  1. Input cleaning: NFKC normalization, control and zero-width characters removed, newline runs collapsed, length capped at `ASSISTANT_MAX_INPUT_CHARS`.
+  2. Escalated conversations are rejected with 409.
+  3. Per-user rate limits per minute and per day (429 with `Retry-After`).
+  4. The daily token budget.
+  5. The global monthly USD budget (503 when exhausted).
+  6. A one-stream-per-user lock (429 `busy`).
+- **Budgets are read from the `Message` ledger,** not from separate Redis counters. Every assistant message stores its input and output tokens and `cost_usd`, and the budget checks sum those. The daily check reserves `ASSISTANT_MAX_OUTPUT_TOKENS` before the call. Monthly spend is cached for 60 seconds. Per turn, `UsageLimits` caps the run at 4 model requests and `ASSISTANT_TURN_TOKEN_LIMIT` tokens, and the turn ends with `turn_limit` if either is hit.
+- **Cost:** when `ASSISTANT_INPUT_PRICE_PER_MTOK` and `ASSISTANT_OUTPUT_PRICE_PER_MTOK` are set, they take precedence. Otherwise PydanticAI's price table is used. A model missing from that table counts as $0 and logs a warning once, so **set explicit prices for any such model, or the monthly cap won't work.** Background summaries are not counted toward spend.
+- **Tools** are read-only, and each one takes the user from the server-side `AssistantDeps.user_id`, never from model arguments: `search_articles`, `get_article(slug)` (published posts only, truncated to 1500 words), `get_saved_posts`, `get_user_profile`. Tool output is wrapped in `<document>`, `<user_saved_posts>` and `<user_profile>` tags, and any `<`/`>` in the quoted text is replaced with look-alike characters so it can't close those tags. The system prompt declares everything inside them to be untrusted data. The human-handoff tool comes in Phase 4.
+- **Canary:** a per-deployment code, an HMAC of `SECRET_KEY`, is placed in the instructions. If it appears in an answer, the message is saved as `blocked`, the client gets an `error` event, and the leak is logged to the `security` logger.
+- **Output:** the final answer is rendered from Markdown and passed through `nh3`. The allowlist has no images or tables. Links must be site-relative (not `//` or `/\`) or `https` to a host in `ASSISTANT_LINK_ALLOWED_HOSTS`, and they get `rel="nofollow noopener noreferrer"`. While streaming, the deltas are plain text, and the widget must insert them with `textContent`.
+- **Cancellation:** when the client disconnects, Django's ASGI handler closes the generator. That raises `GeneratorExit` (or `CancelledError`) at the current `yield`. The partial text is saved as `cancelled` with estimated usage, and the stream lock is released in a shielded `finally`. A known limitation: a stream closed before its first event keeps the lock until the 180-second TTL expires, and the reply stays `streaming`.
+- **Memory:** the history is built from completed user/assistant turns, newest first, within about 4,000 tokens. Tool output is never replayed. When older turns fall outside that window, an RQ job (`summarize_conversation_job`) folds them into `Conversation.summary`, which is sent to the model as `<conversation_summary>`. `summarized_through_id` only ever moves forward.
+- **Config checks:** `assistant.E003` fails startup if `ASSISTANT_ENABLED` is set without an `ASSISTANT_MODEL` in `"provider:model"` form. `ASSISTANT_FALLBACK_MODEL` wraps the main model in PydanticAI's `FallbackModel`.
+- **Tests:** 76 offline tests using `FunctionModel`. They cover event order, persistence, cancellation, tool scoping across users, 401, 404 and CSRF responses, rate and budget limits, the canary, sanitization and summaries.
 
 ## Context
 
