@@ -204,6 +204,17 @@ ASSISTANT_MONTHLY_BUDGET_USD = config('ASSISTANT_MONTHLY_BUDGET_USD', default=50
 # everyone else gets the same 404 as when it is disabled.
 ASSISTANT_STAFF_ONLY = config('ASSISTANT_STAFF_ONLY', default=True, cast=bool)
 
+# Once ASSISTANT_STAFF_ONLY is False: the share of logged-in users (0-100)
+# who get the assistant; the rest keep the human live chat. Users are
+# bucketed by a stable keyed hash of their id, so raising the percentage
+# only ever adds people. Staff always have it. Logged-out visitors see the
+# assistant's log-in prompt only at 100.
+ASSISTANT_ROLLOUT_PERCENT = config('ASSISTANT_ROLLOUT_PERCENT', default=100, cast=int)
+
+# Lets ASSISTANT_MODEL=loadtest:stream select the offline load-test model
+# (assistant/loadtest.py). Never enable where real readers can reach it.
+ASSISTANT_ALLOW_LOADTEST_MODEL = config('ASSISTANT_ALLOW_LOADTEST_MODEL', default=False, cast=bool)
+
 # Ceiling for one turn across all its model requests (tool round-trips
 # resend the whole context). Separate from the per-reply output cap.
 ASSISTANT_TURN_TOKEN_LIMIT = config('ASSISTANT_TURN_TOKEN_LIMIT', default=20000, cast=int)

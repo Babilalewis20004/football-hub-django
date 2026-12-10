@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.core.checks import Error, register
 
+from .loadtest import LOADTEST_MODEL
 from .models import EMBEDDING_DIMENSIONS
 
 
@@ -36,5 +37,20 @@ def check_embedding_settings(app_configs, **kwargs):
                 hint='Set ASSISTANT_MODEL, e.g. "anthropic:<model-name>", or set ASSISTANT_ENABLED=False.',
                 id='assistant.E003',
             ))
+
+    if settings.ASSISTANT_MODEL == LOADTEST_MODEL and not settings.ASSISTANT_ALLOW_LOADTEST_MODEL:
+        errors.append(Error(
+            f'ASSISTANT_MODEL is the offline load-test model "{LOADTEST_MODEL}".',
+            hint='Set ASSISTANT_ALLOW_LOADTEST_MODEL=True for a load-test deployment, '
+                 'or configure a real model.',
+            id='assistant.E004',
+        ))
+
+    if not 0 <= settings.ASSISTANT_ROLLOUT_PERCENT <= 100:
+        errors.append(Error(
+            f'ASSISTANT_ROLLOUT_PERCENT is {settings.ASSISTANT_ROLLOUT_PERCENT}.',
+            hint='Use a whole number from 0 to 100.',
+            id='assistant.E005',
+        ))
 
     return errors

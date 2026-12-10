@@ -24,6 +24,7 @@ from blog.models import Bookmark, Post  # noqa: E402
 
 from .embeddings import embeddings_configured  # noqa: E402
 from .indexing import post_plain_text  # noqa: E402
+from .loadtest import LOADTEST_MODEL, loadtest_model  # noqa: E402
 from .retrieval import hybrid_search  # noqa: E402
 
 # Model requests per turn: one answer plus up to three tool round-trips.
@@ -236,6 +237,8 @@ async def request_human_handoff(ctx: RunContext[AssistantDeps], reason: str) -> 
 
 def get_model():
     """The configured model, wrapped with the fallback model if one is set."""
+    if settings.ASSISTANT_MODEL == LOADTEST_MODEL and settings.ASSISTANT_ALLOW_LOADTEST_MODEL:
+        return loadtest_model()
     if settings.ASSISTANT_FALLBACK_MODEL:
         return FallbackModel(settings.ASSISTANT_MODEL, settings.ASSISTANT_FALLBACK_MODEL)
     return settings.ASSISTANT_MODEL

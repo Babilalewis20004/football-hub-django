@@ -38,6 +38,11 @@ security_logger = logging.getLogger('security')
 
 STREAM_LOCK_SECONDS = 180  # outlives the longest allowed reply; nginx cuts at 120s
 
+# Refused requests are not in the Message ledger, so they are counted per
+# day and code in the cache for `manage.py assistant_stats`.
+REJECTION_CODES = ('rate_limited', 'daily_budget', 'unavailable', 'busy')
+REJECTION_COUNTER_SECONDS = 8 * 24 * 3600
+
 
 @dataclass
 class GuardrailError(Exception):
@@ -60,10 +65,31 @@ def is_assistant_staff(user) -> bool:
     )
 
 
+def rollout_bucket(user_id: int) -> int:
+    """0-99, stable per user and not guessable from the id (keyed hash)."""
+    digest = hmac.new(
+        settings.SECRET_KEY.encode(), f'assistant-rollout:{user_id}'.encode(), hashlib.sha256,
+    ).digest()
+    return int.from_bytes(digest[:4], 'big') % 100
+
+
+def rollout_complete() -> bool:
+    """Everyone (who logs in) gets the assistant."""
+    return (
+        settings.ASSISTANT_ENABLED
+        and not settings.ASSISTANT_STAFF_ONLY
+        and settings.ASSISTANT_ROLLOUT_PERCENT >= 100
+    )
+
+
 def can_use_assistant(user) -> bool:
     if not settings.ASSISTANT_ENABLED or not user.is_authenticated:
         return False
-    return is_assistant_staff(user) or not settings.ASSISTANT_STAFF_ONLY
+    if is_assistant_staff(user):
+        return True
+    if settings.ASSISTANT_STAFF_ONLY:
+        return False
+    return rollout_bucket(user.pk) < settings.ASSISTANT_ROLLOUT_PERCENT
 
 
 # --------------------------------------------------------------------------
@@ -132,6 +158,28 @@ async def aacquire_stream_lock(user_id: int) -> bool:
 
 async def arelease_stream_lock(user_id: int) -> None:
     await cache.adelete(_lock_key(user_id))
+
+
+def rejection_key(day, code: str) -> str:
+    return f'assistant:rejected:{day.isoformat()}:{code}'
+
+
+async def arecord_rejection(code: str) -> None:
+    """Count a refused request (429/503) for today. Best effort: monitoring
+    must never turn a clean refusal into a server error."""
+    if code not in REJECTION_CODES:
+        return
+    logger.info('Assistant request refused: %s', code)
+    key = rejection_key(timezone.now().date(), code)
+    try:
+        if not await cache.aadd(key, 1, timeout=REJECTION_COUNTER_SECONDS):
+            await cache.aincr(key)
+    except Exception:  # noqa: BLE001 - cache down or key expired mid-way
+        logger.warning('Could not record an assistant rejection (%s)', code, exc_info=True)
+
+
+def rejection_counts(day) -> dict[str, int]:
+    return {code: int(cache.get(rejection_key(day, code)) or 0) for code in REJECTION_CODES}
 
 
 # --------------------------------------------------------------------------

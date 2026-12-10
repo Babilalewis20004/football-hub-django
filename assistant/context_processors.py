@@ -1,10 +1,11 @@
 from django.conf import settings
 
-from .guardrails import can_use_assistant
+from .guardrails import can_use_assistant, rollout_complete
 
 # Which floating widget base.html renders:
 #   'assistant' - the AI assistant (user may use it)
-#   'login'     - the assistant's log-in prompt (anonymous, after full rollout)
+#   'login'     - the assistant's log-in prompt (anonymous, once the rollout
+#                 is complete: not staff-only and 100%)
 #   'support'   - the legacy human live chat (feature off, or not rolled out
 #                 to this user yet)
 # base.html treats anything else as 'support', so the legacy widget is the
@@ -22,7 +23,7 @@ def assistant_widget(request):
     elif user.is_authenticated:
         mode = WIDGET_ASSISTANT if can_use_assistant(user) else WIDGET_SUPPORT
     else:
-        mode = WIDGET_SUPPORT if settings.ASSISTANT_STAFF_ONLY else WIDGET_LOGIN
+        mode = WIDGET_LOGIN if rollout_complete() else WIDGET_SUPPORT
 
     return {
         'assistant_widget_mode': mode,

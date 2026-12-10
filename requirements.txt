@@ -22,3 +22,5 @@ pgvector==0.5.1
 django-rq==4.2.0
 markdown==3.11.4
 redis==8.2.0
+PyYAML==6.0.4
+httpx==0.28.1

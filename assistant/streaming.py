@@ -61,8 +61,17 @@ class Turn:
 
 def prepare_turn(conversation: Conversation, user_id: int, prompt: str) -> Turn:
     """Persist the question and a placeholder reply, and build the history
-    (which must not include either)."""
+    (which must not include either).
+
+    Runs while the caller holds the user's stream lock, so any other reply
+    of theirs still marked 'streaming' is dead: its stream never started or
+    its process died. Close those off as errors so they don't linger.
+    """
     with transaction.atomic():
+        Message.objects.filter(
+            conversation__user_id=user_id, role=Message.ROLE_ASSISTANT, status=Message.STATUS_STREAMING,
+        ).update(status=Message.STATUS_ERROR)
+
         user_message = Message.objects.create(
             conversation=conversation, role=Message.ROLE_USER, content=prompt,
         )

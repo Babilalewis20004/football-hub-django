@@ -53,9 +53,13 @@ def assistant_endpoint(view):
         if not guardrails.can_use_assistant(user):
             raise Http404
         try:
-            return await view(request, user, *args, **kwargs)
+            response = await view(request, user, *args, **kwargs)
         except GuardrailError as exc:
+            await guardrails.arecord_rejection(exc.code)
             return _error(exc.code, exc.message, exc.status, exc.retry_after)
+        if response.status_code == 429:  # e.g. 'busy', returned rather than raised
+            await guardrails.arecord_rejection('busy')
+        return response
     return wrapped
 
 

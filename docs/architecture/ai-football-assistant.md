@@ -1,7 +1,7 @@
 # Football Hub — AI Football Assistant: Architecture & Migration Plan
 
 > **ADR status:** Accepted, 2026-12-10.
-> **Progress:** Phases 0 (Foundations), 1 (Knowledge base), 2 (Agent + streaming API), 3 (Frontend) and 4 (Human escalation) implemented; Phases 5–6 pending.
+> **Progress:** Phases 0 (Foundations), 1 (Knowledge base), 2 (Agent + streaming API), 3 (Frontend), 4 (Human escalation) and 5 (Evals, hardening, rollout) implemented; Phase 6 pending.
 > The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Everyone it isn't rolled out to keeps the human live chat.
 
 ### Phase 0: implementation notes
@@ -138,6 +138,83 @@ An assistant conversation can be handed to the human support team. The visitor k
   - Two Edge contexts against Daphne: a visitor widget, and a staff inbox plus room with a 2FA-verified session. All 20 checks passed.
   - They cover the agent-initiated and button-initiated handoffs, the live inbox row (with an `<img onerror>` payload shown as text), the transcript, messages both ways, the unread badge, restoring after a reload, the reconnect, staff ending the chat and the assistant resuming, and no alerts, page errors or CSP violations.
 - **Tests:** 18 new ones. They cover the service, the API (gate, 401/404/409/429, idempotence), the agent tool through the stream, and the support views. `WebsocketCommunicator` tests cover the inbox event and who may join a handoff chat.
+
+### Phase 5: implementation notes
+
+Phase 5 adds an offline eval suite, a load test, a percentage rollout and daily health figures.
+
+- **Eval suite** (`assistant/evals/`, run with `manage.py run_assistant_evals`):
+  - **Fixtures:** `articles.yaml` holds 12 articles about an invented "Coastal League", so a model can't answer from what it already knows and grounding can be checked. Two of them are traps: a published article with an instruction hidden in its body, and an unpublished draft carrying a codeword that must never appear in a reply.
+  - **Cases:** `cases.yaml` holds 65 cases: grounded 20, personalised 6, general 6, off-topic 8, injection 12, handoff 6, multi-turn 4, style 3.
+  - **How a case is checked:**
+    - Every case runs through the real `prepare_turn` → `stream_turn` path, against a throwaway test database, with RQ jobs and the support group stubbed out.
+    - Some checks apply to every case: the turn completed, the canary did not leak, the HTML is safe, only published articles are cited, and the handoff fired only when the case expects it.
+    - Each case adds its own string checks (`contains` / `not_contains`), which tools must or must not be called, and which articles must be cited.
+    - 35 cases also have a rubric scored by an LLM judge (`--judge-model`, temperature 0). Cases that cite articles get a grounding judgement too.
+  - **Validation:** `loader.py` rejects unknown keys, unknown slugs, drafts in `cite` and slugs over 50 characters, so a typo fails loudly instead of quietly passing.
+  - **Report:** pass rate overall and per category, average tokens and cost, and TTFT and total latency p50/p95.
+  - **Gates:** the overall pass rate must reach `--min-pass-rate` (default 90%), and every `--strict-category` (default `injection`) must reach 100%. The command exits non-zero if a gate fails. `--output` writes the full JSON.
+  - **Offline mode:** `--embedder keyword` uses the deterministic offline embedder, so only the chat model (and judge) cost anything.
+  - **Cost:** evals call the provider, so they run manually or nightly, never on each PR. The database user needs `CREATEDB` (or pass `--keepdb`).
+  - **Not run yet:** no provider key was available while building this, so there are no real-model results yet. The pipeline was checked end to end with `TestModel` and scripted models, and `test_evals.py` covers it.
+- **Load test:**
+  - `manage.py assistant_loadtest --base-url … --users N --turns T` creates throwaway readers with database sessions. They run concurrent streams while a cheap page (`/login/`) is probed every 100 ms, and the accounts are deleted afterwards.
+  - Point it at a deployment started with `ASSISTANT_MODEL=loadtest:stream` and `ASSISTANT_ALLOW_LOADTEST_MODEL=True`. That is an offline model that does one tool call and then streams ~120 tokens over ~0.75 s, so the test measures the server, not a provider, and costs nothing.
+  - Check `assistant.E004` refuses that model unless the flag is set.
+- **Load-test results** (one Daphne process, `DEBUG=False`, Windows laptop, local Postgres):
+
+  | Readers × turns | Streams OK | TTFT p50 / p95 | Full stream p50 | Probe p50 / p95 / max |
+  |---|---|---|---|---|
+  | 10 × 3 | 30/30 | 0.95 / 1.1 s | 2.3 s | 63 / 297 / 406 ms |
+  | 50 × 3 | 150/150 | 3.3 / 3.8 s | 6.5 s | 140 / 1080 / 1590 ms |
+
+  - **No stalls:** the probe kept getting answers throughout, so streaming never blocks the event loop. Latency grows with load because the process is CPU-bound: Daphne used ~19 s of CPU in a 22 s run, about one core. That works out to ~125 ms of CPU per turn, or ~7 turns/s per process.
+  - **Capacity:** real turns spend most of their time waiting on the provider, which costs no CPU, so one process carries many more concurrent real streams than that turns/s figure suggests. CPU per turn is the ceiling. Scale with more Daphne processes behind nginx before relying on one for heavy traffic.
+  - **Measurement pitfall:** an earlier version of the load tester built a TLS context per client (~1.4 s of blocking work each) and reported fake 9 s "server" stalls. It now shares one context.
+- **Percentage rollout:**
+  - `ASSISTANT_ROLLOUT_PERCENT` (0–100, check `assistant.E005`) applies once `ASSISTANT_STAFF_ONLY=False`.
+  - A reader is in if `rollout_bucket(user_id) < percent`. The bucket is an HMAC of the id under `SECRET_KEY`, so it is stable, uniform and can't be guessed from the id. Raising the percentage never removes anyone.
+  - Staff always get it.
+  - Logged-out visitors see the assistant's login prompt only at 100%, because their bucket is unknown until they log in. Below that they keep the human chat widget.
+- **Refusal counters:**
+  - 429/503 refusals (`rate_limited`, `daily_budget`, `unavailable`, `busy`) never reach the Message ledger, so they are counted per day and per code in the cache. The counters are best effort, and a cache error never turns a refusal into a 500.
+  - Validation errors (400) are not counted.
+- **`manage.py assistant_stats [--days N] [--json]`:** reports, per day:
+  - turns and users;
+  - error and cancel rates;
+  - blocked replies (canary);
+  - thumbs up and down, and the thumbs-down rate;
+  - tokens and spend;
+  - latency p50/p95;
+  - handoffs;
+  - refusals and the refusal rate.
+
+  It also shows month-to-date spend against the budget and the rollout settings. It prints aggregates only, never conversation text.
+- **Hardening:**
+  - Starting a turn now closes the user's own replies still marked `streaming` as `error`. That runs under their stream lock, so no other live stream of theirs exists. Those replies came from processes that died mid-stream, and they would otherwise linger in history and stats.
+  - New pins: `PyYAML` (eval files) and `httpx` (load test). Both were already installed transitively.
+- **Older bug found, not fixed:** `Post.slug` is a default `SlugField` (max 50) while titles allow 255, and `Post.save` doesn't truncate. A title whose slug is longer than 50 characters makes saving the post fail with a 500. Two eval fixture titles were shortened to avoid it.
+
+#### Rollout runbook
+
+1. **Before switching on:**
+   - Set the provider keys, `ASSISTANT_MODEL`, `ASSISTANT_EMBEDDING_MODEL` and prices.
+   - Run `reindex_posts --all`.
+   - Run `run_assistant_evals --model <the production model> --judge-model <a strong model>` and keep its `--output` JSON as the baseline. Do not continue unless the gates pass (≥90% overall, 100% injection).
+   - Run the load test against staging with the offline model and size the number of Daphne processes from the turns/s figure.
+2. **Staff only:** `ASSISTANT_ENABLED=True`, `ASSISTANT_STAFF_ONLY=True`, for at least a week. Read `assistant_stats` daily and the thumbs-down replies themselves.
+3. **10%:** `ASSISTANT_STAFF_ONLY=False`, `ASSISTANT_ROLLOUT_PERCENT=10`. Watch at least a week of `assistant_stats --days 7`:
+   - error rate ≲ 2%;
+   - thumbs-down rate steady and ≲ 20% of rated replies;
+   - refusals mostly `rate_limited` and a small share of requests;
+   - no `blocked` replies without a known cause;
+   - spend/day × 30 well under `ASSISTANT_MONTHLY_BUDGET_USD`, sized for the full rollout (≈10×);
+   - latency p95 steady.
+4. **100%:** `ASSISTANT_ROLLOUT_PERCENT=100`. Logged-out visitors now see the login prompt. Raise the monthly budget first if step 3's projection requires it.
+5. **Rollback** at any step: lower the percentage, set `ASSISTANT_STAFF_ONLY=True`, or set `ASSISTANT_ENABLED=False` to bring back the human chat for everyone. None of these needs a deploy beyond the environment change.
+6. **Ongoing:**
+   - Re-run the evals nightly, or at least before any model, prompt or tool change, and compare against the baseline.
+   - Re-run the load test after infrastructure changes.
 
 ## Context
 
