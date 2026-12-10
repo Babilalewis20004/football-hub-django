@@ -12,6 +12,7 @@ Football Hub is a Django monolith (server-rendered templates + HTMX partials) wi
 - [authentication-flow.md](authentication-flow.md) — the complete login → lockout/CAPTCHA → 2FA → session flow as a single Mermaid flowchart.
 - [realtime-chat-flow.md](realtime-chat-flow.md) — Django Channels architecture in detail, with sequence diagrams for message delivery and chat closure.
 - [technology-stack.md](technology-stack.md) — every confirmed technology, grouped by layer, with what's explicitly absent.
+- [ai-football-assistant.md](ai-football-assistant.md) — ADR and phased migration plan for replacing user-to-staff live chat with an AI Football Assistant (PydanticAI + pgvector + HTTP streaming), keeping human chat as an escalation path.
 
 ## Architecture decisions
 

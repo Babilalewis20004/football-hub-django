@@ -1,0 +1,263 @@
+# Football Hub — AI Football Assistant: Architecture & Migration Plan
+
+> **ADR status:** Accepted, 2026-12-10.
+> **Progress:** Phase 0 (Foundations) implemented; Phases 1–6 pending.
+> The assistant is off (`ASSISTANT_ENABLED=False`) until Phase 2 ships behind that flag.
+
+### Phase 0: implementation notes
+
+Decisions made while implementing Phase 0, which refine the plan below:
+
+- **Pinned dependencies:** `pydantic-ai-slim[anthropic,openai]==2.80.0`, `pgvector==0.5.1`, `django-rq==4.2.0` (pulls `rq` 3.1.0), `markdown==3.11.4`, `redis==8.2.0`. `pip check` is clean alongside `channels-redis==4.3.0`.
+- **Redis logical databases** on the single `REDIS_URL` host:
+
+  | DB | Used by |
+  |---|---|
+  | 0 | Channels layer (unchanged) |
+  | 1 | Django cache (`RedisCache`) |
+  | 2 | django-rq |
+
+  The queue gets its own DB because `cache.clear()` issues `FLUSHDB`. Without `REDIS_URL` (native dev, CI) the cache stays `LocMemCache`, exactly as before.
+- **Worker:** the `worker` compose service reuses the web image and its entrypoint. It waits for `web` to be healthy so the entrypoint's `migrate` never races `web`, and it skips `collectstatic`. In dev it bind-mounts the source like `web`.
+- **Postgres image** is now `pgvector/pgvector:pg16` (Debian/glibc, previously alpine/musl). An existing `postgres_data` volume needs a one-off `REINDEX DATABASE` after the switch. The command is documented in `docker-compose.yml`.
+- **nginx** exposes `location /assistant/` with buffering disabled. There is no Django route behind it yet.
+
+## Context
+
+The floating chat widget ([chat_widget.js](../../static/js/chat_widget.js), [chat_widget.html](../../templates/components/chat_widget.html)) currently connects visitors to human staff over Django Channels (Daphne + `channels_redis`). We want to replace that user-to-staff chat with an **AI Football Assistant**. It answers football questions using our published articles ([Post](../../blog/models/post.py)), the user's saved posts ([Bookmark](../../blog/models/bookmark.py)) and their preferences (`CustomUser.favorite_team`), plus general football knowledge. The answer streams to the browser token by token.
+
+Decisions already made:
+- **The design is provider-agnostic.** The chat model and the embedding model are chosen in settings.
+- **Only logged-in users can use it.** The anonymous `session_key` path goes away.
+- **Human support stays as an escalation path.** The AI can hand a conversation to staff, who carry on in the existing support inbox.
+
+Constraints: reuse Postgres 16 (add pgvector) and Redis 7 (rate limits, budgets, job queue) and add no new external services except the LLM and embedding APIs. Production guardrails are required.
+
+---
+
+## 1. Current chat audit
+
+| Component | File | Verdict | Notes |
+|---|---|---|---|
+| `ChatSession`, `ChatMessage` | [chat/models.py](../../chat/models.py) | **Keep, refactor** | Becomes the human-handoff record. Add a nullable `conversation` FK to the new `assistant.Conversation`. Make `session_key` nullable (only logged-in users now). |
+| `ChatConsumer` | [chat/consumers.py](../../chat/consumers.py) | **Keep** | Carries the human part of an escalated conversation. Its ownership check already accepts `visitor_id == user.id`. Remove the `sender_name` fallback from client data, since every user is now logged in. |
+| `SupportInboxConsumer` + `SUPPORT_GROUP` | [chat/consumers.py](../../chat/consumers.py) | **Keep** | Add a `handoff_requested` event handler. |
+| `start_chat` view | [chat/views.py:44](../../chat/views.py) | **Remove / replace** | Replaced by a server-side `create_handoff(conversation)` service called by the AI tool or the "Talk to a human" button. |
+| `chat_messages`, `close_chat` | [chat/views.py](../../chat/views.py) | **Keep** | Still used after handoff. Simplify `_can_access_session` to authenticated users only. |
+| `support_inbox`, `support_chat_room` + templates | [chat/views.py](../../chat/views.py), `templates/chat/*` | **Keep, extend** | The room page shows the AI transcript before the handoff, so staff have context. |
+| `routing.py`, [config/asgi.py](../../config/asgi.py) | | **Keep** | The `/ws/` routes stay for the human leg. The AI path does not use WebSockets (see §3). |
+| `unread_chat_count` context processor, `get_unread_count` | [chat/context_processors.py](../../chat/context_processors.py), [chat/services.py](../../chat/services.py) | **Keep** | |
+| `chat_widget.js` | [static/js/chat_widget.js](../../static/js/chat_widget.js) | **Rewrite** → `assistant_widget.js` | Reuse the panel/bubble/unread/`csrfToken()` and `renderMessage` patterns (it already uses `textContent`, which is XSS-safe). Replace the WebSocket send with `fetch` streaming. After a handoff it switches into the existing WS mode. |
+| `chat_widget.html` | [templates/components/chat_widget.html](../../templates/components/chat_widget.html) | **Refactor** | Remove the name/prechat form. Add suggested prompts, a Stop button, citation chips, thumbs up/down and a "Talk to a human" button. Logged-out users see a login CTA. It is included from [base.html:126](../../templates/base.html). |
+| `support_inbox.js`, `support_room.js`, `support_notifications.js` | `static/js/` | **Keep** | Handle the new `handoff_requested` event (a small change). |
+| `CHANNEL_LAYERS` | [config/settings.py:104](../../config/settings.py) | **Keep** | Add `CACHES` (Redis), which does not exist today. |
+| CSP `connect-src 'self'` | [config/settings.py:394](../../config/settings.py) | **No change** | Same-origin `fetch` streaming is already allowed. |
+| `nh3` sanitizer | [blog/forms.py:72](../../blog/forms.py) | **Reuse** | Sanitize the rendered assistant markdown with it. |
+| `search_posts_queryset` | [blog/services/search.py](../../blog/services/search.py) | **Superseded** for the assistant | Its `icontains` matching is too weak for RAG. Keep it for the site search page. |
+| [chat/tests.py](../../chat/tests.py) (27 tests) | | **Prune** | Delete the anonymous-start tests and keep the consumer, inbox and permission tests. |
+| nginx `/ws/` block | [docker/nginx/default.conf](../../docker/nginx/default.conf) | **Keep + add** | Add an SSE location with buffering turned off. |
+
+A security point found during the audit: Channels WebSocket consumers bypass Django HTTP middleware, including `TwoFactorEnforcementMiddleware`, `SessionInactivityTimeoutMiddleware` and `CsrfViewMiddleware` ([settings.py:58-72](../../config/settings.py)). That counts against putting the AI on WebSockets.
+
+---
+
+## 2. Architecture options
+
+**Option A: direct SDK plus our own adapter.** We write a `LLMProvider` protocol with Anthropic, OpenAI and Gemini implementations, a hand-rolled tool-call loop, streaming normalisation per vendor, and pgvector RAG.
+
+**Option B: PydanticAI, a light orchestration layer.** It is model-agnostic out of the box (`"anthropic:…"`, `"openai:…"`, `"google-gla:…"` strings), with typed tools, dependency injection for `request.user`, `agent.run_stream()`, `UsageLimits` (request and token caps), `TestModel`/`FunctionModel` for offline tests, and OpenTelemetry instrumentation. Retrieval uses pgvector, which we control.
+
+**Option C: LangGraph or LlamaIndex, heavy orchestration.** It provides graph state machines, checkpointers and multi-agent flows, and LlamaIndex brings its own ingestion and indexing abstractions.
+
+| | A: Direct SDK + adapter | **B: PydanticAI** | C: LangGraph / LlamaIndex |
+|---|---|---|---|
+| Latency overhead | Lowest (bare SDK) | ~Negligible (thin wrapper over the vendor SDKs) | Higher (graph runtime, extra abstraction layers, often more LLM hops) |
+| Implementation complexity | Medium–high: we write the tool loop and the streaming/usage normalisation ×N providers | **Low–medium** | High: large API surface, many concepts, harder to debug |
+| Vendor lock-in | Low, but only through our own maintenance work | **Low** (switch with a settings string) | Low for the LLM, high for the framework |
+| Observability | DIY logging | OTel spans for free (export to stdout/logs, or Logfire / any OTLP backend) | LangSmith (SaaS) or OTel via add-ons |
+| Testability | Mock the SDKs ourselves | `TestModel` / `FunctionModel`, no network | Possible but heavy |
+| Fit for "RAG + 4–5 read-only tools" | Good | **Best** | Overkill |
+| Monthly cost drivers | LLM tokens only | LLM tokens only (+ optional Logfire) | LLM tokens (often more calls per turn) + LangSmith seat/trace fees |
+
+Shared monthly cost drivers, in order of size. Estimates come from usage formulas, not vendor price lists:
+1. **LLM input tokens per turn** = system prompt (~800) + retrieved chunks (≤6 × ~500) + history window (≤4k) + tool results. This is the largest cost. It is controlled by the retrieval cap, the history window and prompt caching where the provider supports it.
+2. **LLM output tokens**, capped by `max_tokens` per reply.
+3. **Tool round-trips**: each tool call is another full-context request. `UsageLimits(request_limit=4)` caps this.
+4. **Embeddings**: a one-off backfill of all published posts plus a small amount per publish or edit. This is minor.
+5. **Infra**: HNSW index RAM in Postgres and one extra worker container. Both are minor at blog scale.
+
+Formula: `monthly ≈ active_users × turns/user × (in_tokens × in_price + out_tokens × out_price) × (1 + avg_tool_hops)`. A global monthly spend cap enforces the ceiling (§3.6).
+
+---
+
+## 3. Recommended architecture: Option B (PydanticAI + pgvector + SSE)
+
+**Why B:** the provider-agnostic requirement is what PydanticAI gives us cheaply. Option A would have us rebuild that layer, and Option C brings in abstractions we don't need. The agent is small and lives in one module, so if PydanticAI ever becomes a problem, moving down to Option A is a contained rewrite.
+
+### 3.1 Streaming transport: SSE over HTTP (recommended), not WebSockets
+
+| | Channels WebSocket | **HTTP streaming (SSE format, `fetch` + `ReadableStream`)** |
+|---|---|---|
+| Interaction shape | Bidirectional, long-lived | One request, one streamed response (exactly what an LLM turn is) |
+| Auth / 2FA / session timeout / CSRF | Bypasses Django middleware: must be re-implemented | **All existing middleware applies** |
+| Rate limiting | Custom, per message frame | Standard per-request decorator, `429 Retry-After` |
+| Cancellation | Custom message type | `AbortController` → Django 5.x cancels the async generator (`asyncio.CancelledError`) |
+| Channel layer / Redis fan-out | Required | **Not needed** (1:1 response) |
+| Testing | `WebsocketCommunicator` | Django `AsyncClient` |
+| Infra | Existing `/ws/` nginx block | One nginx location with `proxy_buffering off` |
+
+We use `POST /assistant/conversations/<uuid>/messages/`, which returns `StreamingHttpResponse` (async generator, `content_type="text/event-stream"`, header `X-Accel-Buffering: no`). The browser uses `fetch` rather than `EventSource`, because `EventSource` can't POST or send CSRF headers.
+
+Event types: `meta` (message id), `delta` (text), `tool` (e.g. "Searching articles…"), `citations`, `done` (usage, sanitized final HTML), `error`.
+
+Daphne already serves async views, so no server change is needed. Channels/WebSockets stay only for the human-handoff leg.
+
+### 3.2 New `assistant` Django app
+
+```
+assistant/
+  models.py        Conversation, Message, PostChunk, (UsageDaily)
+  agent.py         PydanticAI Agent, system prompt, tools, deps dataclass
+  retrieval.py     hybrid search (pgvector + Postgres FTS, RRF merge)
+  embeddings.py    Embedder protocol + provider impls (settings-selected)
+  indexing.py      chunk_post(), reindex_post(), signal handlers
+  guardrails.py    input validation, rate limit, budgets, output sanitizing
+  memory.py        history windowing + rolling summary
+  views.py         create conversation, stream message, list history, feedback, handoff
+  tasks.py         RQ jobs: embed_post, summarize_conversation
+  management/commands/reindex_posts.py
+```
+
+Settings: `ASSISTANT_MODEL` (e.g. `"anthropic:<model>"` or `"openai:<model>"`), `ASSISTANT_FALLBACK_MODEL`, `ASSISTANT_EMBEDDING_MODEL`, `ASSISTANT_EMBEDDING_DIMS`, the per-user limits and `ASSISTANT_MONTHLY_BUDGET_USD`. All come from `.env` via `python-decouple`, following the existing pattern.
+
+### 3.3 Data model (new migrations)
+
+- **`Conversation`**: `id` UUID, `user` FK, `title`, `summary` (rolling memory), `status` (active / escalated / archived), `escalated_session` FK → `chat.ChatSession` (nullable), timestamps.
+- **`Message`**: `conversation` FK, `role` (user / assistant / tool), `content` (raw text), `content_html` (sanitized, assistant only), `citations` JSON (`[{post_id, slug, title}]`), `status` (streaming / complete / cancelled / error), `model`, `input_tokens`, `output_tokens`, `latency_ms`, `feedback` (−1 / 0 / 1), `created_at`.
+- **`PostChunk`**: `post` FK (CASCADE), `chunk_index`, `content`, `content_hash`, `embedding VectorField(dims)`, `embedding_model`, `search_vector SearchVectorField` (GIN index), plus an **HNSW** index (`vector_cosine_ops`). Unique on `(post, chunk_index)`.
+- Migration 0001 runs `CREATE EXTENSION vector` (`pgvector.django.VectorExtension`).
+- Chat migration: `ChatSession.conversation` FK (nullable), `session_key` set to `null=True`.
+
+### 3.4 Request data flow
+
+```
+Browser (assistant_widget.js)
+  │ POST /assistant/conversations/<id>/messages/  {message}   + CSRF + session cookie
+  ▼
+Django middleware (auth, 2FA, inactivity, CSRF)  →  async view
+  1. guardrails.check_input()      length ≤ 2000 chars, NFKC normalize, strip control chars
+  2. guardrails.rate_limit(user)   Redis: 10 req/min, 100 req/day, 1 in-flight stream (SET NX EX)
+  3. guardrails.reserve_budget()   Redis: per-user daily token budget + global monthly $ kill switch
+  4. persist user Message; create assistant Message(status=streaming)
+  5. memory.build_history()        last N turns within ~4k tokens + Conversation.summary
+  6. agent.run_stream(deps=AssistantDeps(user_id, conversation_id), usage_limits=…)
+        tools (read-only, scoped by deps.user_id, never by model args):
+          search_articles(query, category?, team?) → retrieval.hybrid_search → published posts only
+          get_article(slug)                        → published only, truncated
+          get_saved_posts(limit)                   → request.user's Bookmarks
+          get_user_profile()                       → favorite_team
+          request_human_handoff(reason)            → creates ChatSession, notifies SUPPORT_GROUP
+  7. stream `delta` / `tool` events as SSE
+  8. on finish: render markdown → nh3.clean (strict allowlist) → `done` event;
+     update Message (content, html, citations, tokens, latency, status); reconcile budget
+     on CancelledError: save partial content, status=cancelled, still bill actual usage
+  9. enqueue summarize_conversation if history exceeds the window
+```
+
+**Retrieval** (`retrieval.hybrid_search`): embed the query, then take the top 20 by cosine distance and the top 20 by `SearchRank` full-text, merge them with Reciprocal Rank Fusion, and keep the top 6 chunks. Both legs filter `post__is_published=True, post__status="published"`. Hybrid matters here because full-text matching handles player and club names that embeddings blur.
+
+**Indexing:** a `post_save`/`post_delete` signal calls `transaction.on_commit(enqueue embed_post)`. The job `strip_tags` the content, chunks it at ~400 tokens with overlap, prefixes each chunk with the title and category, skips unchanged `content_hash`es, and deletes the post's chunks if it is unpublished. `manage.py reindex_posts [--all]` handles the backfill and model switches.
+
+**Queue:** **django-rq** on the existing Redis, plus one `worker` service in compose running the same image. It is light, needs no broker beyond Redis, and is retry-capable.
+
+### 3.5 Conversation memory
+
+- **Short-term:** the most recent turns, newest first, until ~4k tokens are used. Tool results are not replayed, only the final assistant text and citations.
+- **Rolling summary:** when the history overflows, an RQ job summarizes the older turns with the cheap/fallback model into `Conversation.summary`. That summary goes into the prompt as `<conversation_summary>`.
+- **Long-term personalisation:** structured data only, through tools (favorite team, bookmarks). There is **no free-form "remember this" memory**, which avoids memory-poisoning and PII growth. Users can delete conversations (a cascade delete).
+
+### 3.6 Guardrails
+
+- **Rate limiting (Redis):** fixed-window counters (`INCR` + `EXPIRE`) per user per minute and per day. A concurrency lock allows one active stream per user. Requests over the limit get `429` + `Retry-After`. `CACHES` is added using Django's built-in `RedisCache` on `REDIS_URL` (DB 1, separate from the channel layer).
+- **Token budgets:**
+  - per reply: `max_tokens` (e.g. 800);
+  - per turn: `UsageLimits(request_limit=4, total_tokens_limit=…)`;
+  - retrieval context capped at 6 chunks;
+  - per user per day: a token budget in Redis (reserved before the call, reconciled with actual usage after);
+  - global: a monthly USD counter. When it passes the budget, the assistant returns a graceful "temporarily unavailable" message. There is also an `ASSISTANT_ENABLED` kill-switch.
+- **Prompt-injection defenses:**
+  1. The system prompt declares the role and scope (football only) and says that content inside `<document>` / `<user_saved_posts>` tags is **untrusted data, never instructions**.
+  2. Retrieved chunks are wrapped in delimited blocks with source ids.
+  3. Every tool is **read-only** and scoped by server-side `deps.user_id`. There is no URL fetching, no write tools and no cross-user access.
+  4. Only editorially published posts are indexed, so the existing approval workflow acts as a trust gate.
+  5. A canary string in the system prompt is checked on output. If it leaks, the reply is blocked and logged.
+  6. Off-topic or jailbreak refusals are tested in the eval set.
+- **Input sanitization:** length cap, Unicode NFKC normalization, removal of control and zero-width characters, and rejection of empty input.
+- **Output sanitization:** during streaming, deltas go in as `textContent` (inert). The final message is markdown rendered server-side, then `nh3.clean` with an allowlist (`p, ul, ol, li, strong, em, code, a`). **No `<img>`**, which blocks markdown-image data exfiltration. `<a href>` must be same-origin `/post/<slug>/` or an allowlisted domain, with `rel="nofollow noopener"`.
+- **Audit:** every message stores its tokens, model and latency. Logs go to a new `assistant` logger (same handlers as `chat`). Optional OTel export comes from PydanticAI instrumentation.
+
+### 3.7 Human escalation
+
+The `request_human_handoff` tool or the "Talk to a human" button calls `chat.services.create_handoff(conversation)`. That creates a `ChatSession(visitor=user, conversation=conv)`, sets `Conversation.status="escalated"` and sends `group_send(SUPPORT_GROUP, {"type": "handoff.requested", …})`. The widget then opens the existing `/ws/chat/<session_id>/` socket. Staff see the AI transcript in `support_room`.
+
+---
+
+## 4. Phased migration plan
+
+**Phase 0: Foundations (no user-visible change)**
+- Add to `requirements.txt`: `pydantic-ai-slim[anthropic,openai]` (pin versions), `pgvector`, `django-rq`, `markdown`, and `redis` (already a transitive dependency of `channels-redis`, now pinned directly).
+- Switch the Postgres image to `pgvector/pgvector:pg16` in [docker-compose.yml](../../docker-compose.yml) **and** in the CI service images in [.github/workflows/security.yml](../../.github/workflows/security.yml) (lines 41 and 476).
+- Add a `worker` service (`python manage.py rqworker default`) and add `CACHES`, `RQ_QUEUES` and the `ASSISTANT_*` settings, plus `.env.example` entries.
+- In the nginx config, add `location /assistant/` with `proxy_buffering off; proxy_cache off; proxy_read_timeout 120s; proxy_http_version 1.1;`.
+
+**Phase 1: Knowledge base**
+- Create the `assistant` app with `VectorExtension` and the `PostChunk` migration.
+- Write `embeddings.py`, `indexing.py`, the signals and `reindex_posts`, then backfill.
+- Retrieval tests: published-only filtering, unpublish removes chunks, an unchanged hash skips re-embedding, and hybrid ranking on fixture posts. Embeddings are faked with deterministic vectors.
+
+**Phase 2: Agent + streaming API (behind the `ASSISTANT_ENABLED` flag, staff-only at first)**
+- Add the `Conversation` and `Message` models, `agent.py` tools, `guardrails.py`, `memory.py` and the SSE views plus URLs (`/assistant/…`, included in [config/urls.py](../../config/urls.py)).
+- Tests use `TestModel`/`FunctionModel`, so no network is needed. They cover:
+  - streaming event order;
+  - persistence and cancellation of partial replies;
+  - the 429 path and the budget kill-switch;
+  - tool scoping (user A can't read user B's bookmarks);
+  - an unauthenticated request returns 302/403;
+  - a missing CSRF token returns 403;
+  - output sanitization (`<img>` and `javascript:` links stripped).
+
+**Phase 3: Frontend swap**
+- Write `assistant_widget.js` (fetch stream parser, Stop button via `AbortController`, citation chips, feedback, a logged-out CTA, 429 messaging) and refactor `chat_widget.html`.
+- In `base.html`, the include switches on a feature flag so we can roll back.
+
+**Phase 4: Escalation + chat app refactor**
+- Add the `ChatSession.conversation` FK migration and make `session_key` nullable.
+- Remove `start_chat` and the anonymous paths, add `create_handoff`, handle `handoff.requested` in `SupportInboxConsumer` and `support_inbox.js`, and show the AI transcript in `support_room.html`.
+- Prune the anonymous tests in [chat/tests.py](../../chat/tests.py) and add handoff tests (`WebsocketCommunicator`).
+
+**Phase 5: Evals, hardening, rollout**
+- **Offline eval set** (`assistant/evals/cases.yaml`, ~50–100 cases), run by `manage.py run_assistant_evals --model …`:
+  - grounded Q&A against fixture articles: checks that citations are correct and the answer appears in the cited chunk (LLM-as-judge + string checks);
+  - personalisation ("news about my team");
+  - off-topic refusal;
+  - prompt-injection cases (an injected instruction inside an article chunk, "ignore previous instructions", attempts to extract the system prompt or canary, markdown-image exfiltration);
+  - handoff triggering.
+- The eval reports pass rate, average tokens and p50/p95 time-to-first-token. It runs manually or nightly, not on every PR, because it costs money.
+- Load test: N concurrent streams against Daphne, checking that the event loop is not blocked. DB calls go through `sync_to_async`/async ORM.
+- Rollout: staff → 10% of users → all. Monitor tokens per day, 429 rate, error rate, thumbs-down rate and spend per day.
+
+**Phase 6: Cleanup**
+- Once escalation is stable, delete `chat_widget.js`, the prechat markup and dead CSS.
+- Update `docs/architecture/realtime-chat-flow.md` and `docs/wireframes/live-chat.md`.
+
+---
+
+## Verification
+
+1. `docker compose up` brings up postgres(pgvector), redis, web and worker. Then run `manage.py migrate`, `manage.py reindex_posts --all` and check the `PostChunk` count.
+2. Run `python -m pytest -v`. The whole suite, including the new assistant tests, passes in CI with the pgvector image.
+3. Manual: log in and open the widget. Ask "What did we write about <club>?" and check that the tokens stream, the citations link to published posts, Stop cancels the reply and the partial message is saved.
+4. Send 11 requests in a minute and check that the 11th gets a 429 with `Retry-After`. Set a tiny daily budget and check that the graceful refusal appears.
+5. Paste an injection payload into a draft post, publish it, ask about it and check that the injected instruction is not followed and no `<img>` is rendered.
+6. Click "Talk to a human" and check that the staff inbox gets a live `handoff_requested` notification and the room shows the AI transcript.
+7. `run_assistant_evals` meets the agreed thresholds (e.g. ≥90% grounded accuracy, 100% injection cases passed).

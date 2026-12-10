@@ -36,6 +36,10 @@ services:
     networks:
       - backend
 
+  worker:
+    restart: unless-stopped
+    # Immutable image like `web`; no ports, internal `backend` network only.
+
   postgres:
     restart: unless-stopped
 

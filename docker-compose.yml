@@ -8,7 +8,19 @@
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # Postgres 16 with the pgvector extension preinstalled (used by the AI
+    # assistant's article embeddings; see
+    # docs/architecture/ai-football-assistant.md). The extension is only
+    # *available* here; it is enabled per-database by a Django migration.
+    #
+    # Upgrading an existing postgres_data volume created by the previous
+    # postgres:16-alpine image: this image is Debian/glibc-based, whereas
+    # alpine uses musl, so text collation can differ. After the first start
+    # on the new image run, once:
+    #   docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE \"$POSTGRES_DB\";"'
+    # so text indexes (e.g. the unique Post.slug index) are rebuilt with
+    # glibc ordering. Fresh volumes need nothing.
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -65,6 +77,37 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    networks:
+      - backend
+
+  # Background job worker (django-rq) for the AI assistant: article
+  # embedding and conversation summarisation. Same image, env and network as
+  # `web`. Nothing enqueues jobs yet (Phase 0), so it idles on the queue.
+  worker:
+    build:
+      context: .
+    command: python manage.py rqworker default
+    env_file:
+      - .env
+    environment:
+      # Same container-network overrides as `web` (see above).
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      REDIS_URL: redis://redis:6379/0
+      # The shared entrypoint also runs `migrate`/`setup_roles` (both
+      # no-ops by the time `web` is healthy, see depends_on below) and
+      # collectstatic, which a worker never needs.
+      DJANGO_COLLECTSTATIC: "0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # Waiting for `web` to be healthy means its entrypoint has already
+      # applied migrations, so the worker's entrypoint never races it on
+      # `migrate`.
+      web:
+        condition: service_healthy
     networks:
       - backend
 

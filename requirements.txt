@@ -17,3 +17,8 @@ channels-redis==4.3.0
 daphne==4.2.3
 django-csp==4.0
 python-telegram-bot==22.8
+pydantic-ai-slim[anthropic,openai]==2.80.0
+pgvector==0.5.1
+django-rq==4.2.0
+markdown==3.11.4
+redis==8.2.0

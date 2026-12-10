@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
 from decouple import config
 
 from csp.constants import NONE, NONCE, SELF, UNSAFE_INLINE
@@ -38,6 +40,8 @@ INSTALLED_APPS = [
 
     'channels',
     'csp',
+    # Background job queue (provides `manage.py rqworker`); see RQ_QUEUES.
+    'django_rq',
 
     'crispy_forms',
     'crispy_bootstrap5',
@@ -122,6 +126,74 @@ else:
             'BACKEND': 'channels.layers.InMemoryChannelLayer',
         },
     }
+
+
+def _redis_url_for_db(url, db):
+    """Return `url` pointed at Redis logical database `db`, keeping the
+    scheme, credentials, host and port. Lets one REDIS_URL feed several
+    isolated consumers."""
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, f'/{db}', parts.query, parts.fragment))
+
+
+# Redis logical databases, one per consumer, all on the same REDIS_URL host:
+#   0 - Channels layer (whatever REDIS_URL itself points at, as before)
+#   1 - Django cache (rate-limit / token-budget counters for the assistant)
+#   2 - django-rq job queue
+# The cache and the queue are kept in separate databases because
+# RedisCache.clear() runs FLUSHDB, which must never wipe queued jobs.
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': _redis_url_for_db(REDIS_URL, 1),
+            'KEY_PREFIX': 'fh',
+        },
+    }
+else:
+    # Same as Django's implicit default, so native/CI runs without Redis
+    # behave exactly as before.
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        },
+    }
+
+# django-rq. Only `manage.py rqworker` and (from Phase 1) enqueue calls
+# connect, so a missing Redis doesn't affect anything else at startup.
+RQ_QUEUES = {
+    'default': {
+        'URL': _redis_url_for_db(REDIS_URL or 'redis://localhost:6379', 2),
+        'DEFAULT_TIMEOUT': 300,
+    },
+}
+
+# AI Football Assistant (docs/architecture/ai-football-assistant.md).
+# Off by default: while ASSISTANT_ENABLED is False the existing live chat
+# widget is unchanged and no assistant endpoint is exposed.
+ASSISTANT_ENABLED = config('ASSISTANT_ENABLED', default=False, cast=bool)
+
+# Provider-agnostic model ids in PydanticAI "<provider>:<model>" form, e.g.
+# "anthropic:<model-name>" or "openai:<model-name>". Empty until configured.
+ASSISTANT_MODEL = config('ASSISTANT_MODEL', default='')
+# Cheaper model for conversation summaries and as a fallback.
+ASSISTANT_FALLBACK_MODEL = config('ASSISTANT_FALLBACK_MODEL', default='')
+
+# Embedding model for article retrieval. DIMS fixes the pgvector column
+# size, so changing either requires a reindex (manage.py reindex_posts).
+ASSISTANT_EMBEDDING_MODEL = config('ASSISTANT_EMBEDDING_MODEL', default='')
+ASSISTANT_EMBEDDING_DIMS = config('ASSISTANT_EMBEDDING_DIMS', default=1536, cast=int)
+
+# Per-user guardrails (enforced in Redis via CACHES above).
+ASSISTANT_RATE_LIMIT_PER_MINUTE = config('ASSISTANT_RATE_LIMIT_PER_MINUTE', default=10, cast=int)
+ASSISTANT_RATE_LIMIT_PER_DAY = config('ASSISTANT_RATE_LIMIT_PER_DAY', default=100, cast=int)
+ASSISTANT_DAILY_TOKEN_BUDGET = config('ASSISTANT_DAILY_TOKEN_BUDGET', default=100000, cast=int)
+ASSISTANT_MAX_OUTPUT_TOKENS = config('ASSISTANT_MAX_OUTPUT_TOKENS', default=800, cast=int)
+ASSISTANT_MAX_INPUT_CHARS = config('ASSISTANT_MAX_INPUT_CHARS', default=2000, cast=int)
+
+# Site-wide spend ceiling per calendar month; the assistant degrades to a
+# "temporarily unavailable" reply once estimated spend reaches it.
+ASSISTANT_MONTHLY_BUDGET_USD = config('ASSISTANT_MONTHLY_BUDGET_USD', default=50.0, cast=float)
 
 DATABASES = {
     'default': {

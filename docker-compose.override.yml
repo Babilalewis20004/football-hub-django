@@ -20,3 +20,9 @@ services:
       - .:/app
     ports:
       - "8000:8000"
+
+  worker:
+    # Run jobs against the live-edited source, matching `web` above.
+    # (rqworker does not autoreload: restart the worker after code edits.)
+    volumes:
+      - .:/app
