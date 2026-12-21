@@ -276,6 +276,11 @@ AUTH_PASSWORD_VALIDATORS = [
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 
+# Each log file rolls over at this size, keeping LOG_BACKUP_COUNT old
+# copies, so a burst of traffic (or of junk CSP reports) can't fill the disk.
+LOG_MAX_BYTES = config("LOG_MAX_BYTES", default=10 * 1024 * 1024, cast=int)
+LOG_BACKUP_COUNT = config("LOG_BACKUP_COUNT", default=5, cast=int)
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
@@ -290,28 +295,36 @@ LOGGING = {
     "handlers": {
         "error_file": {
             "level": "ERROR",
-            "class": "logging.FileHandler",
+            "class": "logging.handlers.RotatingFileHandler",
+            "maxBytes": LOG_MAX_BYTES,
+            "backupCount": LOG_BACKUP_COUNT,
             "filename": str(LOG_DIR / "errors.log"),
             "formatter": "standard",
         },
 
         "security_file": {
             "level": "INFO",
-            "class": "logging.FileHandler",
+            "class": "logging.handlers.RotatingFileHandler",
+            "maxBytes": LOG_MAX_BYTES,
+            "backupCount": LOG_BACKUP_COUNT,
             "filename": str(LOG_DIR / "security.log"),
             "formatter": "standard",
         },
 
         "activity_file": {
             "level": "INFO",
-            "class": "logging.FileHandler",
+            "class": "logging.handlers.RotatingFileHandler",
+            "maxBytes": LOG_MAX_BYTES,
+            "backupCount": LOG_BACKUP_COUNT,
             "filename": str(LOG_DIR / "activity.log"),
             "formatter": "standard",
         },
 
         "csp_file": {
             "level": "INFO",
-            "class": "logging.FileHandler",
+            "class": "logging.handlers.RotatingFileHandler",
+            "maxBytes": LOG_MAX_BYTES,
+            "backupCount": LOG_BACKUP_COUNT,
             "filename": str(LOG_DIR / "csp_violations.log"),
             "formatter": "standard",
         },
@@ -426,6 +439,12 @@ OTP_ADMIN_HIDE_SENSITIVE_DATA = True
 # Login attempt lockout (see users.security)
 LOGIN_MAX_FAILED_ATTEMPTS = config("LOGIN_MAX_FAILED_ATTEMPTS", default=5, cast=int)
 LOGIN_LOCKOUT_MINUTES = config("LOGIN_LOCKOUT_MINUTES", default=2, cast=int)
+
+# request.META key holding the real client address when a reverse proxy that
+# overwrites it sits in front (e.g. "HTTP_X_REAL_IP" behind the bundled
+# Nginx). Leave empty when clients connect directly: any header is then
+# client-controlled, and REMOTE_ADDR is used. See users.security.get_client_ip.
+CLIENT_IP_HEADER = config("CLIENT_IP_HEADER", default="")
 
 # Number of consecutive recent failures (see users.security.failed_streak) after
 # which a CAPTCHA is required on the next login attempt for that username.

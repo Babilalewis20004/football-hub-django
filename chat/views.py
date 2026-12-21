@@ -7,7 +7,7 @@ from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from .models import ChatSession
+from .models import CHAT_MESSAGE_MAX_CHARS, ChatSession
 from .permissions import is_support_agent, support_agent_required
 from .services import SUPPORT_GROUP, get_unread_count, notify_support, release_handoff
 
@@ -127,6 +127,7 @@ def support_chat_room(request, session_id):
             'session': session,
             'chat_messages': chat_messages,
             'assistant_transcript': _assistant_transcript(session),
+            'chat_message_max_chars': CHAT_MESSAGE_MAX_CHARS,
             'title': f'Chat with {session.visitor_name}',
         }
     )

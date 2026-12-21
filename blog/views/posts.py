@@ -16,6 +16,10 @@ from blog.services.posts import get_related_posts, can_view_post
 from blog.services.comments import create_comment
 from blog.services.telegram import send_new_post_announcement
 
+# Statuses in which an author (without blog.change_post) may edit their own
+# post - the ones their dashboard offers "Edit" for.
+AUTHOR_EDITABLE_STATUSES = ("draft", "needs_changes")
+
 
 # ---------------------------------------------------------
 # POST DETAIL (public)
@@ -32,7 +36,7 @@ def post_detail(request, slug):
     Post.objects.filter(id=post.id).update(views=F("views") + 1)
     logger.info(f"Post viewed: {post.title} by {request.user if request.user.is_authenticated else 'Anonymous'}")
 
-    comments = post.comments.all()
+    comments = post.comments.select_related("user")
     related_posts = get_related_posts(post)
 
     is_bookmarked = (
@@ -128,10 +132,19 @@ def post_update(request, slug):
 
             return HttpResponseForbidden("You cannot edit another user's post.")
 
-        if post.author == request.user and post.is_published:
-
+        if post.is_published:
             return HttpResponseForbidden("You cannot edit a published post.")
 
+        # Only while the post is the author's to change. Once submitted, an
+        # edit would change what the editor is reviewing - or, after
+        # approval, what gets published - without anyone re-reviewing it.
+        # In review, the author can withdraw it back to a draft first.
+        if post.status not in AUTHOR_EDITABLE_STATUSES:
+            return HttpResponseForbidden(
+                "This post is with the editors. Withdraw it from review to edit it."
+                if post.status == "in_review" else
+                "This post has been approved. Ask an editor to request changes if it needs editing."
+            )
 
     form = PostForm(request.POST or None, request.FILES or None, instance=post)
 

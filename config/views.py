@@ -7,6 +7,9 @@ from django.views.decorators.http import require_POST, require_GET
 
 logger = logging.getLogger("csp")
 
+# A genuine violation report is a few hundred bytes to ~2 KB.
+CSP_REPORT_MAX_BYTES = 16 * 1024
+
 
 @csrf_exempt
 @require_POST
@@ -20,8 +23,20 @@ def csp_report_view(request):
     get turned into policy fixes before the policy is switched from
     Report-Only to enforced.
     """
+    # Unauthenticated and CSRF-exempt, so anyone can post here: refuse
+    # anything bigger than a real report rather than logging it.
     try:
-        report = json.loads(request.body.decode("utf-8"))
+        length = int(request.META.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0
+    if length > CSP_REPORT_MAX_BYTES:
+        return HttpResponse(status=413)
+    body = request.read(CSP_REPORT_MAX_BYTES + 1)
+    if len(body) > CSP_REPORT_MAX_BYTES:
+        return HttpResponse(status=413)
+
+    try:
+        report = json.loads(body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         logger.warning("Received unparseable CSP report from %s", request.META.get("REMOTE_ADDR"))
         return HttpResponse(status=204)

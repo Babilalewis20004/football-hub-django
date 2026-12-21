@@ -13,6 +13,10 @@
 services:
   web:
     restart: unless-stopped
+    environment:
+      # Nginx below overwrites X-Real-IP with the connecting peer, and is
+      # the only way in (web publishes no port), so it can be trusted.
+      CLIENT_IP_HEADER: HTTP_X_REAL_IP
     volumes:
       - media_data:/app/media
       # No static volume: WhiteNoise serves STATIC_ROOT from inside the

@@ -131,8 +131,10 @@ def login_view(request):
 
         # Progressive CAPTCHA: once a username's recent failures cross
         # LOGIN_CAPTCHA_AFTER_ATTEMPTS, the next attempt must include a
-        # solved CAPTCHA before role/credentials are even checked - a
-        # wrong CAPTCHA is treated exactly like a wrong password.
+        # solved CAPTCHA before role/credentials are even checked. A wrong
+        # CAPTCHA is logged but doesn't count towards the lockout (see
+        # users.security.NO_CREDENTIAL_CHECK_REASONS), so locking someone
+        # out takes a solved CAPTCHA per failure.
         if requires_captcha(username):
             captcha_form = LoginCaptchaForm(request.POST)
             if not captcha_form.is_valid():
@@ -140,19 +142,6 @@ def login_view(request):
                     "Login blocked - invalid CAPTCHA for '%s' from IP %s", username, ip_address,
                 )
                 record_attempt(username, ip_address, successful=False, reason="captcha_failed")
-
-                locked, unlock_at = check_lockout(username)
-                if locked:
-                    security_logger.warning(
-                        "Account locked after repeated failures: '%s' from IP %s",
-                        username,
-                        ip_address,
-                    )
-                    return render(
-                        request,
-                        "users/login.html",
-                        {"error": lockout_message(unlock_at), "next": next_url},
-                    )
 
                 return render(
                     request,

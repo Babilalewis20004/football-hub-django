@@ -20,7 +20,7 @@ def like_post(request, slug):
         return HttpResponseForbidden("This post is not published yet.")
 
     # Toggle like
-    if request.user in post.likes.all():
+    if post.likes.filter(pk=request.user.pk).exists():
         post.likes.remove(request.user)
         logger.info(f"{request.user.username} unliked post: {post.slug}")
     else:

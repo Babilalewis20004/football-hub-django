@@ -5,6 +5,8 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.contrib.messages import get_messages
 from django.utils.text import slugify
+from django_otp import DEVICE_ID_SESSION_KEY
+from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from blog.models import (
     Category,
@@ -848,4 +850,105 @@ class PostWorkflowTransitionTests(BaseTestCase):
         messages = list(get_messages(response.wsgi_request))
         self.assertEqual(len(messages), 1)
         self.assertEqual(str(messages[0]), "Deleted successfully")
+
+    def _author_edit(self):
+        self.client.login(username="author", password="Password123!")
+        return self.client.post(
+            reverse("post_update", kwargs={"slug": self.draft.slug}),
+            {"title": self.draft.title, "category": self.category.id, "content": "Swapped in after review."},
+        )
+
+    def test_author_cannot_edit_a_post_under_review_or_approved(self):
+        # Otherwise an approved post could be changed after approval and
+        # then published without anyone reviewing the new content.
+        for status in ("in_review", "approved"):
+            with self.subTest(status=status):
+                Post.objects.filter(pk=self.draft.pk).update(status=status)
+
+                response = self._author_edit()
+
+                self.assertEqual(response.status_code, 403)
+                self.draft.refresh_from_db()
+                self.assertEqual(self.draft.content, "Draft content.")
+                self.assertEqual(self.draft.status, status)
+
+    def test_author_can_edit_a_post_that_needs_changes(self):
+        Post.objects.filter(pk=self.draft.pk).update(status="needs_changes")
+
+        self.assertRedirects(self._author_edit(), reverse("author_dashboard"))
+        self.draft.refresh_from_db()
+        self.assertIn("Swapped in after review.", self.draft.content)
+
+    def test_editor_can_still_edit_an_approved_post(self):
+        Post.objects.filter(pk=self.draft.pk).update(status="approved")
+        self.client.login(username="editor", password="Password123!")
+
+        response = self.client.post(
+            reverse("post_update", kwargs={"slug": self.draft.slug}),
+            {"title": self.draft.title, "category": self.category.id, "content": "Copy-edited."},
+        )
+
+        self.assertRedirects(response, reverse("editor_dashboard"))
+
+
+class PostSaveSafetyTests(BaseTestCase):
+    """Post.save() rules that must hold on every write path - PostForm,
+    the Django admin, the shell - not only through the site's own form."""
+
+    def make(self, title, content="<p>Body.</p>", **extra):
+        return Post.objects.create(title=title, author=self.author, category=self.category, content=content, **extra)
+
+    def test_content_is_sanitized_whatever_the_write_path(self):
+        post = self.make(
+            "Sanitized on save",
+            content='<p onclick="steal()">Hi</p><script>alert(1)</script><img src=x onerror="steal()">',
+        )
+
+        post.refresh_from_db()
+        for dangerous in ("<script", "onclick", "onerror", "alert(1)"):
+            self.assertNotIn(dangerous, post.content)
+        self.assertIn("Hi", post.content)
+
+    def test_admin_edits_are_sanitized(self):
+        admin = User.objects.create_superuser("root", "root@test.com", "Password123!")
+        self.client.force_login(admin)
+        session = self.client.session  # pass the 2FA gate for this admin
+        device = TOTPDevice.objects.create(user=admin, name="d", confirmed=True)
+        session[DEVICE_ID_SESSION_KEY] = device.persistent_id
+        session.save()
+
+        response = self.client.post(
+            reverse("admin:blog_post_change", args=[self.post.pk]),
+            {
+                "title": self.post.title,
+                "slug": self.post.slug,
+                "author": self.author.pk,
+                "category": self.category.pk,
+                "content": "<p>Report</p><script>alert(1)</script>",
+                "tags": "",
+                "views": 0,
+                "status": "published",
+                "is_published": "on",
+                "editor_feedback": "",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.post.refresh_from_db()
+        self.assertNotIn("<script", self.post.content)
+
+    def test_titles_without_ascii_letters_still_get_a_working_url(self):
+        first = self.make("Мбаппе")
+        second = self.make("Мбаппе")
+
+        self.assertEqual((first.slug, second.slug), ("post", "post-1"))
+        self.assertEqual(self.client.get(first.get_absolute_url()).status_code, 403)  # resolves; drafts are hidden
+
+    def test_category_names_without_ascii_letters_get_a_slug(self):
+        self.assertEqual(Category.objects.create(name="Лига").slug, "category")
+
+    def test_generated_excerpt_is_plain_text(self):
+        post = self.make("Excerpt test", content="<p>Salah&nbsp;scored &ndash; again&rsquo;s</p>")
+
+        self.assertEqual(post.excerpt, "Salah scored – again’s")
 

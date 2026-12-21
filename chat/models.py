@@ -3,6 +3,11 @@ from django.db import models
 
 SUPPORT_ROLES = ('admin', 'editor')
 
+# Longest chat message accepted over the socket. Above the assistant
+# widget's own input cap (ASSISTANT_MAX_INPUT_CHARS, 2000 by default), which
+# visitors type into after a handoff; the staff room input uses this value.
+CHAT_MESSAGE_MAX_CHARS = 4000
+
 
 class ChatSession(models.Model):
     """A live chat between a visitor and the support team. Opened only by

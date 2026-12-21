@@ -8,10 +8,12 @@ import logging
 from django.conf import settings
 from django.db import transaction
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse
 
+from . import guardrails
 from .agent import _quote
 from .memory import HISTORY_TOKEN_BUDGET, turns_to_summarize
-from .models import Conversation
+from .models import Conversation, UsageEvent
 
 logger = logging.getLogger('assistant')
 
@@ -54,6 +56,18 @@ def summarize_conversation(conversation_id, *, model=None, budget=HISTORY_TOKEN_
         prompt,
         model=model or summary_model(),
         model_settings={'max_tokens': SUMMARY_MAX_TOKENS},
+    )
+
+    # Summaries are paid for like turns, so they count towards the reader's
+    # daily budget and the monthly cap whether or not the result is kept.
+    responses = [m for m in result.new_messages() if isinstance(m, ModelResponse)]
+    guardrails.record_usage(
+        conversation.user_id,
+        UsageEvent.KIND_SUMMARY,
+        input_tokens=result.usage.input_tokens or 0,
+        output_tokens=result.usage.output_tokens or 0,
+        cost_usd=guardrails.turn_cost(result.usage.input_tokens or 0, result.usage.output_tokens or 0, responses),
+        model=responses[-1].model_name if responses and responses[-1].model_name else str(model or summary_model()),
     )
 
     with transaction.atomic():

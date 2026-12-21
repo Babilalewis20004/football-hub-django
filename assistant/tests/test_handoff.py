@@ -3,10 +3,7 @@ import json
 from unittest import mock
 
 from asgiref.sync import sync_to_async
-from channels.routing import URLRouter
-from channels.testing import WebsocketCommunicator
 from django.contrib.auth import get_user_model
-from django.contrib.sessions.backends.db import SessionStore
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django_otp import DEVICE_ID_SESSION_KEY
@@ -16,7 +13,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from assistant.agent import agent
 from assistant.models import Conversation, Message
 from chat.models import ChatMessage, ChatSession
-from chat.routing import websocket_urlpatterns
+from chat.socket_testing import anonymous_session, connect, logged_in_session
 from chat.services import DEFAULT_HANDOFF_MESSAGE, HANDOFF_REASON_MAX, create_handoff
 
 from .agent_helpers import ENABLED, read_stream, reset_cache, tool_returns
@@ -283,17 +280,15 @@ class HandoffSocketTests(TransactionTestCase):
         self.reader = make_user('reader')
         self.other = make_user('other')
         self.agent = make_user('agent', role='editor')
+        self.agent_device = TOTPDevice.objects.create(user=self.agent, name='test-device', confirmed=True)
         self.conversation = Conversation.objects.create(user=self.reader)
 
-    async def connect(self, path, user):
-        communicator = WebsocketCommunicator(URLRouter(websocket_urlpatterns), path)
-        communicator.scope['user'] = user
-        communicator.scope['session'] = SessionStore()  # no browser session key
-        connected, _ = await communicator.connect()
-        return communicator, connected
+        self.reader_session = logged_in_session(self.reader)
+        self.other_session = logged_in_session(self.other)
+        self.agent_session = logged_in_session(self.agent, otp_device=self.agent_device)
 
     async def test_support_inbox_hears_about_a_handoff(self):
-        inbox, connected = await self.connect('/ws/chat/support/', self.agent)
+        inbox, connected = await connect('/ws/chat/support/', self.agent_session)
         self.assertTrue(connected)
         self.assertEqual((await inbox.receive_json_from())['type'], 'unread.count')
 
@@ -310,14 +305,13 @@ class HandoffSocketTests(TransactionTestCase):
         session, _ = await sync_to_async(create_handoff)(self.conversation)
         path = f'/ws/chat/{session.id}/'
 
-        from django.contrib.auth.models import AnonymousUser
-        for intruder in (self.other, AnonymousUser()):
-            communicator, connected = await self.connect(path, intruder)
+        for intruder in (self.other_session, anonymous_session()):
+            communicator, connected = await connect(path, intruder)
             self.assertFalse(connected, intruder)
 
-        visitor, connected = await self.connect(path, self.reader)
+        visitor, connected = await connect(path, self.reader_session)
         self.assertTrue(connected)
-        staff, connected = await self.connect(path, self.agent)
+        staff, connected = await connect(path, self.agent_session)
         self.assertTrue(connected)
 
         await staff.send_json_to({'message': 'Hi, I can help.'})

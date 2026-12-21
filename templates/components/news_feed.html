@@ -11,7 +11,7 @@
                 By <a href="{% url 'author_posts' post.author.username %}">{{ post.author }}</a>
                 • {{ post.created_at|date:"M d, Y" }}
             </p>
-            <p>{{ post.content|truncatewords:25|safe }}</p>
+            <p>{{ post.excerpt|truncatewords:25 }}</p>
             <p>👁 {{ post.views }} &nbsp;&nbsp; ❤️ {{ post.likes.count }}</p>
             <a href="{{ post.get_absolute_url }}" class="btn btn-primary">Read More</a>
         </div>

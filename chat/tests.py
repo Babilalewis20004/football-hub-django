@@ -1,15 +1,20 @@
 import importlib
+import time
 
+from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
-from django.test import TestCase, Client
+from django.test import TestCase, TransactionTestCase, Client
 from django.urls import reverse
 
 from django_otp import DEVICE_ID_SESSION_KEY
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from assistant.models import Conversation
+from users.middleware import LAST_ACTIVITY_SESSION_KEY, SESSION_INACTIVITY_TIMEOUT
 
-from .models import ChatMessage, ChatSession
+from .consumers import CLOSE_POLICY, CLOSE_UNAUTHORISED, MESSAGE_RATE_LIMIT
+from .models import CHAT_MESSAGE_MAX_CHARS, ChatMessage, ChatSession
+from .socket_testing import connect, logged_in_session
 
 User = get_user_model()
 
@@ -228,3 +233,115 @@ class SupportChatRoomViewTests(ChatBaseTestCase):
         _login_and_verify(self.client, "agent", "Password123!", self.agent_device)
         response = self.client.get(reverse("support_chat_room", kwargs={"session_id": 999999}))
         self.assertEqual(response.status_code, 404)
+
+
+class SocketAuthorisationTests(TransactionTestCase):
+    """Channels skips Django middleware, so the consumers re-apply its rules
+    (2FA, inactivity timeout, session validity, role) from the session
+    store - at connect and again on every message."""
+
+    def setUp(self):
+        self.visitor = User.objects.create_user(username="visitor", password="Password123!")
+        self.agent = User.objects.create_user(username="agent", password="Password123!", role="editor")
+        self.device = TOTPDevice.objects.create(user=self.agent, name="test-device", confirmed=True)
+        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="visitor")
+        self.room = f"/ws/chat/{self.chat.id}/"
+
+    async def assert_rejected(self, session):
+        for path in ("/ws/chat/support/", self.room):
+            communicator, connected = await connect(path, session)
+            self.assertFalse(connected, path)
+
+    async def test_staff_password_only_session_is_rejected(self):
+        # Enrolled but this session never passed the OTP step.
+        await self.assert_rejected(await sync_to_async(logged_in_session)(self.agent))
+
+    async def test_staff_who_owe_enrollment_are_rejected(self):
+        await sync_to_async(self.device.delete)()
+        await self.assert_rejected(await sync_to_async(logged_in_session)(self.agent))
+
+    async def test_staff_session_verified_with_another_users_device_is_rejected(self):
+        other = await sync_to_async(User.objects.create_user)(username="other", password="x", role="editor")
+        their_device = await sync_to_async(TOTPDevice.objects.create)(user=other, name="d", confirmed=True)
+        await self.assert_rejected(
+            await sync_to_async(logged_in_session)(self.agent, otp_device=their_device)
+        )
+
+    async def test_verified_staff_connect(self):
+        session = await sync_to_async(logged_in_session)(self.agent, otp_device=self.device)
+        inbox, connected = await connect("/ws/chat/support/", session)
+        self.assertTrue(connected)
+        await inbox.disconnect()
+
+    async def test_session_idle_past_the_timeout_is_rejected_and_ended(self):
+        def idle_session():
+            session = logged_in_session(self.visitor)
+            session[LAST_ACTIVITY_SESSION_KEY] = time.time() - SESSION_INACTIVITY_TIMEOUT - 1
+            session.save()
+            return session
+
+        session = await sync_to_async(idle_session)()
+
+        communicator, connected = await connect(self.room, session)
+
+        self.assertFalse(connected)
+        self.assertFalse(await sync_to_async(session.exists)(session.session_key))
+
+    async def test_logging_out_elsewhere_closes_the_socket_on_its_next_message(self):
+        session = await sync_to_async(logged_in_session)(self.visitor)
+        communicator, connected = await connect(self.room, session)
+        self.assertTrue(connected)
+
+        await sync_to_async(session.delete)()  # logout in another tab
+        await communicator.send_json_to({"message": "still there?"})
+
+        output = await communicator.receive_output(timeout=5)
+        self.assertEqual((output["type"], output["code"]), ("websocket.close", CLOSE_UNAUTHORISED))
+        self.assertFalse(await ChatMessage.objects.filter(body="still there?").aexists())
+
+    async def test_demoted_staff_lose_the_room_on_their_next_message(self):
+        session = await sync_to_async(logged_in_session)(self.agent, otp_device=self.device)
+        communicator, connected = await connect(self.room, session)
+        self.assertTrue(connected)
+
+        self.agent.role = "reader"
+        await sync_to_async(self.agent.save)()
+        await communicator.send_json_to({"message": "one more"})
+
+        output = await communicator.receive_output(timeout=5)
+        self.assertEqual((output["type"], output["code"]), ("websocket.close", CLOSE_UNAUTHORISED))
+        self.assertFalse(await ChatMessage.objects.filter(body="one more").aexists())
+
+    async def test_password_change_ends_socket_sessions(self):
+        session = await sync_to_async(logged_in_session)(self.visitor)
+        self.visitor.set_password("a-new-password-123")
+        await sync_to_async(self.visitor.save)()
+
+        communicator, connected = await connect(self.room, session)
+        self.assertFalse(connected)
+
+    async def test_oversized_message_closes_the_socket(self):
+        session = await sync_to_async(logged_in_session)(self.visitor)
+        communicator, connected = await connect(self.room, session)
+        self.assertTrue(connected)
+
+        await communicator.send_json_to({"message": "x" * (CHAT_MESSAGE_MAX_CHARS + 1)})
+
+        output = await communicator.receive_output(timeout=5)
+        self.assertEqual((output["type"], output["code"]), ("websocket.close", CLOSE_POLICY))
+        self.assertFalse(await ChatMessage.objects.aexists())
+
+    async def test_message_flood_closes_the_socket(self):
+        session = await sync_to_async(logged_in_session)(self.visitor)
+        communicator, connected = await connect(self.room, session)
+        self.assertTrue(connected)
+
+        for i in range(MESSAGE_RATE_LIMIT + 1):
+            await communicator.send_json_to({"message": f"spam {i}"})
+
+        while True:
+            output = await communicator.receive_output(timeout=5)
+            if output["type"] == "websocket.close":
+                break
+        self.assertEqual(output["code"], CLOSE_POLICY)
+        self.assertEqual(await ChatMessage.objects.acount(), MESSAGE_RATE_LIMIT)

@@ -5,7 +5,7 @@
             <img src="{{ post.featured_image.url }}" alt="{{ post.title }}">
         {% endif %}
         <h3>{{ post.title }}</h3>
-        <p>{{ post.content|truncatewords:15 }}</p>
+        <p>{{ post.excerpt|truncatewords:15 }}</p>
     </a>
     {% endfor %}
 </div>

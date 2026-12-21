@@ -4,6 +4,7 @@ from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import SearchVectorField
 from django.db import models
+from django.utils import timezone
 from pgvector.django import HnswIndex, VectorField
 
 # Size of every stored embedding. It is fixed at the column level because
@@ -147,3 +148,41 @@ class Message(models.Model):
 
     def __str__(self):
         return f'{self.role}: {self.content[:30]}'
+
+
+class UsageEvent(models.Model):
+    """Append-only record of model spend: the source of truth for the
+    per-user daily token budget and the site-wide monthly spend cap.
+
+    Kept apart from Message on purpose. Messages are deleted with their
+    conversation, which readers can do themselves, so a ledger stored on
+    them would let anyone reset their own budget (and shrink the monthly
+    total) by deleting conversations. Nothing here references a
+    conversation or holds any text, and the user link is nulled rather than
+    cascaded when an account is deleted, so the month's spend stays put."""
+
+    KIND_TURN = 'turn'
+    KIND_SUMMARY = 'summary'
+    KIND_CHOICES = [(KIND_TURN, 'Assistant turn'), (KIND_SUMMARY, 'Conversation summary')]
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+    )
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    model = models.CharField(max_length=200, blank=True)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    cost_usd = models.DecimalField(max_digits=12, decimal_places=6, default=0)
+    # A default rather than auto_now_add, so the backfill migration can set it.
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['user', 'created_at'], name='assistant_usage_user_time')]
+
+    def __str__(self):
+        return f'{self.kind} {self.input_tokens}+{self.output_tokens} tok ${self.cost_usd}'

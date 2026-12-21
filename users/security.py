@@ -8,6 +8,10 @@ LOGIN_MAX_FAILED_ATTEMPTS attempts were all failures and the latest one
 happened within the LOGIN_LOCKOUT_MINUTES window. A successful attempt
 breaks the streak, which is how the counter "resets" on successful login.
 
+Only attempts in which a password was actually checked count (see
+NO_CREDENTIAL_CHECK_REASONS): wrong CAPTCHAs and requests refused while
+already locked are recorded but ignored here.
+
 Because lockout is keyed on the submitted username rather than on whether
 that username maps to a real CustomUser, nonexistent usernames lock out
 the same way real ones do - the login view's response is identical either
@@ -32,10 +36,37 @@ LOCKOUT_MESSAGE_TEMPLATE = (
 )
 
 
+# Failed attempts in which no password was checked: a wrong CAPTCHA, or a
+# submission refused because the account was already locked. They stay in
+# the audit trail but don't count towards the lockout - otherwise anyone
+# could keep any account locked without solving a single CAPTCHA, just by
+# sending wrong answers (or by hammering it while locked, which used to
+# push the unlock time back on every request).
+NO_CREDENTIAL_CHECK_REASONS = (
+    "captcha_failed",
+    "admin_captcha_failed",
+    "locked_out",
+    "admin_locked_out",
+)
+
+
 def get_client_ip(request):
-    forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
+    """
+    The client's address, for the audit log.
+
+    By default the TCP peer (REMOTE_ADDR), which can't be forged. Behind a
+    reverse proxy that is the proxy itself, so settings.CLIENT_IP_HEADER can
+    name a header the proxy *overwrites* with the real peer - in production
+    Nginx sets X-Real-IP to $remote_addr (docker/nginx/default.conf), and
+    docker-compose.prod.yml selects it. Never X-Forwarded-For's first entry:
+    Nginx appends to that header, so its first entry is whatever the client
+    chose to send.
+    """
+    header = getattr(settings, "CLIENT_IP_HEADER", "")
+    if header:
+        value = request.META.get(header, "").strip()
+        if value:
+            return value
     return request.META.get("REMOTE_ADDR")
 
 
@@ -48,6 +79,16 @@ def record_attempt(username, ip_address, successful, reason=""):
     )
 
 
+def _credential_attempts(username):
+    """Attempts for `username` in which a password was actually checked,
+    newest first."""
+    return (
+        LoginAttempt.objects.filter(username=username)
+        .exclude(reason__in=NO_CREDENTIAL_CHECK_REASONS)
+        .order_by("-timestamp")
+    )
+
+
 def check_lockout(username):
     """
     Returns (is_locked, unlock_at). `unlock_at` is None when not locked.
@@ -56,10 +97,7 @@ def check_lockout(username):
     if not username:
         return False, None
 
-    recent = list(
-        LoginAttempt.objects.filter(username=username)
-        .order_by("-timestamp")[:MAX_FAILED_ATTEMPTS]
-    )
+    recent = list(_credential_attempts(username)[:MAX_FAILED_ATTEMPTS])
 
     if len(recent) < MAX_FAILED_ATTEMPTS or any(attempt.successful for attempt in recent):
         return False, None
@@ -82,9 +120,7 @@ def failed_streak(username):
     if not username:
         return 0
 
-    recent = LoginAttempt.objects.filter(username=username).order_by("-timestamp")[
-        :MAX_FAILED_ATTEMPTS
-    ]
+    recent = _credential_attempts(username)[:MAX_FAILED_ATTEMPTS]
 
     streak = 0
     for attempt in recent:

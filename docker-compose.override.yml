@@ -20,9 +20,16 @@ services:
       - .:/app
     ports:
       - "8000:8000"
+    # Lets the containers reach a model server on the host (e.g. Ollama at
+    # http://host.docker.internal:11434). Docker Desktop provides this name
+    # already; on Linux it needs the host-gateway mapping.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
   worker:
     # Run jobs against the live-edited source, matching `web` above.
     # (rqworker does not autoreload: restart the worker after code edits.)
     volumes:
       - .:/app
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -8,7 +8,7 @@
         By <a href="{% url 'author_posts' featured_post.author.username %}">{{ featured_post.author }}</a>
         • {{ featured_post.created_at|date:"M d, Y" }}
     </p>
-    <p>{{ featured_post.content|truncatewords:40|safe }}</p>
+    <p>{{ featured_post.excerpt|truncatewords:40 }}</p>
     <a href="{{ featured_post.get_absolute_url }}" class="btn btn-primary">Read More</a>
 </div>
 {% endif %}
