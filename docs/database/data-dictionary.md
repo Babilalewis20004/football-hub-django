@@ -19,7 +19,7 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `username` | CharField | — | Raw submitted login username (may not correspond to a real account) |
-| `ip_address` | GenericIPAddressField | `None` | Derived from `X-Forwarded-For` (first entry) or `REMOTE_ADDR` |
+| `ip_address` | GenericIPAddressField | `None` | `REMOTE_ADDR`, or the header named by `CLIENT_IP_HEADER` when a trusted proxy overwrites it (`X-Real-IP` behind the bundled Nginx). Never `X-Forwarded-For`'s first entry, which the client controls |
 | `successful` | BooleanField | `False` | Whether this attempt authenticated successfully |
 | `reason` | CharField | `""` | Machine-readable failure/success reason code (see [schema.md](schema.md) for the full list) |
 | `timestamp` | DateTimeField | now | When the attempt was recorded |
@@ -36,12 +36,12 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `title` | CharField | — | Post headline; minimum 5 characters enforced by `PostForm.clean_title` |
-| `slug` | SlugField | auto-derived | Permalink segment; recomputed only when the title changes |
+| `slug` | SlugField | auto-derived | Permalink segment; recomputed only when the title changes. `post`, `post-1`, … for titles with no ASCII letters or digits |
 | `author` | FK(CustomUser) | — | Set to `request.user` on creation; not editable via the form |
 | `category` | FK(Category) | — | Selected by the author/editor |
-| `content` | RichTextField | — | CKEditor 4 HTML content; sanitized server-side with `nh3.clean()` |
+| `content` | RichTextField | — | CKEditor 4 HTML content; sanitized with `nh3.clean()` in `Post.save()` on every write path, including the Django admin |
 | `featured_image` | ImageField | `None` | Stored under `MEDIA_ROOT/posts/` |
-| `excerpt` | TextField | auto-derived | Auto-filled from stripped `content[:200]` if left blank |
+| `excerpt` | TextField | auto-derived | Auto-filled with plain text (tags stripped, entities decoded) from `content`, 200 characters, if left blank. Shown on homepage cards |
 | `tags` | TaggableManager | `[]` | Free-form tags via django-taggit |
 | `views` | PositiveIntegerField | `0` | Incremented once per `post_detail` request (no dedup/throttling) |
 | `likes` | M2M(CustomUser) | `[]` | Toggled via the like button |
@@ -107,6 +107,59 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `body` | TextField | — | Message text |
 | `created_at` | DateTimeField | now | |
 | `is_read` | BooleanField | `False` | Only meaningfully tracked for non-staff (visitor) messages; drives `chat.services.get_unread_count` |
+
+## `assistant.PostChunk`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `post` | FK(Post) | — | Published post this slice belongs to |
+| `chunk_index` | PositiveIntegerField | — | Position of the slice within the post |
+| `content` | TextField | — | Plain text that was embedded (title, category and tags prefixed) |
+| `content_hash` | CharField | — | sha256 of `content`, for embedding reuse on re-index |
+| `embedding` | VectorField(1536) | — | Embedding vector for semantic search |
+| `embedding_model` | CharField | — | `"<provider>:<model>"` that produced `embedding` |
+| `search_vector` | SearchVectorField | `None` | Postgres full-text vector for keyword search |
+| `created_at` | DateTimeField | now | |
+
+## `assistant.Conversation`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `id` | UUIDField | random | Unguessable id used in API URLs |
+| `user` | FK(CustomUser) | — | Owner; every endpoint filters by it |
+| `title` | CharField | `""` | First question, truncated |
+| `summary` | TextField | `""` | Rolling summary of older turns |
+| `summarized_through_id` | PositiveBigIntegerField | `None` | Last message folded into `summary` |
+| `status` | CharField | `active` | `active`, `escalated` (handed to staff) or `archived` |
+| `created_at` / `updated_at` | DateTimeField | now | |
+
+## `assistant.Message`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `conversation` | FK(Conversation) | — | |
+| `role` | CharField | — | `user` or `assistant` |
+| `content` | TextField | `""` | Raw question or answer markdown; never rendered as HTML |
+| `content_html` | TextField | `""` | Sanitized answer HTML shown in the widget |
+| `citations` | JSONField | `[]` | Linked articles: `post_id`, `slug`, `title`, `url` |
+| `status` | CharField | `complete` | `streaming`, `complete`, `cancelled`, `error`, `blocked` |
+| `model` | CharField | `""` | Model that produced the reply |
+| `input_tokens` / `output_tokens` | PositiveIntegerField | `0` | Per-reply analytics (budgets read `UsageEvent`) |
+| `cost_usd` | DecimalField | `0` | Per-reply analytics |
+| `latency_ms` | PositiveIntegerField | `None` | Time to finish the reply |
+| `feedback` | SmallIntegerField | `0` | -1, 0 or 1 from the reader |
+| `created_at` | DateTimeField | now | |
+
+## `assistant.UsageEvent`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `user` | FK(CustomUser) | `None` | Who the spend is charged to; nulled (not deleted) when the account is deleted |
+| `kind` | CharField | — | `turn` (an answer, including failed or cancelled ones) or `summary` (background summarisation) |
+| `model` | CharField | `""` | |
+| `input_tokens` / `output_tokens` | PositiveIntegerField | `0` | Summed for the per-user daily token budget |
+| `cost_usd` | DecimalField | `0` | Summed for the site-wide monthly spend cap |
+| `created_at` | DateTimeField | now | |
 
 ## `pages.Feedback`
 

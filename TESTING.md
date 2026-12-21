@@ -4,16 +4,20 @@
 
 This project runs its existing Django `TestCase` suite through `pytest` via `pytest-django`, alongside (not instead of) `python manage.py test`.
 
-- Packages: `pytest==9.1.1`, `pytest-django==4.14.0`, `pytest-cov==7.1.0` (see `requirements.txt`)
+- Packages: `pytest==9.1.1`, `pytest-django==4.14.0`, `pytest-cov==7.1.0` (see `requirements-dev.txt`: `pip install -r requirements-dev.txt`)
 - Config: [pytest.ini](pytest.ini) — sets `DJANGO_SETTINGS_MODULE = config.settings` and test discovery for `tests.py`, `test_*.py`, `*_tests.py`
 - Run the suite: `python -m pytest -v`
 - Run with coverage: `python -m pytest --cov --cov-report=term-missing`
 
-As of the last run, both runners agree on **256 tests** (plus 15 subtests), all passing.
+The suite currently collects **407 tests** (`python -m pytest --collect-only`, 2026-12-21). It needs PostgreSQL with the pgvector extension (the `pgvector/pgvector:pg16` image), because the assistant's migrations create the `vector` extension. CI runs the whole suite on every push (`.github/workflows/security.yml`).
 
-## Current coverage status (whole project)
+Run it outside the Compose `web` container, or unset `REDIS_URL`: `CacheIsolationTests` asserts that tests use the local-memory cache, and Compose sets `REDIS_URL` for the container. The 2026-12-21 review fixes and the tests added for them are listed in [docs/security/review-2026-12-21.md](docs/security/review-2026-12-21.md).
 
-Last measured with `python -m pytest --cov --cov-report=term-missing`:
+Earlier milestone: 256 tests (plus 15 subtests), all passing, before the AI assistant was added.
+
+## Coverage status (whole project, before the AI assistant)
+
+Last measured with `python -m pytest --cov --cov-report=term-missing`, at the 256-test milestone. It has **not** been re-measured since the `assistant` app and the 2026-12-21 fixes landed, so treat these figures as historical:
 
 **Overall: 99% (3362 statements, 44 missed)**
 
@@ -48,7 +52,7 @@ Every app/service/view module is at 100% except the handful below, all of which 
 | `blog/models/category.py` | 67% | Tested — slug auto-generation and the collision retry loop |
 | `blog/views/dashboard.py` | 78% | Tested — `saved_posts()` had no test at all; now covered |
 | `blog/services/telegram.py` | 81% | Tested — not-configured, success, and `TelegramError` paths, all mocked at `_send_message` (not `asyncio.run`, which left dangling un-awaited coroutines and a `RuntimeWarning`) |
-| `users/views.py` | 85% | Tested — `next`-redirect branches in `login_view`, the captcha-failure-that-also-locks-out combination, `profile` POST (valid + invalid), `delete_account`, the "already enrolled" `two_factor_setup` redirect, the OTP-throttled `two_factor_verify` path, `two_factor_regenerate_codes` when 2FA isn't enabled |
+| `users/views.py` | 85% | Tested — `next`-redirect branches in `login_view`, the captcha-failure-that-also-locks-out combination (superseded 2026-12-21: wrong CAPTCHAs no longer count towards lockout, see `WrongCaptchaDoesNotLockOutTests`), `profile` POST (valid + invalid), `delete_account`, the "already enrolled" `two_factor_setup` redirect, the OTP-throttled `two_factor_verify` path, `two_factor_regenerate_codes` when 2FA isn't enabled |
 | `blog/views/comments.py` (`delete_comment`) | 0%, not wired to any URL | **Resolved by wiring it up**, not by testing dead code. `docs/wireframes/comments.md` had already flagged this as a real functional gap (working ownership-check logic, just never registered) and explicitly recommended wiring it in — so it's now registered at `comment/<pk>/delete/` in `blog/urls.py`, with a "Delete" button added to `post_detail.html` for a comment's own author, and tested in `blog/tests/test_comments.py` |
 | `blog/mixins.py` (`AuthorRequiredMixin`) | 0%, unused | **Resolved by deletion.** `docs/architecture/application-architecture.md` already documented it as unused by any view, and every view in this project is function-based (no CBVs exist to attach a `dispatch()` mixin to) — unlike `delete_comment`, there was no real gap here to close, just orphaned code. Deleted rather than tested; docs updated to match |
 

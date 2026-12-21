@@ -2,7 +2,7 @@
 
 Engine: **PostgreSQL** only (`config/settings.py` → `DATABASES.default.ENGINE = 'django.db.backends.postgresql'`, config supplied via `DB_NAME`/`DB_USER`/`DB_PASSWORD`/`DB_HOST`/`DB_PORT` env vars, read with `python-decouple`). SQLite is not used anywhere — `db.sqlite3` is gitignored defensively but no code path creates or reads one; tests run against the same `postgresql` engine defined in settings.
 
-All tables below are current as of migrations: `blog` 0001–0015, `users` 0001–0004, `chat` 0001, `pages` 0001–0002.
+All tables below are current as of migrations: `blog` 0001–0015, `users` 0001–0005, `chat` 0001–0003, `pages` 0001–0002, `assistant` 0001–0003.
 
 ## `users` app
 
@@ -26,7 +26,7 @@ Migration `0003_loginattempt`.
 | `username` | CharField(150) | db_index | **Not a ForeignKey** — stores the raw submitted username string, including attempts against usernames with no matching account, deliberately (see `users/security.py` docstring — avoids turning lockout into a username-enumeration oracle) |
 | `ip_address` | GenericIPAddressField | null, blank | |
 | `successful` | BooleanField | default `False` | |
-| `reason` | CharField(32) | blank | e.g. `locked_out`, `captcha_failed`, `invalid_role`, `invalid_credentials`, `role_mismatch`, `admin_locked_out`, `admin_captcha_failed`, `admin_invalid_login`, `admin_success` |
+| `reason` | CharField(32) | blank | e.g. `locked_out`, `captcha_failed`, `invalid_role`, `invalid_credentials`, `role_mismatch`, `admin_locked_out`, `admin_captcha_failed`, `admin_invalid_login`, `admin_success`. Rows with `captcha_failed`, `admin_captcha_failed`, `locked_out` or `admin_locked_out` (no password was checked) are kept for audit but ignored by the lockout and CAPTCHA logic (`users.security.NO_CREDENTIAL_CHECK_REASONS`) |
 | `timestamp` | DateTimeField | auto_now_add, db_index | |
 
 `Meta.ordering = ["-timestamp"]`.
@@ -39,7 +39,7 @@ Migration `0003_loginattempt`.
 |---|---|---|---|
 | `id` | BigAutoField | PK | |
 | `name` | CharField(100) | unique | |
-| `slug` | SlugField | unique, blank, db_index | Auto-generated from `name` in `save()` if not set, with numeric-suffix collision handling |
+| `slug` | SlugField | unique, blank, db_index | Auto-generated from `name` in `save()` if not set, with numeric-suffix collision handling. Falls back to `category` when the name has no ASCII letters or digits |
 
 `Meta.ordering = ["name"]`; `verbose_name_plural = "Categories"`.
 
@@ -49,12 +49,12 @@ Migration `0003_loginattempt`.
 |---|---|---|---|
 | `id` | BigAutoField | PK | |
 | `title` | CharField(255) | | |
-| `slug` | SlugField | unique, blank, db_index | Auto-generated/re-generated in `save()` only when the title changes or on creation (see code comment — prevents permalink drift) |
+| `slug` | SlugField | unique, blank, db_index | Auto-generated/re-generated in `save()` only when the title changes or on creation (see code comment — prevents permalink drift). ASCII only, to match the `<slug:>` URL converter; a title with no ASCII letters or digits gets `post`, `post-1`, … |
 | `author_id` | FK → `CustomUser` | on_delete=CASCADE, db_index | related_name `posts` |
 | `category_id` | FK → `Category` | on_delete=CASCADE, db_index | related_name `posts` |
-| `content` | RichTextField (django-ckeditor) | | Server-side sanitized via `nh3.clean()` in `PostForm.clean_content` before save |
+| `content` | RichTextField (django-ckeditor) | | Sanitized with `nh3.clean()` in `Post.save()`, so every write path (site form, Django admin, shell) is covered. Rendered with `\|safe` on the post page |
 | `featured_image` | ImageField | upload_to `posts/`, blank, null | |
-| `excerpt` | TextField | blank | Auto-filled from stripped `content[:200]` in `save()` if left blank |
+| `excerpt` | TextField | blank | Auto-filled in `save()` if left blank: tags stripped, HTML entities decoded, whitespace collapsed, first 200 characters. Plain text; the card templates show it autoescaped |
 | `tags` | TaggableManager (django-taggit) | blank | M2M through `taggit.TaggedItem` |
 | `views` | PositiveIntegerField | default 0, db_index | Incremented atomically (`F("views") + 1`) on each `post_detail` view |
 | `likes` | ManyToManyField → `CustomUser` | blank | related_name `liked_posts` |
@@ -140,6 +140,66 @@ No `Meta` class — default ordering (insertion order / PK order).
 
 `Meta.ordering = ["created_at"]`.
 
+## `assistant` app
+
+The AI assistant's knowledge base, conversations and usage ledger. Requires the `pgvector` extension (enabled by `assistant/migrations/0001_initial.py`; the `pgvector/pgvector:pg16` image provides it). See [ai-football-assistant.md](../architecture/ai-football-assistant.md).
+
+### `PostChunk` (table: `assistant_postchunk`)
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | BigAutoField | PK | |
+| `post_id` | FK → `blog.Post` | on_delete=CASCADE | related_name `assistant_chunks`. Only published posts are indexed (`assistant.signals`, `reindex_posts`) |
+| `chunk_index` | PositiveIntegerField | unique together with `post` (`assistant_unique_post_chunk`) | |
+| `content` | TextField | | Plain text (HTML stripped), prefixed with the post's title, category and tags, exactly as embedded |
+| `content_hash` | CharField(64) | | sha256 of `content`; with `embedding_model` decides whether an embedding can be reused on re-index |
+| `embedding` | VectorField(1536) | HNSW index `assistant_chunk_embedding_hnsw` (cosine) | Size fixed by `assistant.models.EMBEDDING_DIMENSIONS`; system check `assistant.E001` enforces `ASSISTANT_EMBEDDING_DIMS` matches |
+| `embedding_model` | CharField(200) | | Model that produced the vector; vector search only compares vectors from the configured model |
+| `search_vector` | SearchVectorField | null; GIN index `assistant_chunk_fts_gin` | Postgres full-text leg of the hybrid search |
+| `created_at` | DateTimeField | auto_now_add | |
+
+### `Conversation` (table: `assistant_conversation`)
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | UUIDField | PK, default `uuid4` | Not sequential: it appears in URLs and must not be guessable. Every endpoint also filters by owner |
+| `user_id` | FK → `CustomUser` | on_delete=CASCADE | related_name `assistant_conversations` |
+| `title` | CharField(200) | blank | First 80 characters of the first question |
+| `summary` | TextField | blank | Rolling summary of turns that fell out of the history window (`assistant.summaries`) |
+| `summarized_through_id` | PositiveBigIntegerField | null | Last `Message.id` the summary covers |
+| `status` | CharField(10) | choices: `active`, `escalated`, `archived`; default `active` | `escalated` while a human handoff is open |
+| `created_at` / `updated_at` | DateTimeField | auto_now_add / auto_now | Index `assistant_conv_user_recent` on (`user`, `-updated_at`) |
+
+### `Message` (table: `assistant_message`)
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | BigAutoField | PK | |
+| `conversation_id` | FK → `Conversation` | on_delete=CASCADE | related_name `messages` |
+| `role` | CharField(10) | choices: `user`, `assistant` | |
+| `content` | TextField | blank | Raw text (question, or the model's markdown). Never rendered as HTML |
+| `content_html` | TextField | blank | Sanitized rendering of an answer (markdown → `nh3` allowlist); the only HTML the widget inserts |
+| `citations` | JSONField | default `[]` | Articles the answer actually links to |
+| `status` | CharField(10) | choices: `streaming`, `complete`, `cancelled`, `error`, `blocked` | `blocked` = output guardrail (prompt-canary) withheld the reply |
+| `model`, `input_tokens`, `output_tokens`, `cost_usd`, `latency_ms` | | | Per-reply analytics for `assistant_stats`. **Not** what the budgets read - see `UsageEvent` |
+| `feedback` | SmallIntegerField | choices -1, 0, 1 | Reader thumbs up/down |
+| `created_at` | DateTimeField | auto_now_add, db_index | Index `assistant_msg_conv_time` on (`conversation`, `created_at`) |
+
+### `UsageEvent` (table: `assistant_usageevent`)
+Migration `0003_usageevent`, which also backfills one row per existing assistant reply that recorded usage.
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | BigAutoField | PK | |
+| `user_id` | FK → `CustomUser` | on_delete=**SET_NULL**, null | `related_name='+'` (no reverse accessor) |
+| `kind` | CharField(10) | choices: `turn`, `summary` | |
+| `model` | CharField(200) | blank | |
+| `input_tokens` / `output_tokens` | PositiveIntegerField | default 0 | |
+| `cost_usd` | DecimalField(12, 6) | default 0 | |
+| `created_at` | DateTimeField | default `timezone.now`, db_index | Index `assistant_usage_user_time` on (`user`, `created_at`) |
+
+The append-only spend ledger that the per-user daily token budget and the site-wide monthly spend cap are computed from (`assistant.guardrails`). Deliberately **not** linked to `Conversation` and holding no text: readers can delete their conversations (which cascades to `Message`), and a ledger stored there would let them reset their own budget. Rows outlive account deletion so the month's spend stays accurate.
+
 ## `pages` app
 
 ### `Feedback` (table: `pages_feedback`)
@@ -172,7 +232,8 @@ No `Meta` class — default ordering (insertion order / PK order).
 |---|---|
 | `blog` | `0001_initial` → `0002_post_views_bookmark` → `0003_comment_parent` → `0004_post_seo_description_post_seo_title` → `0005_post_likes` → `0006_post_excerpt_alter_post_category_and_more` → `0007_alter_category_options_alter_bookmark_post_and_more` → `0008_alter_bookmark_unique_together_and_more` → `0009_post_bookmarks` → `0010_alter_post_options_and_more` → `0011_alter_post_options_post_blog_post_views_9a8dee_idx_and_more` → `0012_alter_post_options` → `0013_post_is_approved_post_status_alter_post_is_published` → `0014_notification` → `0015_post_editor_feedback_post_published_at_and_more` |
 | `users` | `0001_initial` → `0002_customuser_role` → `0003_loginattempt` → `0004_alter_customuser_avatar` → `0005_alter_customuser_role` |
-| `chat` | `0001_initial` |
+| `chat` | `0001_initial` → `0002_assistant_handoff` → `0003_retire_legacy_widget` |
+| `assistant` | `0001_initial` → `0002_conversations` → `0003_usageevent` |
 | `pages` | `0001_initial` → `0002_subscriber` |
 
 This confirms the editorial workflow (`status`, `editor_feedback`, `published_at`, `telegram_announced_at`), 2FA/lockout audit trail, and Telegram integration were all added incrementally after the apps' initial creation — see `git log` for exact dates if needed (not duplicated here per the "don't restate git history" guidance).

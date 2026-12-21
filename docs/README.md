@@ -2,7 +2,7 @@
 
 This documentation describes the **actual current implementation** of the Football Hub Django project, produced by reading the source code directly (models, views, URLs, forms, middleware, signals, services, consumers, templates, static assets, and settings) rather than from feature intent or filenames. Where something couldn't be confirmed from the code, it's marked "Not determinable from the current codebase" rather than assumed.
 
-Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 + a small amount of HTMX, one real-time subsystem (Django Channels, for live chat), and a single PostgreSQL database. It is **not** a live football-data platform — there is no fixtures/scores/standings feature; "Champions League," "La Liga," etc. in the navbar are editorial content categories, not live sports data. See [architecture/system-architecture.md](architecture/system-architecture.md) for the full picture.
+Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 + a small amount of HTMX, an AI Football Assistant (PydanticAI, streamed over SSE, with handoff to staff over Django Channels WebSockets), a Redis-backed job worker, and a single PostgreSQL database with pgvector. It is **not** a live football-data platform — there is no fixtures/scores/standings feature; "Champions League," "La Liga," etc. in the navbar are editorial content categories, not live sports data. See [architecture/system-architecture.md](architecture/system-architecture.md) for the full picture.
 
 ## Contents
 
@@ -18,6 +18,7 @@ Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 +
 - [architecture/authentication-flow.md](architecture/authentication-flow.md) — the complete login → lockout/CAPTCHA → 2FA → session flowchart
 - [architecture/realtime-chat-flow.md](architecture/realtime-chat-flow.md) — Django Channels architecture with sequence diagrams
 - [architecture/technology-stack.md](architecture/technology-stack.md) — every confirmed technology in use, grouped by layer
+- [architecture/ai-football-assistant.md](architecture/ai-football-assistant.md) — the AI assistant: ADR, guardrails, rollout runbook, and [choosing a model provider](architecture/ai-football-assistant.md#choosing-a-model-provider) (hosted, local Ollama, or free tiers)
 
 ### Database design
 - [database/README.md](database/README.md) — database documentation index
@@ -29,6 +30,10 @@ Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 +
 ### UI wireframes
 - [wireframes/README.md](wireframes/README.md) — wireframes index, global layout, and confirmed dead/orphaned frontend code
 - [wireframes/home-page.md](wireframes/home-page.md), [authentication.md](wireframes/authentication.md), [blog.md](wireframes/blog.md), [post-detail.md](wireframes/post-detail.md), [search.md](wireframes/search.md), [profile.md](wireframes/profile.md), [comments.md](wireframes/comments.md), [live-chat.md](wireframes/live-chat.md), [support-inbox.md](wireframes/support-inbox.md), [notifications.md](wireframes/notifications.md), [2fa.md](wireframes/2fa.md), [feedback.md](wireframes/feedback.md), [admin.md](wireframes/admin.md)
+
+### Security reviews
+- [security/review-2026-12-21.md](security/review-2026-12-21.md) — latest code review: findings, fixes, tests, verification and open items
+- [../Football-Hub-Penetration-Test-Report.pdf](../Football-Hub-Penetration-Test-Report.pdf) — penetration test report
 
 ### Existing project documentation (preserved, not duplicated here)
 - [../SECURITY_AUDIT_2026-08-10.md](../SECURITY_AUDIT_2026-08-10.md) — dependency vulnerability audit and Django deployment-check findings
@@ -45,8 +50,8 @@ Recorded here because they were surfaced by cross-checking the codebase against 
 |---|---|---|
 | 1 | *(Resolved.)* At the time, `CustomUser.role` and the Django Group/Permission system (created by `setup_roles`) were two separate mechanisms with no code path that assigned a user to their matching Group automatically. `users.signals.sync_role_group` (a `post_save` signal on `CustomUser`) now keeps them in sync on every role change, and `manage.py backfill_user_roles` repairs any pre-existing account whose Group membership had drifted from its `role`. | `users/signals.py`, `users/management/commands/backfill_user_roles.py` |
 | 2 | *(Resolved.)* At the time, the "Contributor" Django Group had no corresponding `CustomUser.role` value (`role` choices were only `admin`/`editor`/`author`/`reader`). `contributor` is now a full `ROLE_CHOICES` value, assignable through the Django admin's role selector and usable to log in via the public `/login/` form. | `users/models.py: CustomUser.ROLE_CHOICES`, `users/admin.py`, `users/views.py: PUBLIC_LOGIN_ROLES` |
-| 3 | `Post.category` is `on_delete=CASCADE` — deleting a `Category` from Django admin deletes every post in it, including published, live content, with no confirmation specific to that consequence. | `blog/models/post.py` |
-| 4 | `Post.author` is `on_delete=CASCADE` — a user deleting their own account (`delete_account`, self-service) silently deletes every post they've ever authored, including published content, with only a password-confirmation step (no warning about post deletion specifically). | `blog/models/post.py`, `users/views.py: delete_account` |
+| 3 | *(Open; see [review-2026-12-21](security/review-2026-12-21.md#open-items).)* `Post.category` is `on_delete=CASCADE` — deleting a `Category` from Django admin deletes every post in it, including published, live content, with no confirmation specific to that consequence. | `blog/models/post.py` |
+| 4 | *(Open; see [review-2026-12-21](security/review-2026-12-21.md#open-items).)* `Post.author` is `on_delete=CASCADE` — a user deleting their own account (`delete_account`, self-service) silently deletes every post they've ever authored, including published content, with only a password-confirmation step (no warning about post deletion specifically). | `blog/models/post.py`, `users/views.py: delete_account` |
 | 5 | `blog/views/comments.py: delete_comment` is fully implemented (with a correct ownership check) but has no URL registered and no template links to it — unreachable in the running application. | `blog/urls.py`, `blog/views/comments.py`, `templates/blog/post_detail.html` |
 | 6 | `blog/services/search.py: search_posts_queryset` duplicates logic that `blog/views/search.py` re-implements inline instead of calling — dead code, not a second search path. | `blog/services/search.py`, `blog/views/search.py` |
 | 7 | Several template components are defined but never included by any live page: `article_grid.html` (references a `worldcup_posts` variable no view ever sets — implies an unbuilt "World Cup" content section), `bullet_links.html`, `featured_article.html`, `news_feed.html`, `components/sidebar.html`, `blog/includes/sidebar.html` (a second, also-unused sidebar), `slider.html` (+ its JS/CSS), `pagination.html`. | `templates/components/`, `templates/blog/includes/` |
@@ -57,13 +62,17 @@ Recorded here because they were surfaced by cross-checking the codebase against 
 | 12 | CKEditor 4 (bundled by `django-ckeditor`) is end-of-life with unfixed security issues — confirmed by re-running `python manage.py check` for this task, still the one warning present. | `manage.py check` output |
 | 13 | CSP is deployed in Report-Only mode only, not yet enforced (by design, per `CSP_NOTES.md`'s own rollout plan — not treated as a defect here, just recorded for completeness). | `config/settings.py: CONTENT_SECURITY_POLICY_REPORT_ONLY` |
 
-None of these were altered — this was a documentation task only; no application code was modified.
+This table records what the original documentation pass found; items marked *Resolved* were fixed later. Fixes from the 2026-12-21 code review are recorded separately in [security/review-2026-12-21.md](security/review-2026-12-21.md).
 
 ## Validation performed
 
+Latest run, 2026-12-21, after the code-review fixes:
+
 ```text
-python manage.py check   → 1 warning (ckeditor.W001, pre-existing, informational — see issue #12 above), 0 errors
-python -m pytest -v      → 134 passed in 697.4s, 0 failed
+python manage.py check                        → 0 errors, 1 warning (ckeditor.W001, see issue #12)
+python manage.py makemigrations --check       → No changes detected
+python -m pytest --collect-only               → 407 tests
+targeted pytest run (changed areas)           → 242 passed, 1 environment-dependent failure
 ```
 
-Both were run against the project's existing configuration with no code changes made.
+The targeted run, the one failure and what has not been run yet are explained in [security/review-2026-12-21.md § Verification](security/review-2026-12-21.md#verification). The original documentation pass ran 134 tests, all passing.

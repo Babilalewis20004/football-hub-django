@@ -4,6 +4,39 @@
 > **Progress:** All phases (0–6) implemented.
 > The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Since Phase 6 the human-only chat widget is gone: anyone the assistant isn't rolled out to sees **no chat widget**, and staff are reached only through the assistant's handoff. The Phase 3–5 notes below describe the legacy widget as the fallback; that was true until Phase 6.
 
+## Choosing a model provider
+
+`ASSISTANT_MODEL` is a PydanticAI model id, `"<provider>:<model>"`, passed to PydanticAI unchanged (`assistant/agent.py:get_model`). The model **must support tool calling**: a turn can call `search_articles`, `get_article`, `get_saved_posts`, `get_user_profile` and `request_human_handoff`. The installed extras are `pydantic-ai-slim[anthropic,openai]`, so any provider that speaks the OpenAI API works without new dependencies.
+
+| Option | Cost | `.env` | Notes |
+|---|---|---|---|
+| Anthropic / OpenAI | Paid per token | `ASSISTANT_MODEL=anthropic:<model>` + `ANTHROPIC_API_KEY`, or `openai:<model>` + `OPENAI_API_KEY` | The production path. The evals and the rollout runbook assume a hosted model. |
+| **Ollama (local)** | Free; runs on your machine | `ASSISTANT_MODEL=ollama:qwen2.5:7b`<br>`OLLAMA_BASE_URL=http://host.docker.internal:11434/v1` | See below. Prompts never leave the machine. |
+| OpenRouter free tier | Free, rate-limited | `ASSISTANT_MODEL=openrouter:<model>:free` + `OPENROUTER_API_KEY` | Pick a `:free` model that lists tool support. Free tiers may log prompts, so don't send real user data. |
+| Gemini / Groq free tiers | Free, rate-limited | — | Need the `google` / `groq` PydanticAI extras added to `requirements.txt` first; not installed today. |
+| Offline load-test model | Free | `ASSISTANT_MODEL=loadtest:stream` + `ASSISTANT_ALLOW_LOADTEST_MODEL=True` | Canned replies, for exercising the UI and server only. Check `assistant.E004` blocks it unless the flag is set. |
+
+### Running with Ollama
+
+1. Install [Ollama](https://ollama.com) on the host and pull a model that supports tool calling, e.g. `ollama pull qwen2.5:7b` (`llama3.1:8b` is another option; models much below 7B call tools unreliably).
+2. In `.env`:
+
+   ```ini
+   ASSISTANT_ENABLED=True
+   ASSISTANT_MODEL=ollama:qwen2.5:7b
+   # http://localhost:11434/v1 when Django runs natively instead of in Docker
+   OLLAMA_BASE_URL=http://host.docker.internal:11434/v1
+   ```
+
+3. Recreate the containers: `docker compose up -d --force-recreate web worker`. `docker-compose.override.yml` maps `host.docker.internal` to the host for `web` and `worker`; Linux needs that mapping, Docker Desktop provides the name already.
+
+Know these limits before relying on it:
+
+- **No article search.** PydanticAI has no Ollama embedder. Either leave `ASSISTANT_EMBEDDING_MODEL` blank (posts aren't indexed, so `search_articles` finds nothing) or point it at a 1536-dimension embedding provider such as `openai:text-embedding-3-small`. The column size is fixed at 1536 (`assistant.E001`).
+- **Spend reads $0.** PydanticAI's price table doesn't cover local models, so turns are recorded at no cost and the monthly budget never trips. The per-user request and token limits still apply.
+- **Lower quality** than a hosted model: expect weaker tool use and more guardrail refusals. Run `run_assistant_evals --model ollama:<model>` before putting it in front of readers.
+- **Not tested end to end in this repo.** The id resolves through PydanticAI's built-in Ollama provider, but no test, CI job or eval run has used a local model.
+
 ### Phase 0: implementation notes
 
 Decisions made while implementing Phase 0, which refine the plan below:
@@ -61,8 +94,8 @@ The agent, guardrails, memory and the streaming JSON/SSE API live under `/assist
   4. The daily token budget.
   5. The global monthly USD budget (503 when exhausted).
   6. A one-stream-per-user lock (429 `busy`).
-- **Budgets are read from the `Message` ledger,** not from separate Redis counters. Every assistant message stores its input and output tokens and `cost_usd`, and the budget checks sum those. The daily check reserves `ASSISTANT_MAX_OUTPUT_TOKENS` before the call. Monthly spend is cached for 60 seconds. Per turn, `UsageLimits` caps the run at 4 model requests and `ASSISTANT_TURN_TOKEN_LIMIT` tokens, and the turn ends with `turn_limit` if either is hit.
-- **Cost:** when `ASSISTANT_INPUT_PRICE_PER_MTOK` and `ASSISTANT_OUTPUT_PRICE_PER_MTOK` are set, they take precedence. Otherwise PydanticAI's price table is used. A model missing from that table counts as $0 and logs a warning once, so **set explicit prices for any such model, or the monthly cap won't work.** Background summaries are not counted toward spend.
+- **Budgets are read from the `UsageEvent` ledger,** not from separate Redis counters. Every finished, failed or cancelled reply, and every background summary, adds a row with its input and output tokens and `cost_usd`, and the budget checks sum those. The ledger is kept apart from `Message` because readers can delete their conversations (which deletes the messages): a ledger on the messages would let them reset their own budget, and shrink the monthly total, that way. Rows hold no text and outlive account deletion (the user link is nulled). Messages still keep their own token and cost columns for `assistant_stats`. The daily check reserves `ASSISTANT_MAX_OUTPUT_TOKENS` before the call. Monthly spend is cached for 60 seconds. Per turn, `UsageLimits` caps the run at 4 model requests and `ASSISTANT_TURN_TOKEN_LIMIT` tokens, and the turn ends with `turn_limit` if either is hit.
+- **Cost:** when `ASSISTANT_INPUT_PRICE_PER_MTOK` and `ASSISTANT_OUTPUT_PRICE_PER_MTOK` are set, they take precedence. Otherwise PydanticAI's price table is used. A model missing from that table counts as $0 and logs a warning once, so **set explicit prices for any such model, or the monthly cap won't work.** Background summaries count toward the reader's daily budget and the monthly spend.
 - **Tools** are read-only, and each one takes the user from the server-side `AssistantDeps.user_id`, never from model arguments: `search_articles`, `get_article(slug)` (published posts only, truncated to 1500 words), `get_saved_posts`, `get_user_profile`. Tool output is wrapped in `<document>`, `<user_saved_posts>` and `<user_profile>` tags, and any `<`/`>` in the quoted text is replaced with look-alike characters so it can't close those tags. The system prompt declares everything inside them to be untrusted data. The human-handoff tool comes in Phase 4.
 - **Canary:** a per-deployment code, an HMAC of `SECRET_KEY`, is placed in the instructions. If it appears in an answer, the message is saved as `blocked`, the client gets an `error` event, and the leak is logged to the `security` logger.
 - **Output:** the final answer is rendered from Markdown and passed through `nh3`. The allowlist has no images or tables. Links must be site-relative (not `//` or `/\`) or `https` to a host in `ASSISTANT_LINK_ALLOWED_HOSTS`, and they get `rel="nofollow noopener noreferrer"`. While streaming, the deltas are plain text, and the widget must insert them with `textContent`.
@@ -177,7 +210,7 @@ Phase 5 adds an offline eval suite, a load test, a percentage rollout and daily 
   - Staff always get it.
   - Logged-out visitors see the assistant's login prompt only at 100%, because their bucket is unknown until they log in. Below that they kept the human chat widget; since Phase 6 they see no widget.
 - **Refusal counters:**
-  - 429/503 refusals (`rate_limited`, `daily_budget`, `unavailable`, `busy`) never reach the Message ledger, so they are counted per day and per code in the cache. The counters are best effort, and a cache error never turns a refusal into a 500.
+  - 429/503 refusals (`rate_limited`, `daily_budget`, `unavailable`, `busy`) never reach the usage ledger, so they are counted per day and per code in the cache. The counters are best effort, and a cache error never turns a refusal into a 500.
   - Validation errors (400) are not counted.
 - **`manage.py assistant_stats [--days N] [--json]`:** reports, per day:
   - turns and users;
@@ -247,7 +280,7 @@ Phase 6 retires the human-only chat widget and the anonymous chat path. A live c
 
 ## Context
 
-The floating chat widget ([chat_widget.js](../../static/js/chat_widget.js), [chat_widget.html](../../templates/components/chat_widget.html)) currently connects visitors to human staff over Django Channels (Daphne + `channels_redis`). We want to replace that user-to-staff chat with an **AI Football Assistant**. It answers football questions using our published articles ([Post](../../blog/models/post.py)), the user's saved posts ([Bookmark](../../blog/models/bookmark.py)) and their preferences (`CustomUser.favorite_team`), plus general football knowledge. The answer streams to the browser token by token.
+The floating chat widget (`chat_widget.js`, `chat_widget.html`; both removed in Phase 6) currently connects visitors to human staff over Django Channels (Daphne + `channels_redis`). We want to replace that user-to-staff chat with an **AI Football Assistant**. It answers football questions using our published articles ([Post](../../blog/models/post.py)), the user's saved posts ([Bookmark](../../blog/models/bookmark.py)) and their preferences (`CustomUser.favorite_team`), plus general football knowledge. The answer streams to the browser token by token.
 
 Decisions already made:
 - **The design is provider-agnostic.** The chat model and the embedding model are chosen in settings.
@@ -270,8 +303,8 @@ Constraints: reuse Postgres 16 (add pgvector) and Redis 7 (rate limits, budgets,
 | `support_inbox`, `support_chat_room` + templates | [chat/views.py](../../chat/views.py), `templates/chat/*` | **Keep, extend** | The room page shows the AI transcript before the handoff, so staff have context. |
 | `routing.py`, [config/asgi.py](../../config/asgi.py) | | **Keep** | The `/ws/` routes stay for the human leg. The AI path does not use WebSockets (see §3). |
 | `unread_chat_count` context processor, `get_unread_count` | [chat/context_processors.py](../../chat/context_processors.py), [chat/services.py](../../chat/services.py) | **Keep** | |
-| `chat_widget.js` | [static/js/chat_widget.js](../../static/js/chat_widget.js) | **Rewrite** → `assistant_widget.js` | Reuse the panel/bubble/unread/`csrfToken()` and `renderMessage` patterns (it already uses `textContent`, which is XSS-safe). Replace the WebSocket send with `fetch` streaming. After a handoff it switches into the existing WS mode. |
-| `chat_widget.html` | [templates/components/chat_widget.html](../../templates/components/chat_widget.html) | **Refactor** | Remove the name/prechat form. Add suggested prompts, a Stop button, citation chips, thumbs up/down and a "Talk to a human" button. Logged-out users see a login CTA. It is included from [base.html:126](../../templates/base.html). |
+| `chat_widget.js` | `static/js/chat_widget.js` (removed in Phase 6) | **Rewrite** → `assistant_widget.js` | Reuse the panel/bubble/unread/`csrfToken()` and `renderMessage` patterns (it already uses `textContent`, which is XSS-safe). Replace the WebSocket send with `fetch` streaming. After a handoff it switches into the existing WS mode. |
+| `chat_widget.html` | `templates/components/chat_widget.html` (removed in Phase 6) | **Refactor** | Remove the name/prechat form. Add suggested prompts, a Stop button, citation chips, thumbs up/down and a "Talk to a human" button. Logged-out users see a login CTA. It is included from [base.html:126](../../templates/base.html). |
 | `support_inbox.js`, `support_room.js`, `support_notifications.js` | `static/js/` | **Keep** | Handle the new `handoff_requested` event (a small change). |
 | `CHANNEL_LAYERS` | [config/settings.py:104](../../config/settings.py) | **Keep** | Add `CACHES` (Redis), which does not exist today. |
 | CSP `connect-src 'self'` | [config/settings.py:394](../../config/settings.py) | **No change** | Same-origin `fetch` streaming is already allowed. |
@@ -351,7 +384,7 @@ assistant/
   management/commands/reindex_posts.py
 ```
 
-Settings: `ASSISTANT_MODEL` (e.g. `"anthropic:<model>"` or `"openai:<model>"`), `ASSISTANT_FALLBACK_MODEL`, `ASSISTANT_EMBEDDING_MODEL`, `ASSISTANT_EMBEDDING_DIMS`, the per-user limits and `ASSISTANT_MONTHLY_BUDGET_USD`. All come from `.env` via `python-decouple`, following the existing pattern.
+Settings: `ASSISTANT_MODEL` (e.g. `"anthropic:<model>"`, `"openai:<model>"` or a free alternative; see [Choosing a model provider](#choosing-a-model-provider)), `ASSISTANT_FALLBACK_MODEL`, `ASSISTANT_EMBEDDING_MODEL`, `ASSISTANT_EMBEDDING_DIMS`, the per-user limits and `ASSISTANT_MONTHLY_BUDGET_USD`. All come from `.env` via `python-decouple`, following the existing pattern.
 
 ### 3.3 Data model (new migrations)
 

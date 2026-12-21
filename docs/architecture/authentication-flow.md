@@ -12,7 +12,7 @@ flowchart TD
     D --> B
     C -- "Not locked" --> E{"requires_captcha(username)?<br/>(failure streak >= LOGIN_CAPTCHA_AFTER_ATTEMPTS)"}
     E -- "Yes" --> F{"CAPTCHA valid?"}
-    F -- "No" --> G["record_attempt(reason=captcha_failed)<br/>Re-check lockout (may have just tripped)"]
+    F -- "No" --> G["record_attempt(reason=captcha_failed)<br/>(logged only: no password was checked,<br/>so it never counts towards the lockout)"]
     G --> C
     F -- "Yes" --> H
     E -- "No" --> H{"role in (editor, author, contributor, reader)?"}

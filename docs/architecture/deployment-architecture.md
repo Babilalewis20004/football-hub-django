@@ -40,18 +40,24 @@ not because it's now the primary source of truth.
                        |          +----+-----------+---+
                        |               |           |
                        v               v           v
-                 media_data       postgres:5432  redis:6379
-                 (volume)         (internal only) (internal only)
-                                       |
-                                 postgres_data
-                                 (volume)
+                 media_data       postgres:5432  redis:6379  <---+
+                 (volume)         (pgvector,     (internal)      |
+                                   internal)                     |
+                                       |                +--------+--------+
+                                 postgres_data          |  worker         |
+                                 (volume)               |  rqworker       |
+                                                        |  (same image)   |
+                                                        +-----------------+
 ```
 
-Production (`docker-compose.yml` + `docker-compose.prod.yml`): four
-containers — `nginx`, `web`, `postgres`, `redis` — on one internal Docker
-network (`backend`). Development (`docker-compose.yml` +
+Production (`docker-compose.yml` + `docker-compose.prod.yml`): five
+containers — `nginx`, `web`, `worker`, `postgres`, `redis` — on one internal
+Docker network (`backend`). `worker` runs `manage.py rqworker default` from
+the web image for the assistant's background jobs (post indexing,
+conversation summaries); it starts only after `web` is healthy, so the two
+never race on `migrate`. Development (`docker-compose.yml` +
 `docker-compose.override.yml`, the default for plain `docker compose up`):
-three containers, no `nginx` — `web` runs `manage.py runserver` directly
+four containers, no `nginx` — `web` runs `manage.py runserver` directly
 on a published `:8000`, with the project directory bind-mounted for live
 editing, since a single-host dev loop doesn't need the media-serving proxy
 that production requires.
@@ -212,6 +218,16 @@ deploy the same image described here.
 | `LOGIN_CAPTCHA_AFTER_ATTEMPTS` | No | `2` | Progressive CAPTCHA threshold |
 | `SESSION_INACTIVITY_TIMEOUT` | No | `300` (5 min) | Session auto-logout window |
 | `CSP_VIOLATION_REPORT_PATH` | No | `/csp-report/` | CSP report-collection endpoint |
+| `CLIENT_IP_HEADER` | No | `""` (use `REMOTE_ADDR`) | `request.META` key holding the client IP set by *your* proxy. `docker-compose.prod.yml` sets `HTTP_X_REAL_IP`. Never point it at `X-Forwarded-For`. |
+| `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` | No | `10485760`, `5` | Size-based rotation for each file under `logs/` |
+| `ASSISTANT_ENABLED` | No | `False` | Master switch; every `/assistant/` endpoint 404s while off |
+| `ASSISTANT_MODEL`, `ASSISTANT_FALLBACK_MODEL` | Yes when enabled | `""` | PydanticAI `"<provider>:<model>"` ids, plus that provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) or `OLLAMA_BASE_URL` for a local Ollama server |
+| `ASSISTANT_EMBEDDING_MODEL`, `ASSISTANT_EMBEDDING_DIMS` | No | `""`, `1536` | Article indexing; blank disables search. Dims must be 1536 (`assistant.E001`) |
+| `ASSISTANT_STAFF_ONLY`, `ASSISTANT_ROLLOUT_PERCENT` | No | `True`, `100` | Who sees the assistant |
+| `ASSISTANT_RATE_LIMIT_PER_MINUTE`, `ASSISTANT_RATE_LIMIT_PER_DAY`, `ASSISTANT_DAILY_TOKEN_BUDGET`, `ASSISTANT_TURN_TOKEN_LIMIT`, `ASSISTANT_MAX_OUTPUT_TOKENS`, `ASSISTANT_MAX_INPUT_CHARS` | No | `10`, `100`, `100000`, `20000`, `800`, `2000` | Per-user and per-turn limits |
+| `ASSISTANT_MONTHLY_BUDGET_USD`, `ASSISTANT_INPUT_PRICE_PER_MTOK`, `ASSISTANT_OUTPUT_PRICE_PER_MTOK` | No | `50`, `0`, `0` | Site-wide spend cap; prices override PydanticAI's price table |
+| `ASSISTANT_LINK_ALLOWED_HOSTS` | No | `""` | Extra hosts the assistant may link to |
+| `ASSISTANT_ALLOW_LOADTEST_MODEL` | No | `False` | Permits the offline `loadtest:stream` model; never enable in production |
 
 `SECRET_KEY` and the five `DB_*` variables have no defaults in code — the application will refuse to start without them, which is a deliberate secrets-handling choice (confirmed correct in `SECURITY_AUDIT_2026-08-10.md`).
 
@@ -222,7 +238,8 @@ deploy the same image described here.
 | `DEBUG` | Defaults `False`, but typically set `True` in local `.env` | Must be `False` |
 | Database | PostgreSQL (same engine as prod — **no SQLite fallback exists**) | PostgreSQL |
 | Channel layer | `InMemoryChannelLayer` (default, no `REDIS_URL`) | `RedisChannelLayer` (required if running >1 worker) |
-| ASGI server | `manage.py runserver` (Daphne-integrated via `INSTALLED_APPS`) | Not documented in-repo — implied to be Daphne (and possibly Gunicorn as a process manager) run directly, per dependencies |
+| Cache / job queue | `LocMemCache`; no queue without `REDIS_URL` (Compose always sets it) | Redis DB 1 / DB 2, plus the `worker` container |
+| ASGI server | `manage.py runserver` (Daphne-integrated via `INSTALLED_APPS`) | `daphne -b 0.0.0.0 -p 8000 config.asgi:application` (`docker/entrypoint.sh`) |
 | HTTPS | Off (`SECURE_SSL_REDIRECT=False` etc., correct for local HTTP) | Must be turned on via env vars once a reverse proxy terminates TLS in front |
 | Media serving | Django serves `/media/` directly (`DEBUG=True` conditional route) | **Not handled by this codebase** — needs a reverse proxy or other mechanism outside the repo |
 | Static files | WhiteNoise serves from `STATIC_ROOT` after `collectstatic` | Same — WhiteNoise works identically in both, no separate CDN/static server required for correctness |
