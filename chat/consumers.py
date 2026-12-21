@@ -1,17 +1,68 @@
 import json
 import logging
+import time
+from collections import deque
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
-from .models import ChatSession, ChatMessage
-from .permissions import is_support_agent
+from .models import CHAT_MESSAGE_MAX_CHARS, ChatSession, ChatMessage
+from .permissions import is_support_agent, socket_session_user
 from .services import SUPPORT_GROUP, get_unread_count
 
 logger = logging.getLogger('chat')
+security_logger = logging.getLogger('security')
+
+# Re-check the session at most this often before forwarding a broadcast to
+# a socket. Inbound messages are always checked.
+OUTBOUND_RECHECK_SECONDS = 30
+
+# Per-connection flood limit for inbound messages; a client over it is
+# disconnected. Far above anything a person typing can reach.
+MESSAGE_RATE_LIMIT = 20
+MESSAGE_RATE_WINDOW_SECONDS = 10
+
+# Application close codes (4000-4999 are free for application use).
+CLOSE_UNAUTHORISED = 4403
+CLOSE_POLICY = 4408
 
 
-class ChatConsumer(AsyncWebsocketConsumer):
+class AuthorisedSocketMixin:
+    """Who may use the socket is decided from the session, not from
+    scope['user']: that is loaded once at connect and never refreshed, and
+    Channels skips the Django middleware that enforces 2FA and the
+    inactivity timeout (see chat.permissions.socket_session_user)."""
+
+    user = None
+    _checked_at = 0.0
+
+    def _session_key(self):
+        session = self.scope.get('session')
+        return getattr(session, 'session_key', None)
+
+    async def _current_user(self):
+        user = await database_sync_to_async(socket_session_user)(self._session_key())
+        if user is not None and self.may_use(user):
+            self.user = user
+            self._checked_at = time.monotonic()
+            return user
+        return None
+
+    async def _still_authorised(self):
+        """For outbound events: a recent check is good enough."""
+        if self.user is not None and time.monotonic() - self._checked_at < OUTBOUND_RECHECK_SECONDS:
+            return True
+        return await self._current_user() is not None
+
+    async def _close_unauthorised(self):
+        self.user = None
+        await self.close(code=CLOSE_UNAUTHORISED)
+
+    def may_use(self, user):
+        raise NotImplementedError
+
+
+class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
     """One room per ChatSession, shared by the assistant widget (after a
     handoff) and the staff support room. Only support staff and the
     logged-in visitor the chat belongs to may join."""
@@ -19,42 +70,61 @@ class ChatConsumer(AsyncWebsocketConsumer):
     async def connect(self):
         self.session_id = self.scope['url_route']['kwargs']['session_id']
         self.room_group_name = f'chat_{self.session_id}'
+        self._recent_messages = deque()
 
         session = await self._get_session(self.session_id)
         if session is None:
             await self.close()
             return
+        self.visitor_id = session.visitor_id
 
-        user = self.scope['user']
-        staff = is_support_agent(user)
-
-        if not staff and not (user.is_authenticated and session.visitor_id == user.id):
+        user = await self._current_user()
+        if user is None:
             await self.close()
             return
 
-        if staff and session.agent_id is None:
+        if is_support_agent(user) and session.agent_id is None:
             await self._assign_agent(session, user)
 
         await self.channel_layer.group_add(self.room_group_name, self.channel_name)
         await self.accept()
 
+    def may_use(self, user):
+        return is_support_agent(user) or self.visitor_id == user.id
+
     async def disconnect(self, close_code):
         if hasattr(self, 'room_group_name'):
             await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
 
-    async def receive(self, text_data):
+    async def receive(self, text_data=None, bytes_data=None):
+        if text_data is None:
+            return
         try:
             data = json.loads(text_data)
         except json.JSONDecodeError:
             return
+        if not isinstance(data, dict):
+            return
 
-        body = (data.get('message') or '').strip()
+        body = data.get('message')
+        if not isinstance(body, str):
+            return
+        body = body.strip()
         if not body:
             return
 
-        user = self.scope['user']
-        if not user.is_authenticated:  # e.g. logged out in another tab
-            await self.close()
+        if len(body) > CHAT_MESSAGE_MAX_CHARS or self._flooding():
+            security_logger.warning(
+                'Chat socket closed for policy violation (session #%s, user %s)',
+                self.session_id, getattr(self.user, 'pk', None),
+            )
+            await self.close(code=CLOSE_POLICY)
+            return
+
+        # e.g. logged out, timed out or demoted since the socket opened
+        user = await self._current_user()
+        if user is None:
+            await self._close_unauthorised()
             return
         staff = is_support_agent(user)
 
@@ -92,7 +162,18 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 {'type': 'unread.count', 'count': count},
             )
 
+    def _flooding(self):
+        now = time.monotonic()
+        recent = self._recent_messages
+        while recent and now - recent[0] > MESSAGE_RATE_WINDOW_SECONDS:
+            recent.popleft()
+        recent.append(now)
+        return len(recent) > MESSAGE_RATE_LIMIT
+
     async def chat_message(self, event):
+        if not await self._still_authorised():
+            await self._close_unauthorised()
+            return
         await self.send(text_data=json.dumps(event))
 
     @database_sync_to_async
@@ -122,13 +203,12 @@ class ChatConsumer(AsyncWebsocketConsumer):
         return message
 
 
-class SupportInboxConsumer(AsyncWebsocketConsumer):
+class SupportInboxConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
     """Live feed for the staff support inbox: new handoffs and new
     messages across every open chat, so agents don't have to poll."""
 
     async def connect(self):
-        user = self.scope['user']
-        if not is_support_agent(user):
+        if await self._current_user() is None:
             await self.close()
             return
 
@@ -138,17 +218,26 @@ class SupportInboxConsumer(AsyncWebsocketConsumer):
         count = await database_sync_to_async(get_unread_count)()
         await self.send(text_data=json.dumps({'type': 'unread.count', 'count': count}))
 
+    def may_use(self, user):
+        return is_support_agent(user)
+
     async def disconnect(self, close_code):
         await self.channel_layer.group_discard(SUPPORT_GROUP, self.channel_name)
 
-    async def chat_notify(self, event):
+    async def _forward(self, event):
+        if not await self._still_authorised():
+            await self._close_unauthorised()
+            return
         await self.send(text_data=json.dumps(event))
+
+    async def chat_notify(self, event):
+        await self._forward(event)
 
     async def session_closed(self, event):
-        await self.send(text_data=json.dumps(event))
+        await self._forward(event)
 
     async def handoff_requested(self, event):
-        await self.send(text_data=json.dumps(event))
+        await self._forward(event)
 
     async def unread_count(self, event):
-        await self.send(text_data=json.dumps(event))
+        await self._forward(event)

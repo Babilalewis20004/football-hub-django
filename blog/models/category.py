@@ -13,7 +13,8 @@ class Category(models.Model):
 
     def save(self, *args, **kwargs):
         if not self.slug:
-            base_slug = slugify(self.name)
+            # Empty for names with no ASCII letters or digits; see Post.save.
+            base_slug = slugify(self.name) or "category"
             slug = base_slug
             counter = 1
 

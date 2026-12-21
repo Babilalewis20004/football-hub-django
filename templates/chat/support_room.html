@@ -60,7 +60,7 @@
 
     <form id="support-room-form" class="d-flex gap-2 mt-2">
         <input type="text" id="support-room-input" class="form-control" placeholder="Type a reply..."
-               autocomplete="off" {% if session.status == 'closed' %}disabled{% endif %}>
+               autocomplete="off" maxlength="{{ chat_message_max_chars }}" {% if session.status == 'closed' %}disabled{% endif %}>
         <button type="submit" class="btn btn-primary">Send</button>
     </form>
 </div>

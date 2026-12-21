@@ -120,16 +120,13 @@ class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
         # Checked separately from the rest of field validation so a wrong
         # CAPTCHA never lets execution reach super().clean() - that call
         # authenticates against real credentials, which we don't want to
-        # attempt at all until the CAPTCHA has been solved.
+        # attempt at all until the CAPTCHA has been solved. Logged, but not
+        # counted towards the lockout (users.security.NO_CREDENTIAL_CHECK_REASONS).
         if self.errors.get("captcha"):
             record_attempt(username, ip_address, successful=False, reason="admin_captcha_failed")
             security_logger.warning(
                 "Admin login blocked - invalid CAPTCHA for '%s' from IP %s", username, ip_address,
             )
-
-            locked, unlock_at = check_lockout(username)
-            if locked:
-                raise ValidationError(lockout_message(unlock_at), code="locked_out")
             raise ValidationError("Incorrect CAPTCHA. Please try again.", code="invalid_captcha")
 
         try:

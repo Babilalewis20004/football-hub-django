@@ -92,13 +92,14 @@ sequenceDiagram
 
 ## Access control
 
-- **`ChatConsumer.connect()`:**
-  - closes the socket if the chat doesn't exist;
-  - otherwise accepts only support staff, or an authenticated user whose id equals `session.visitor_id`.
-- **`ChatConsumer.receive()`:** drops a socket whose user is no longer authenticated. The sender name always comes from the server-side user and never from client data.
-- **`SupportInboxConsumer.connect()`:** closes unless `chat.permissions.is_support_agent(user)` is true (`user.role in ('admin', 'editor')`).
-- **Both consumers** rely on `AuthMiddlewareStack` to fill `scope['user']` from the same session cookie that HTTP requests use. `AllowedHostsOriginValidator` rejects foreign `Origin` headers.
-- **Middleware gap:** WebSocket consumers **bypass Django's HTTP middleware**: 2FA enforcement, the inactivity timeout and CSRF. That is one reason the assistant itself runs over HTTP streaming. The socket only carries the human chat, and its access check is an ownership check.
+- **Who the socket acts as** comes from `chat.permissions.socket_session_user()`, not from `scope['user']` (which `AuthMiddlewareStack` loads once, at connect, and never refreshes). Consumers **bypass Django's HTTP middleware**, so that function re-applies its rules to a fresh read of the session store:
+  - the session must still exist and its password hash must still match (`django.contrib.auth.get_user`), so a logout, a single-session eviction or a password change elsewhere ends the socket's access;
+  - the inactivity timeout (`SESSION_INACTIVITY_TIMEOUT`): an idle session is flushed, as `SessionInactivityTimeoutMiddleware` does; a socket that passes the check counts as activity, refreshed at most once a minute;
+  - the 2FA gate (`users.twofactor.session_passes_two_factor`): staff who owe enrollment, or whose session never passed the OTP step, are refused - otherwise a password alone would open the support inbox.
+- **When it is checked:** at connect, on every inbound message, and at most every 30 seconds before forwarding a broadcast. A socket that fails is closed with code 4403.
+- **`ChatConsumer`** accepts only support staff, or the user whose id equals `session.visitor_id` (re-checked with the role on each message, so a demoted agent loses the room). Messages over `CHAT_MESSAGE_MAX_CHARS` (4000), or more than 20 in 10 seconds on one socket, close it with code 4408. The sender name always comes from the server-side user and never from client data.
+- **`SupportInboxConsumer`** accepts only `chat.permissions.is_support_agent(user)` (`user.role in ('admin', 'editor')`).
+- `AllowedHostsOriginValidator` rejects foreign `Origin` headers, which is what stands in for CSRF on the socket. The assistant itself runs over HTTP streaming, so it gets the full middleware stack.
 
 ## A structural note
 

@@ -1,4 +1,3 @@
-import nh3
 from django import forms
 from taggit.forms import TagWidget
 
@@ -64,12 +63,8 @@ class PostForm(forms.ModelForm):
             raise forms.ValidationError("Title must be at least 5 characters long.")
         return title
 
-    def clean_content(self):
-        # CKEditor's sanitization runs client-side only, so a malicious
-        # request bypassing the browser could submit raw <script>/on*= HTML.
-        # Sanitize server-side before it's ever stored or rendered with |safe.
-        content = self.cleaned_data.get("content", "")
-        return nh3.clean(content)
+    # No clean_content(): Post.save() sanitizes the HTML on every write
+    # path, this form and the Django admin alike.
 
 
 class CommentForm(forms.ModelForm):

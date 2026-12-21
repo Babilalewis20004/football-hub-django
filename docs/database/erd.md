@@ -1,6 +1,6 @@
 # Entity-Relationship Diagram
 
-Source of truth: the model classes in `blog/models/*.py`, `users/models.py`, `chat/models.py`, `pages/models.py`, plus the Django/third-party tables installed via `INSTALLED_APPS` (`django.contrib.auth`, `django.contrib.sessions`, `django.contrib.contenttypes`, `taggit`, `django_otp`, `captcha`).
+Source of truth: the model classes in `blog/models/*.py`, `users/models.py`, `chat/models.py`, `pages/models.py`, `assistant/models.py`, plus the Django/third-party tables installed via `INSTALLED_APPS` (`django.contrib.auth`, `django.contrib.sessions`, `django.contrib.contenttypes`, `taggit`, `django_otp`, `captcha`).
 
 All application models use `DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'` (`config/settings.py`), so every `id` primary key is a `BigAutoField` unless noted otherwise.
 
@@ -26,6 +26,12 @@ erDiagram
     POST }o--o{ TAG : "tagged with (django-taggit)"
 
     CHATSESSION ||--o{ CHATMESSAGE : "contains"
+
+    POST ||--o{ POSTCHUNK : "indexed as"
+    CUSTOMUSER ||--o{ CONVERSATION : "owns"
+    CONVERSATION ||--o{ MESSAGE : "contains"
+    CONVERSATION |o--o{ CHATSESSION : "handed off as (nullable)"
+    CUSTOMUSER |o--o{ USAGEEVENT : "charged (nullable, SET_NULL)"
 
     CUSTOMUSER {
         bigint id PK
@@ -140,6 +146,54 @@ erDiagram
         bigint id PK
         string name
         string slug
+    }
+
+    POSTCHUNK {
+        bigint id PK
+        bigint post_id FK
+        int chunk_index "unique with post"
+        text content
+        string content_hash
+        vector embedding "1536 dims, HNSW"
+        string embedding_model
+        tsvector search_vector "GIN"
+    }
+
+    CONVERSATION {
+        uuid id PK
+        bigint user_id FK
+        string title
+        text summary
+        bigint summarized_through_id
+        string status "active|escalated|archived"
+        datetime created_at
+        datetime updated_at
+    }
+
+    MESSAGE {
+        bigint id PK
+        uuid conversation_id FK
+        string role "user|assistant"
+        text content
+        text content_html "sanitized"
+        json citations
+        string status "streaming|complete|cancelled|error|blocked"
+        int input_tokens
+        int output_tokens
+        decimal cost_usd
+        smallint feedback
+        datetime created_at
+    }
+
+    USAGEEVENT {
+        bigint id PK
+        bigint user_id FK "nullable"
+        string kind "turn|summary"
+        string model
+        int input_tokens
+        int output_tokens
+        decimal cost_usd
+        datetime created_at
     }
 ```
 

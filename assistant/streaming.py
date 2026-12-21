@@ -37,7 +37,7 @@ from pydantic_ai.run import AgentRunResultEvent
 from . import guardrails
 from .agent import TOOL_LABELS, AssistantDeps, agent, cited_sources, get_model, model_settings, usage_limits
 from .memory import History, build_history, estimate_tokens
-from .models import Conversation, Message
+from .models import Conversation, Message, UsageEvent
 
 logger = logging.getLogger('assistant')
 
@@ -89,8 +89,18 @@ def prepare_turn(conversation: Conversation, user_id: int, prompt: str) -> Turn:
     return Turn(conversation.id, user_id, prompt, user_message.id, assistant_message.id, history)
 
 
-def _save_reply(message_id: int, **fields) -> None:
-    Message.objects.filter(pk=message_id).update(**fields)
+def _save_reply(turn: Turn, **fields) -> None:
+    """Persist the reply and add its usage to the budget ledger together."""
+    with transaction.atomic():
+        Message.objects.filter(pk=turn.assistant_message_id).update(**fields)
+        guardrails.record_usage(
+            turn.user_id,
+            UsageEvent.KIND_TURN,
+            input_tokens=fields.get('input_tokens', 0),
+            output_tokens=fields.get('output_tokens', 0),
+            cost_usd=fields.get('cost_usd', 0),
+            model=fields.get('model') or settings.ASSISTANT_MODEL,
+        )
 
 
 def _maybe_queue_summary(turn: Turn) -> None:
@@ -171,7 +181,7 @@ async def stream_turn(turn: Turn):
         if status == Message.STATUS_BLOCKED:
             guardrails.log_canary_leak(turn.user_id, turn.conversation_id)
             await sync_to_async(_save_reply)(
-                turn.assistant_message_id, status=status, content='', content_html='',
+                turn, status=status, content='', content_html='',
                 input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
                 model=model_name, latency_ms=latency_ms,
             )
@@ -181,7 +191,7 @@ async def stream_turn(turn: Turn):
 
         if status == Message.STATUS_ERROR:
             await sync_to_async(_save_reply)(
-                turn.assistant_message_id, status=status, content=''.join(streamed),
+                turn, status=status, content=''.join(streamed),
                 input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
                 model=model_name, latency_ms=latency_ms,
             )
@@ -193,7 +203,7 @@ async def stream_turn(turn: Turn):
         html = guardrails.render_answer_html(answer)
         citations = cited_sources(answer, deps.sources)
         await sync_to_async(_save_reply)(
-            turn.assistant_message_id,
+            turn,
             status=Message.STATUS_COMPLETE,
             content=answer,
             content_html=html,
@@ -224,7 +234,7 @@ async def stream_turn(turn: Turn):
                 turn.history.token_estimate + estimate_tokens(turn.prompt) + SYSTEM_PROMPT_TOKEN_ESTIMATE
             )
             await asyncio.shield(sync_to_async(_save_reply)(
-                turn.assistant_message_id,
+                turn,
                 status=Message.STATUS_CANCELLED,
                 content=partial,
                 content_html=guardrails.render_answer_html(partial),

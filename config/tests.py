@@ -3,6 +3,8 @@ import json
 from django.test import TestCase, Client
 from django.urls import reverse
 
+from config.views import CSP_REPORT_MAX_BYTES
+
 
 class CspReportViewTests(TestCase):
 
@@ -29,6 +31,16 @@ class CspReportViewTests(TestCase):
     def test_get_not_allowed(self):
         response = self.client.get(reverse("csp_report"))
         self.assertEqual(response.status_code, 405)
+
+    def test_oversized_report_is_refused_and_not_logged(self):
+        payload = json.dumps({"csp-report": {"blocked-uri": "x" * CSP_REPORT_MAX_BYTES}})
+
+        with self.assertNoLogs("csp", level="INFO"):
+            response = self.client.post(
+                reverse("csp_report"), data=payload, content_type="application/csp-report",
+            )
+
+        self.assertEqual(response.status_code, 413)
 
     def test_csrf_exempt(self):
         csrf_client = Client(enforce_csrf_checks=True)

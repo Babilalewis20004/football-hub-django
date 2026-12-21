@@ -9,7 +9,7 @@ from assistant import guardrails
 from assistant.agent import agent
 from assistant.guardrails import GuardrailError
 from assistant.memory import build_history
-from assistant.models import Conversation, Message
+from assistant.models import Conversation, Message, UsageEvent
 from assistant.streaming import prepare_turn, stream_turn
 from assistant.summaries import summarize_conversation
 
@@ -140,6 +140,54 @@ class MemoryTests(TestCase):
         self.assertEqual(texts, ['q-new', 'a-new'])
         self.assertEqual(history.summary, 'Reader asked about Arsenal.')
 
+        # The summary was paid for, so it counts towards the budgets.
+        event = UsageEvent.objects.get()
+        self.assertEqual((event.user_id, event.kind), (self.user.id, UsageEvent.KIND_SUMMARY))
+        self.assertGreater(event.input_tokens + event.output_tokens, 0)
+        self.assertEqual(guardrails.tokens_used_today(self.user.id), event.input_tokens + event.output_tokens)
+
+
+class UsageLedgerTests(TestCase):
+    def setUp(self):
+        reset_cache()
+        self.user = User.objects.create_user('u', 'u@test.com', 'Password123!')
+
+    def test_nothing_recorded_for_a_call_that_used_nothing(self):
+        guardrails.record_usage(self.user.id, UsageEvent.KIND_TURN, input_tokens=0, output_tokens=0, cost_usd=0)
+        self.assertFalse(UsageEvent.objects.exists())
+
+    def test_spend_survives_account_deletion(self):
+        guardrails.record_usage(
+            self.user.id, UsageEvent.KIND_TURN, input_tokens=10, output_tokens=5, cost_usd=Decimal('0.5'),
+        )
+        self.user.delete()
+
+        self.assertIsNone(UsageEvent.objects.get().user_id)
+        self.assertEqual(guardrails.monthly_spend(), Decimal('0.5'))
+
+    def test_migration_backfills_the_ledger_from_existing_replies(self):
+        from importlib import import_module
+
+        from django.apps import apps
+
+        backfill = import_module('assistant.migrations.0003_usageevent').backfill_from_messages
+        conversation = Conversation.objects.create(user=self.user)
+        Message.objects.create(conversation=conversation, role='user', content='q')
+        Message.objects.create(conversation=conversation, role='assistant', status='error')  # used nothing
+        reply = Message.objects.create(
+            conversation=conversation, role='assistant', model='m', input_tokens=7, output_tokens=3,
+            cost_usd=Decimal('0.25'),
+        )
+
+        backfill(apps, None)
+
+        event = UsageEvent.objects.get()
+        self.assertEqual(
+            (event.user_id, event.kind, event.model, event.input_tokens, event.output_tokens,
+             event.cost_usd, event.created_at),
+            (self.user.id, 'turn', 'm', 7, 3, Decimal('0.25'), reply.created_at),
+        )
+
 
 @ENABLED
 class CancellationTests(TestCase):
@@ -170,3 +218,6 @@ class CancellationTests(TestCase):
         self.assertEqual(reply.content, 'Pele won three ')
         self.assertGreater(reply.output_tokens, 0)
         self.assertTrue(await guardrails.aacquire_stream_lock(self.user.id))
+        # The estimate is billed to the ledger too.
+        event = await UsageEvent.objects.aget()
+        self.assertEqual((event.input_tokens, event.output_tokens), (reply.input_tokens, reply.output_tokens))

@@ -7,8 +7,8 @@ output is sanitized (and checked for a prompt-leak canary) on the way out.
 
 Counters that must be fast and atomic (rate windows, stream lock) live in
 the Django cache (Redis in Docker). Anything about money or tokens is
-computed from the Message ledger in Postgres, so it survives restarts and
-cache flushes.
+computed from the UsageEvent ledger in Postgres, so it survives restarts,
+cache flushes and readers deleting their conversations.
 """
 import hashlib
 import hmac
@@ -31,14 +31,14 @@ from django.utils import timezone
 
 from chat.models import SUPPORT_ROLES
 
-from .models import Message
+from .models import UsageEvent
 
 logger = logging.getLogger('assistant')
 security_logger = logging.getLogger('security')
 
 STREAM_LOCK_SECONDS = 180  # outlives the longest allowed reply; nginx cuts at 120s
 
-# Refused requests are not in the Message ledger, so they are counted per
+# Refused requests are not in the usage ledger, so they are counted per
 # day and code in the cache for `manage.py assistant_stats`.
 REJECTION_CODES = ('rate_limited', 'daily_budget', 'unavailable', 'busy')
 REJECTION_COUNTER_SECONDS = 8 * 24 * 3600
@@ -183,18 +183,28 @@ def rejection_counts(day) -> dict[str, int]:
 
 
 # --------------------------------------------------------------------------
-# Token budget and spend cap (Message ledger)
+# Token budget and spend cap (UsageEvent ledger)
 # --------------------------------------------------------------------------
 
 def _start_of_day():
     return timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def record_usage(user_id, kind: str, *, input_tokens: int, output_tokens: int, cost_usd, model: str = '') -> None:
+    """Add spend to the ledger the budgets are computed from. Nothing is
+    written for a call that used nothing (e.g. it failed before any model
+    request)."""
+    if not (input_tokens or output_tokens or cost_usd):
+        return
+    UsageEvent.objects.create(
+        user_id=user_id, kind=kind, model=model or '',
+        input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost_usd,
+    )
+
+
 def tokens_used_today(user_id: int) -> int:
-    totals = Message.objects.filter(
-        conversation__user_id=user_id,
-        role=Message.ROLE_ASSISTANT,
-        created_at__gte=_start_of_day(),
+    totals = UsageEvent.objects.filter(
+        user_id=user_id, created_at__gte=_start_of_day(),
     ).aggregate(i=Sum('input_tokens'), o=Sum('output_tokens'))
     return (totals['i'] or 0) + (totals['o'] or 0)
 
@@ -216,7 +226,7 @@ def monthly_spend() -> Decimal:
     key = f'assistant:spend:{month_start:%Y-%m}'
 
     def compute():
-        total = Message.objects.filter(created_at__gte=month_start).aggregate(s=Sum('cost_usd'))['s']
+        total = UsageEvent.objects.filter(created_at__gte=month_start).aggregate(s=Sum('cost_usd'))['s']
         return total or Decimal('0')
 
     # Cached briefly: the cap may overshoot by at most a minute of traffic.

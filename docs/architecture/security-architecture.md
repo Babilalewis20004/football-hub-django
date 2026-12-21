@@ -10,7 +10,7 @@ flowchart TD
     Lockout -- "Yes" --> LockedMsg["Show lockout message<br/>(generic, same for real/unreal usernames)"]
     Lockout -- "No" --> Captcha{"Recent failure streak<br/>>= LOGIN_CAPTCHA_AFTER_ATTEMPTS?"}
     Captcha -- "Yes" --> CaptchaCheck{"CAPTCHA valid?"}
-    CaptchaCheck -- "No" --> RecordFail1["Record failed attempt<br/>(reason=captcha_failed)"] --> Lockout
+    CaptchaCheck -- "No" --> RecordFail1["Record attempt (reason=captcha_failed)<br/>not counted towards lockout"] --> Lockout
     CaptchaCheck -- "Yes" --> RoleCheck
     Captcha -- "No" --> RoleCheck{"role in<br/>(editor, author, reader)?"}
     RoleCheck -- "No" --> RecordFail2["Record failed attempt<br/>(reason=invalid_role)"] --> GenericError["Generic 'Invalid credentials'"]
@@ -36,7 +36,7 @@ Standard Django `authenticate()`/`login()` (`django.contrib.auth`), backed by `C
 **Unusual, load-bearing detail:** the public login form (`templates/users/login.html`) requires the user to additionally select a **role** (`Editor`/`Author`/`Reader`) from a dropdown. `users/views.py: login_view` rejects the attempt — with the same generic error as a wrong password — if `user.role != role`. This means a valid password alone is not sufficient; the submitted role must also match the account's actual role. `admin` accounts are excluded from `PUBLIC_LOGIN_ROLES` entirely and must authenticate through `/admin/` instead.
 
 ### Login attempt tracking & account lockout
-`users/security.py` + `users/models.py: LoginAttempt`. Every attempt (success or failure, real or nonexistent username) is recorded. Lockout state is *derived* from the most recent `LOGIN_MAX_FAILED_ATTEMPTS` (default 5) rows for a username, not stored as a counter — if all of them are failures and the latest is within `LOGIN_LOCKOUT_MINUTES` (default 2), the account is locked. A successful attempt anywhere in that window breaks the streak.
+`users/security.py` + `users/models.py: LoginAttempt`. Every attempt (success or failure, real or nonexistent username) is recorded. Lockout state is *derived* from the most recent `LOGIN_MAX_FAILED_ATTEMPTS` (default 5) rows for a username, not stored as a counter — if all of them are failures and the latest is within `LOGIN_LOCKOUT_MINUTES` (default 2), the account is locked. A successful attempt anywhere in that window breaks the streak. Only attempts in which a password was actually checked count (`NO_CREDENTIAL_CHECK_REASONS`): a wrong CAPTCHA, or a request refused because the account is already locked, is recorded for the audit trail but ignored. Otherwise anyone could lock any account indefinitely without solving a CAPTCHA, just by submitting wrong answers, or extend a lock by hammering it.
 
 **Deliberate design choice:** lockout is keyed on the *submitted username string*, not on whether it maps to a real account, and the lockout/CAPTCHA/error responses are identical either way — this prevents the login form from being usable to enumerate valid usernames.
 
@@ -64,6 +64,7 @@ Standard Django `authenticate()`/`login()` (`django.contrib.auth`), backed by `C
 - `SESSION_EXPIRE_AT_BROWSER_CLOSE = True`.
 - **Single-session enforcement for privileged roles**: `users/signals.py: enforce_single_session`, hooked to Django's `user_logged_in` signal (so it applies no matter which login path is used, including `/admin/`). For `admin`/`editor`/`author` accounts, a fresh login deletes every other active `django_session` row belonging to that user (found by decoding each session's `_auth_user_id`, since the `Session` model has no user FK). `reader` accounts may stay logged in on multiple devices simultaneously.
 - `SESSION_COOKIE_HTTPONLY = True`.
+- **WebSockets follow the same rules.** A chat socket's session is re-read from the session store on connect and on every inbound message, and at least every 30 s before forwarding outbound traffic (`chat/permissions.py: socket_session_user`, `chat/consumers.py: AuthorisedSocketMixin`). The socket closes with code `4403` once the user has logged out, the session is past the inactivity timeout, was evicted by single-session enforcement, or hasn't completed a required 2FA step (`users.twofactor.session_passes_two_factor`). The Channels `AuthMiddlewareStack` alone resolves the user only once at the handshake, so without this an open socket outlived the session that opened it.
 
 ### Logout
 `POST`-only (`@require_POST`), `@login_required`, at `/logout/` (`users.views.logout_view`) — calls `django.contrib.auth.logout()` and logs the event. Also reachable from within the 2FA setup/verify pages ("Log out instead") for a user stuck mid-flow.
@@ -98,12 +99,12 @@ The table above lists raw Django permission codenames; this is the same authoriz
 | **Contributor** | ✅ | ✅¹ | ❌ | ✅² | ✅² | ❌ | ❌ | ❌ |
 | **Reader** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-¹ Own post only, and only while it's still `draft` or `needs_changes` — the author loses edit access to their own post the moment it's `published` (`post_update`, `blog/views/posts.py:131-133`). Admin/Editor are exempt from this: holding `blog.change_post` skips both the ownership check *and* the published-state check (line 120-121), so they can edit any post in any state, including already-published ones.
-² Own post only (`post.author == request.user`); "Submit for review" requires status `draft`/`needs_changes`, "Withdraw" requires `in_review` (`blog/views/posts.py:246`, `273`).
+¹ Own post only, and only while it's `draft` or `needs_changes` (`AUTHOR_EDITABLE_STATUSES`, `blog/views/posts.py:21`, enforced in `post_update` at line 142). Once the post is submitted (`in_review`), approved or published, the author can no longer edit it: otherwise an edit made after review would go live without anyone re-reviewing it. To change a post that's in review, the author withdraws it first; an approved post needs an editor to request changes. Admin/Editor are exempt: holding `blog.change_post` skips both the ownership and the status checks (line 124), so they can edit any post in any state.
+² Own post only (`post.author == request.user`); "Submit for review" requires status `draft`/`needs_changes`, "Withdraw" requires `in_review` (`blog/views/posts.py:259`, `287`).
 
 Two behaviors worth calling out because they're easy to assume otherwise:
 - There is no "Reject" action or status — a post an Editor/Admin sends back is `needs_changes` (`post_request_changes`), and the author resubmits it through the same `post_submit_for_review` action, not a separate re-draft step.
-- `post_publish` (`blog/views/posts.py:163-188`) does not require the post to already be `approved` — it only checks the `blog.can_publish_post` permission. An Editor/Admin can publish a post straight out of `draft` or `in_review`, skipping the approval step entirely.
+- `post_publish` (`blog/views/posts.py:176-201`) does not require the post to already be `approved` — it only checks the `blog.can_publish_post` permission. An Editor/Admin can publish a post straight out of `draft` or `in_review`, skipping the approval step entirely.
 
 ### Keeping the two in sync: `users/signals.py: sync_role_group`
 A `post_save` signal on `CustomUser` that runs whenever `role` actually changes (new user, or an existing user's `role` was edited) and calls `apply_role_group()`: it adds the user to the one Group matching their new `role` and removes them from the other four application-role Groups, so a role change can never leave a user holding two roles' worth of Group permissions at once (e.g. still in "Editor" after being demoted to "Reader"). The mapping itself (`ROLE_GROUP_NAMES`) is derived directly from `CustomUser.ROLE_CHOICES` rather than duplicated, since the choice labels (Admin/Editor/Author/Contributor/Reader) already match the Group names exactly.
@@ -144,7 +145,7 @@ Nothing in this codebase sets any one of these from the others — a superuser i
 | Control | Setting/mechanism | Notes |
 |---|---|---|
 | CSRF protection | `django.middleware.csrf.CsrfViewMiddleware`, `CSRF_COOKIE_HTTPONLY = True` | Standard Django CSRF tokens in every form; HTMX requests get the token injected via a global `htmx:configRequest` listener reading the `<meta name="csrf-token">` tag. The `/csp-report/` endpoint is explicitly `@csrf_exempt` because browsers POST CSP reports without a token. |
-| XSS protection | Django template auto-escaping (default) + `nh3.clean()` sanitization of `Post.content` server-side (`blog/forms.py`) | CKEditor sanitizes client-side only; server-side sanitization guards against a request that bypasses the browser entirely. Comment content is not explicitly sanitized but is rendered without `\|safe`, relying on Django's default auto-escaping. |
+| XSS protection | Django template auto-escaping (default) + `nh3.clean()` of `Post.content` in `Post.save()` (`blog/models/post.py`) | Sanitizing in the model rather than the form covers every write path: the editor form, Django admin, management commands and the shell. CKEditor sanitizes client-side only. `Post.excerpt` is derived as plain text (tags stripped, entities unescaped) and the listing templates render it auto-escaped, never `\|safe`. Comment content is rendered without `\|safe`, relying on auto-escaping. Assistant replies are rendered from Markdown and then cleaned with a tag/URL allowlist (see `ai-football-assistant.md` §3.6). |
 | SQL injection protection | Django ORM exclusively — no raw SQL found anywhere in the codebase | Search/homepage/taxonomy views build querysets with `Q()` objects, never string-interpolated SQL |
 | Clickjacking | `X_FRAME_OPTIONS = 'DENY'`, `django.middleware.clickjacking.XFrameOptionsMiddleware`, plus CSP `frame-ancestors 'none'` (belt-and-suspenders) | |
 | MIME sniffing | `SECURE_CONTENT_TYPE_NOSNIFF = True` | |
@@ -154,10 +155,16 @@ Nothing in this codebase sets any one of these from the others — a superuser i
 | Password hashing | Django's default hasher chain (PBKDF2-SHA256) | Reused for admin, chat, and account-deletion password-confirmation checks (`user.check_password(...)`) throughout `users/views.py` |
 | Password strength validation | `AUTH_PASSWORD_VALIDATORS`: `UserAttributeSimilarityValidator`, `MinimumLengthValidator`, `CommonPasswordValidator` | Server-side; a separate client-side JS meter (`password-strength.js`) on the registration page is advisory only, not enforced |
 | Open-redirect protection | `users.security.safe_next_url()` / `django.utils.http.url_has_allowed_host_and_scheme()` | Applied to every `?next=` parameter across login, 2FA, and newsletter-subscribe redirect flows |
-| Security event logging | `security` logger → `logs/security.log` | Records lockouts, failed logins (public and admin), CAPTCHA failures, unauthorized edit attempts, 2FA failures/successes, account-deletion failures |
+| WebSocket abuse limits | `chat/consumers.py` | Inbound messages over `CHAT_MESSAGE_MAX_CHARS` (4000) or faster than 20 per 10 s close the socket with code `4408`; unauthorised access closes with `4403`. |
+| Client IP attribution | `users.security.get_client_ip()`, `CLIENT_IP_HEADER` | `X-Forwarded-For` is never trusted, because any client can set it and spoof the IP recorded against a login attempt. Behind a proxy, set `CLIENT_IP_HEADER` to the header *that proxy* overwrites; `docker-compose.prod.yml` sets `HTTP_X_REAL_IP`, which `docker/nginx/default.conf` sets from the connecting address. Unset, `REMOTE_ADDR` is used. |
+| CSP report endpoint | `config/views.py: csp_report` | Unauthenticated by necessity, so bodies over 16 KiB are refused with `413` before parsing, to stop it being used to fill the disk. |
+| Security event logging | `security` logger → `logs/security.log` | Records lockouts, failed logins (public and admin), CAPTCHA failures, unauthorized edit attempts, 2FA failures/successes, account-deletion failures, and chat sockets closed for oversized or too-frequent messages. All four log files rotate (`RotatingFileHandler`, `LOG_MAX_BYTES` default 10 MiB × `LOG_BACKUP_COUNT` default 5). |
 
 ## Known gaps (from the codebase and existing project docs — not invented)
 
 - CSP is Report-Only, not enforced (see `CSP_NOTES.md`).
 - CKEditor 4 is end-of-life with unfixed security issues (`ckeditor.W001`, confirmed by re-running `python manage.py check` for this documentation task).
 - HTTPS-related settings default to off and must be explicitly enabled per environment at deploy time.
+- Login throttling is per **username** only. There is no per-IP limit, so one client can still spray passwords across many usernames (each stays below its own lockout threshold). Rate limiting at the proxy, or a per-IP counter alongside `check_lockout`, would close this.
+- `Post.author` and `Post.category` are `on_delete=CASCADE` (`blog/models/post.py:20`, `27`): deleting a user account deletes every post they wrote, and deleting a category deletes every post in it, published or not. Account self-deletion is available to authors. Needs a product decision (`PROTECT`, or `SET_NULL` with a placeholder author) and a migration.
+- `Post.slug` is a 50-character `SlugField`, but titles allow 255 characters and `Post.save()` doesn't truncate, so a long title fails the save with a database error.

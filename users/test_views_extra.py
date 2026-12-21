@@ -1,19 +1,20 @@
 """
 Targeted tests filling gaps left by users/tests.py and users/test_two_factor.py:
-the login view's `next`-redirect branches, the captcha-failure-that-also-locks
-combination, profile updates, account deletion, the "already enrolled" setup
+the login view's `next`-redirect branches, wrong CAPTCHAs not counting towards
+the lockout, profile updates, account deletion, the "already enrolled" setup
 redirect, the OTP-device-throttled verify path, and the "2FA not enabled"
 regenerate-codes guard.
 """
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from .models import LoginAttempt
+from .security import check_lockout, get_client_ip, requires_captcha
 from .tests import WRONG_CAPTCHA, _solved_captcha
 from .test_two_factor import _mark_session_verified, PASSWORD
 from .twofactor import generate_recovery_codes, user_has_2fa_enabled
@@ -61,12 +62,12 @@ class LoginNextRedirectTests(TestCase):
         self.assertRedirects(response, f"{reverse('two_factor_setup')}?next={next_url}")
 
 
-class LoginCaptchaAlsoLocksOutTests(TestCase):
+class WrongCaptchaDoesNotLockOutTests(TestCase):
     """
-    Covers the case where a wrong CAPTCHA submission is itself the failure
-    that crosses the lockout threshold, so the CAPTCHA-failure branch has to
-    re-check lockout and surface it immediately (users.views.login_view,
-    the block right after `record_attempt(..., reason="captcha_failed")`).
+    A wrong CAPTCHA is logged but never counts towards the lockout:
+    otherwise anyone could lock any account, without solving a CAPTCHA, by
+    sending a handful of wrong answers. Requests refused while locked don't
+    count either, so hammering a locked account can't extend the lock.
     """
 
     def setUp(self):
@@ -74,29 +75,60 @@ class LoginCaptchaAlsoLocksOutTests(TestCase):
         User.objects.create_user(username=self.username, password=PASSWORD, role="reader")
         self.login_url = reverse("login")
 
-        # 4 prior failures: enough to require a CAPTCHA (threshold 2) and
-        # one short of the lockout threshold (5), so the wrong-CAPTCHA
-        # attempt below becomes the 5th failure and trips the lock.
+        # 4 prior password failures: enough to require a CAPTCHA (threshold
+        # 2) and one short of the lockout threshold (5).
         for _ in range(4):
             LoginAttempt.objects.create(username=self.username, successful=False)
 
-    def test_wrong_captcha_that_trips_lockout_shows_lockout_message(self):
-        response = self.client.post(
+    def _post(self, password="wrong-password", extra=WRONG_CAPTCHA):
+        return self.client.post(
             self.login_url,
-            {
-                "username": self.username,
-                "password": "wrong-password",
-                "role": "reader",
-                **WRONG_CAPTCHA,
-            },
+            {"username": self.username, "password": password, "role": "reader", **extra},
         )
 
-        self.assertContains(response, "temporarily locked")
-        self.assertTrue(
-            LoginAttempt.objects.filter(
-                username=self.username, reason="captcha_failed"
-            ).exists()
+    def test_wrong_captchas_never_lock_the_account(self):
+        for _ in range(10):
+            response = self._post()
+            self.assertContains(response, "Incorrect CAPTCHA")
+
+        self.assertNotContains(response, "temporarily locked")
+        self.assertEqual(
+            LoginAttempt.objects.filter(username=self.username, reason="captcha_failed").count(), 10,
         )
+        locked, _ = check_lockout(self.username)
+        self.assertFalse(locked)
+        # ...and the CAPTCHA is still demanded on the next try.
+        self.assertTrue(requires_captcha(self.username))
+
+    def test_refused_attempts_while_locked_do_not_extend_the_lock(self):
+        LoginAttempt.objects.create(username=self.username, successful=False)  # 5th: locked
+        locked, unlock_at = check_lockout(self.username)
+        self.assertTrue(locked)
+
+        for _ in range(3):
+            self.assertContains(self._post(), "temporarily locked")
+
+        self.assertEqual(check_lockout(self.username), (True, unlock_at))
+
+
+class ClientIpTests(SimpleTestCase):
+    """The logged client address can't be chosen by the client."""
+
+    def request(self, **meta):
+        return RequestFactory().get("/", REMOTE_ADDR="10.0.0.5", **meta)
+
+    def test_forwarded_for_is_never_trusted(self):
+        request = self.request(HTTP_X_FORWARDED_FOR="1.2.3.4, 10.0.0.5", HTTP_X_REAL_IP="1.2.3.4")
+        self.assertEqual(get_client_ip(request), "10.0.0.5")
+
+    @override_settings(CLIENT_IP_HEADER="HTTP_X_REAL_IP")
+    def test_configured_proxy_header_is_used(self):
+        request = self.request(HTTP_X_FORWARDED_FOR="6.6.6.6, 203.0.113.9", HTTP_X_REAL_IP="203.0.113.9")
+        self.assertEqual(get_client_ip(request), "203.0.113.9")
+
+    @override_settings(CLIENT_IP_HEADER="HTTP_X_REAL_IP")
+    def test_falls_back_to_the_peer_when_the_header_is_missing(self):
+        self.assertEqual(get_client_ip(self.request()), "10.0.0.5")
 
 
 class ProfileUpdateViewTests(TestCase):

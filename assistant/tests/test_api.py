@@ -11,7 +11,7 @@ from django.urls import reverse
 from assistant import guardrails
 from assistant.agent import agent
 from assistant.indexing import index_post
-from assistant.models import Conversation, Message
+from assistant.models import Conversation, Message, UsageEvent
 from blog.models import Bookmark
 
 from .agent_helpers import (
@@ -142,6 +142,24 @@ class ConversationTests(AssistantApiTestCase):
         self.assertEqual(response.status_code, 204)
         self.assertFalse(await Message.objects.filter(conversation_id=conversation.id).aexists())
 
+    async def test_deleting_conversations_does_not_reset_the_budgets(self):
+        conversation = await self.new_conversation()
+        await self.login(self.reader)
+        with agent.override(model=text_model('City won.')):
+            await read_stream(await self.ask(conversation, 'Who won?'))
+        reset_cache()  # the pre-turn budget check cached the month's spend (then 0) for a minute
+        used = await sync_to_async(guardrails.tokens_used_today)(self.reader.id)
+        spent = await sync_to_async(guardrails.monthly_spend)()
+        self.assertGreater(used, 0)
+        self.assertGreater(spent, 0)
+
+        response = await self.async_client.post(reverse('assistant:delete_conversation', args=[conversation.id]))
+        self.assertEqual(response.status_code, 204)
+        reset_cache()  # monthly_spend() caches its total for a minute
+
+        self.assertEqual(await sync_to_async(guardrails.tokens_used_today)(self.reader.id), used)
+        self.assertEqual(await sync_to_async(guardrails.monthly_spend)(), spent)
+
 
 @ENABLED
 class StreamingTests(AssistantApiTestCase):
@@ -168,6 +186,12 @@ class StreamingTests(AssistantApiTestCase):
         self.assertGreater(reply.cost_usd, 0)
         await conversation.arefresh_from_db()
         self.assertEqual(conversation.title, 'Who won the derby?')
+
+        event = await UsageEvent.objects.aget()
+        self.assertEqual(
+            (event.user_id, event.kind, event.input_tokens, event.output_tokens, event.cost_usd),
+            (self.reader.id, UsageEvent.KIND_TURN, reply.input_tokens, reply.output_tokens, reply.cost_usd),
+        )
 
     @override_settings(ASSISTANT_EMBEDDING_MODEL='test:fake')
     async def test_article_search_is_cited_only_when_linked(self):
@@ -323,8 +347,8 @@ class GuardrailApiTests(AssistantApiTestCase):
     @override_settings(ASSISTANT_DAILY_TOKEN_BUDGET=1000, ASSISTANT_MAX_OUTPUT_TOKENS=800)
     async def test_daily_token_budget(self):
         conversation = await self.new_conversation()
-        await Message.objects.acreate(
-            conversation=conversation, role='assistant', input_tokens=150, output_tokens=100,
+        await sync_to_async(guardrails.record_usage)(
+            self.reader.id, UsageEvent.KIND_TURN, input_tokens=150, output_tokens=100, cost_usd=0,
         )
         await self.login(self.reader)
 
@@ -335,8 +359,9 @@ class GuardrailApiTests(AssistantApiTestCase):
 
     @override_settings(ASSISTANT_MONTHLY_BUDGET_USD=1.0)
     async def test_monthly_spend_cap(self):
-        conversation = await self.new_conversation(self.other)
-        await Message.objects.acreate(conversation=conversation, role='assistant', cost_usd=Decimal('1.01'))
+        await sync_to_async(guardrails.record_usage)(
+            self.other.id, UsageEvent.KIND_TURN, input_tokens=0, output_tokens=0, cost_usd=Decimal('1.01'),
+        )
         mine = await self.new_conversation()
         await self.login(self.reader)
 

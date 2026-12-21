@@ -13,6 +13,8 @@ Roles that must complete TOTP enrollment before doing anything else -
 mirrors users.signals.SINGLE_SESSION_ROLES, the existing boundary this
 codebase already draws between privileged and unprivileged accounts.
 """
+from django_otp import DEVICE_ID_SESSION_KEY
+from django_otp.models import Device
 from django_otp.plugins.otp_totp.models import TOTPDevice
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 
@@ -50,6 +52,30 @@ def two_factor_gate(user):
     if user_requires_2fa(user):
         return "setup"
     return None
+
+
+def session_passes_two_factor(user, session) -> bool:
+    """
+    Whether `session` may act for `user` as far as 2FA is concerned - the
+    same rule TwoFactorEnforcementMiddleware applies to HTTP requests, for
+    callers that never pass through Django middleware (Channels consumers).
+
+    True when the user owes no 2FA step at all, or when the session carries
+    an OTP verification (django_otp.login() stores the verifying device's
+    persistent id in the session) for a device that belongs to this user -
+    the same binding check django_otp.middleware.OTPMiddleware makes.
+    """
+    gate = two_factor_gate(user)
+    if gate is None:
+        return True
+    if gate == "setup":
+        return False
+
+    persistent_id = session.get(DEVICE_ID_SESSION_KEY)
+    if not persistent_id:
+        return False
+    device = Device.from_persistent_id(persistent_id)
+    return device is not None and device.user_id == user.pk
 
 
 def get_or_create_pending_totp_device(user):

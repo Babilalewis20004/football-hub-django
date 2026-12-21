@@ -1,3 +1,6 @@
+import html
+
+import nh3
 from django.db import models
 from django.conf import settings
 from django.urls import reverse
@@ -82,8 +85,17 @@ class Post(models.Model):
         ]
 
     def save(self, *args, **kwargs):
+        # `content` is rendered with |safe, so it is sanitized here, on every
+        # write path - PostForm, the Django admin, management commands,
+        # the shell - not only in the form. CKEditor's own filtering runs in
+        # the browser and can be bypassed by any hand-made request.
+        self.content = nh3.clean(self.content or "")
+
         if not self.excerpt and self.content:
-            self.excerpt = strip_tags(self.content)[:200]
+            # Plain text: the excerpt is shown autoescaped on cards, so
+            # entities CKEditor writes (&nbsp;, &rsquo;...) must be decoded
+            # here or they'd appear literally.
+            self.excerpt = " ".join(html.unescape(strip_tags(self.content)).split())[:200]
 
         if self.pk:
             title_changed = (
@@ -98,7 +110,10 @@ class Post(models.Model):
         # silently reassigning it if the post it once collided with was
         # later deleted or renamed, breaking existing permalinks.
         if title_changed or not self.slug:
-            base_slug = slugify(self.title)
+            # slugify() keeps ASCII only, so a title with no Latin letters
+            # or digits (e.g. "Мбаппе") comes back empty; the URL patterns
+            # use the ASCII <slug:> converter, so fall back to a plain base.
+            base_slug = slugify(self.title) or "post"
             slug = base_slug
             counter = 1
 

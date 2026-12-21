@@ -65,7 +65,7 @@ HTTP Response --> Browser
 | Layer | Files |
 |---|---|
 | Models | `blog/models/` split into `category.py`, `post.py`, `comment.py`, `bookmark.py`, `notification.py`, re-exported via `blog/models/__init__.py` |
-| Forms | `blog/forms.py` — `PostForm` (with server-side content sanitization), `CommentForm` |
+| Forms | `blog/forms.py` — `PostForm`, `CommentForm`. Post HTML is sanitized in `Post.save()`, not the form, so every write path is covered. |
 | Views | Split by concern under `blog/views/`: `home.py` (homepage), `posts.py` (CRUD + editorial workflow + dashboards), `interactions.py` (like/bookmark, HTMX partial responses), `search.py`, `taxonomy.py` (author/category/tag listing pages), `dashboard.py` (generic user dashboard + saved posts), `comments.py` (`delete_comment` — ownership-checked comment deletion, wired to `blog/urls.py`) |
 | Services | `blog/services/posts.py` (`can_view_post`, `get_related_posts`), `blog/services/homepage.py` (`get_homepage_context`), `blog/services/comments.py` (`create_comment`), `blog/services/telegram.py` (`send_new_post_announcement`), `blog/services/search.py` (`search_posts_queryset` — defined but **not called by any view**; `blog/views/search.py` duplicates the same query logic inline instead) |
 | URLs | `blog/urls.py`, mounted at the site root (`''`) in `config/urls.py` |
@@ -82,11 +82,28 @@ HTTP Response --> Browser
 | Views (HTTP) | `chat/views.py` — `chat_messages`, `close_chat` (visitor-facing JSON, used by the assistant widget after a handoff; chats are opened by `chat.services.create_handoff`), `support_inbox`, `support_chat_room` (staff-facing, HTML) |
 | Consumers (WebSocket) | `chat/consumers.py` — `ChatConsumer` (one instance per `ChatSession`, shared by visitor and assigned staff), `SupportInboxConsumer` (live feed of new sessions/messages across all open chats for staff) |
 | Routing | `chat/routing.py` — `websocket_urlpatterns`, included from `config/asgi.py` |
-| Permissions | `chat/permissions.py` — `is_support_agent(user)`, `support_agent_required` decorator |
-| Services | `chat/services.py` — `get_unread_count()` |
+| Permissions | `chat/permissions.py` — `is_support_agent(user)`, `support_agent_required` decorator, `socket_session_user(session_key)` (re-reads a socket's session: logout, inactivity and 2FA checks) |
+| Services | `chat/services.py` — `get_unread_count()`, `create_handoff()` / `release_handoff()` (assistant ↔ staff), `notify_support()` |
 | Context processor | `chat/context_processors.py` — `unread_chat_count` (feeds the support-inbox badge in the navbar, only for support agents) |
 | URLs | `chat/urls.py`, mounted at `/chat/` |
 | Admin | `chat/admin.py` — `ChatSessionAdmin` (with an inline read-only `ChatMessage` list), `ChatMessageAdmin` |
+
+### `assistant` — AI Football Assistant
+
+| Layer | Files |
+|---|---|
+| Models | `assistant/models.py` — `PostChunk` (embedded article chunks), `Conversation`, `Message`, `UsageEvent` (append-only usage ledger behind the budgets) |
+| Views (JSON + SSE) | `assistant/views.py` — `conversations`, `conversation_messages` (POST streams the reply), `delete_conversation`, `request_handoff`, `message_feedback`; all async, wrapped by `assistant_endpoint` (login, rollout and feature-flag checks) |
+| Agent | `assistant/agent.py` — PydanticAI agent and its tools (`search_articles`, `get_article`, `get_saved_posts`, `get_user_profile`, `request_human_handoff`) |
+| Streaming | `assistant/streaming.py` — runs a turn, streams events, saves the reply and records usage in one transaction |
+| Guardrails | `assistant/guardrails.py` — rate limits, daily token and monthly spend budgets, cost calculation, output sanitization, canary check |
+| Retrieval / indexing | `assistant/retrieval.py` (hybrid vector + full-text search), `assistant/indexing.py`, `assistant/embeddings.py` |
+| Memory | `assistant/memory.py`, `assistant/summaries.py` — history window and background summaries |
+| Jobs | `assistant/tasks.py` (django-rq), `assistant/signals.py` (re-index on post save) |
+| Checks | `assistant/checks.py` — startup checks `assistant.E001`–`E005` |
+| Management commands | `reindex_posts`, `run_assistant_evals`, `assistant_stats`, `assistant_loadtest` |
+| Context processor | `assistant/context_processors.py` — `assistant_widget` (decides whether the widget renders) |
+| URLs | `assistant/urls.py`, mounted at `/assistant/` |
 
 ### `pages` — static content & lightweight forms
 
@@ -103,7 +120,8 @@ HTTP Response --> Browser
 - `blog` depends on `users` only through `settings.AUTH_USER_MODEL` (every FK to a user goes through the string reference, per Django convention) — no direct Python imports of `users` models into `blog`.
 - `chat` depends on `users` the same way (FKs) and reads `CustomUser.role` directly (`chat/models.py: SUPPORT_ROLES`, `chat/permissions.py`) to determine staff status — this is the one place role logic is duplicated outside the `users` app rather than imported from it.
 - `pages` depends on `users` only through the optional `Feedback.user` FK.
-- `config` (the project package) ties everything together: `config/urls.py` includes each app's URLconf, `config/settings.py` registers all four apps plus third-party apps, `config/asgi.py` wires in `chat.routing`, and `config/views.py` hosts two small site-wide views (`csp_report_view`, `robots_txt`) that don't belong to any single app.
+- `assistant` reads `blog` (published posts, bookmarks) through its tools and indexes posts via a `post_save` signal; it opens staff chats through `chat.services.create_handoff`, and `chat` points back at the `Conversation` it came from (`ChatSession.conversation`).
+- `config` (the project package) ties everything together: `config/urls.py` includes each app's URLconf, `config/settings.py` registers all five apps plus third-party apps, `config/asgi.py` wires in `chat.routing`, and `config/views.py` hosts two small site-wide views (`csp_report_view`, `robots_txt`) that don't belong to any single app.
 
 ## Permissions and decorators actually used
 
