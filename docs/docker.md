@@ -18,7 +18,18 @@ database password, etc.):
 
 ```bash
 cp .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(50))"   # paste as SECRET_KEY=
 ```
+
+The app refuses to start with an empty `SECRET_KEY` or a published
+placeholder such as the old `.env.example` value `your-secret-key`, and,
+with `DEBUG=False`, with one shorter than 50 characters
+(`config/secret_guard.py`). Changing the key signs out every session and
+invalidates outstanding password-reset links. It also reshuffles which users
+fall inside a partial assistant rollout (`ASSISTANT_ROLLOUT_PERCENT` below
+100), because rollout buckets are keyed on it. To rotate without signing
+everyone out, put the old key in `SECRET_KEY_FALLBACKS`, which the same
+guard checks, and remove it once old sessions have expired.
 
 `.env` is read two ways: Django itself reads it via `python-decouple`, and
 Docker Compose reads it to fill in `${POSTGRES_DB}`-style placeholders and

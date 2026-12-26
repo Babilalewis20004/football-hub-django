@@ -4,8 +4,12 @@
 
 # Secrets — never baked into the image; injected at runtime via
 # docker-compose's env_file/environment instead.
+# .dockerignore patterns match from the context root only, so the **/
+# forms are what keep nested copies (config/.env, docker/.env) out.
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
 
 # Local virtual environments

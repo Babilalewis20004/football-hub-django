@@ -27,8 +27,11 @@ Thumbs.db
 .coverage
 htmlcov/
 
-# Environment variables
+# Environment variables: every variant (.env.local, .env.production,
+# .env.bak, ...) at any depth. Only the template is tracked.
 .env
+.env.*
+!.env.example
 
 # Logs
 *.log

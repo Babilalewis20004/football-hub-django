@@ -15,12 +15,29 @@ from urllib.parse import urlsplit, urlunsplit
 from decouple import config
 
 from csp.constants import NONE, NONCE, SELF, UNSAFE_INLINE
+from config.secret_guard import validate_secret_key, validate_secret_key_fallbacks
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = config("SECRET_KEY")
 
 DEBUG = config("DEBUG", default=False, cast=bool)
+
+# Previous keys, still accepted when verifying signatures, so a rotation
+# doesn't sign everyone out at once. Comma-separated; empty by default.
+# Remove an old key once sessions and reset links signed with it have expired.
+# Split by hand: decouple's Csv uses shlex, which drops everything after a
+# '#', a character Django-generated keys can contain.
+SECRET_KEY_FALLBACKS = [
+    key.strip()
+    for key in config("SECRET_KEY_FALLBACKS", default="").split(",")
+    if key.strip()
+]
+
+# Refuse to start with an empty or publicly known key, primary or fallback
+# (and, with DEBUG off, a weak one). See config/secret_guard.py.
+validate_secret_key(SECRET_KEY, DEBUG)
+validate_secret_key_fallbacks(SECRET_KEY_FALLBACKS, DEBUG)
 
 ALLOWED_HOSTS = config(
     "ALLOWED_HOSTS",

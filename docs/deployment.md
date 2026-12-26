@@ -171,11 +171,14 @@ not need to edit these for Docker use.
 ### Security warning
 
 **Never commit real secrets to Git.** `.env` is already gitignored — keep
-it that way. The placeholder values above (`your-secret-key`, a simple
-local database password) are fine for local development on your own
-machine only. Before any production deployment, replace `SECRET_KEY` and
-`DB_PASSWORD`/`POSTGRES_PASSWORD` with strong, unique, randomly generated
-values — see [§21](#21-security-notes).
+it that way. Generate a unique `SECRET_KEY` for every environment, local
+included (`python -c "import secrets; print(secrets.token_urlsafe(50))"`):
+the app refuses to start with an empty key or a published placeholder such
+as `your-secret-key`, and with `DEBUG=False` also with one shorter than 50
+characters (`config/secret_guard.py`). A simple local database password is
+fine for development on your own machine only. Before any production
+deployment, replace `DB_PASSWORD`/`POSTGRES_PASSWORD` with strong, unique,
+randomly generated values — see [§21](#21-security-notes).
 
 ## 5. Create the Environment File
 
