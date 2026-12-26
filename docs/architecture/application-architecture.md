@@ -55,7 +55,7 @@ HTTP Response --> Browser
 | Forms | `users/forms.py` — `RegisterForm`, `LoginCaptchaForm`, `TwoFactorCodeForm`, `ProfileUpdateForm`, `LockoutAwareAdminAuthenticationForm` |
 | Views | `users/views.py` — `register`, `login_view`, `logout_view`, `profile`, `delete_account`, `two_factor_setup`, `two_factor_verify`, `two_factor_disable`, `two_factor_regenerate_codes` (all function-based) |
 | URLs | `users/urls.py` (mounted at `/users/`) + two routes (`login`, `logout`) registered directly in `config/urls.py` at the site root |
-| Services/policy modules | `users/security.py` (lockout + CAPTCHA policy, IP extraction, safe-redirect validation), `users/twofactor.py` (2FA enrollment/verification policy on top of django-otp) |
+| Services/policy modules | `users/security.py` (audit trail, lockout messages, trusted-proxy IP extraction, safe-redirect validation), `users/throttle.py` (atomic per-account and per-source login throttling), `users/session_policy.py` (session policy shared by HTTP and WebSockets, revocation events), `users/twofactor.py` (2FA enrollment/verification policy on top of django-otp) |
 | Middleware | `users/middleware.py` — `SessionInactivityTimeoutMiddleware`, `TwoFactorEnforcementMiddleware` |
 | Signals | `users/signals.py` — `enforce_single_session`, hooked to `django.contrib.auth.signals.user_logged_in` |
 | Admin | `users/admin.py` — custom `CustomUserAdmin` (2FA columns/action), read-only `LoginAttemptAdmin`, and a global `admin.site.login_form` override to apply lockout/CAPTCHA to `/admin/` too |
@@ -82,7 +82,7 @@ HTTP Response --> Browser
 | Views (HTTP) | `chat/views.py` — `chat_messages`, `close_chat` (visitor-facing JSON, used by the assistant widget after a handoff; chats are opened by `chat.services.create_handoff`), `support_inbox`, `support_chat_room` (staff-facing, HTML) |
 | Consumers (WebSocket) | `chat/consumers.py` — `ChatConsumer` (one instance per `ChatSession`, shared by visitor and assigned staff), `SupportInboxConsumer` (live feed of new sessions/messages across all open chats for staff) |
 | Routing | `chat/routing.py` — `websocket_urlpatterns`, included from `config/asgi.py` |
-| Permissions | `chat/permissions.py` — `is_support_agent(user)`, `support_agent_required` decorator, `socket_session_user(session_key)` (re-reads a socket's session: logout, inactivity and 2FA checks) |
+| Permissions | `chat/permissions.py` — `is_support_agent(user)`, `support_agent_required` decorator, `socket_session_user(session_key)` (re-reads a socket's session through `users.session_policy`: logout, inactivity, 2FA and role checks) |
 | Services | `chat/services.py` — `get_unread_count()`, `create_handoff()` / `release_handoff()` (assistant ↔ staff), `notify_support()` |
 | Context processor | `chat/context_processors.py` — `unread_chat_count` (feeds the support-inbox badge in the navbar, only for support agents) |
 | URLs | `chat/urls.py`, mounted at `/chat/` |

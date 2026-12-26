@@ -47,7 +47,7 @@
 - **Deleting a `CustomUser` who authored posts deletes all of those posts** (`Post.author` is CASCADE, not SET_NULL). Combined with `blog.views.users.delete_account` (self-service account deletion, see `users/views.py`), an author who deletes their own account also silently deletes every post they've ever published — including live, publicly-visible content — with no confirmation step calling this out specifically (the deletion confirmation only asks for a password).
 - **Chat and feedback data intentionally survive user deletion** (`SET_NULL`), preserving support-history and feedback records for site operators even after an account is gone — this is the one place the schema explicitly favors data retention over cascading cleanup.
 - **Assistant data follows the reader, spend does not.** Deleting a conversation (self-service) or an account cascades to the conversation's messages, but `UsageEvent` rows only lose their user link. This is what keeps the daily token budget and the monthly spend cap honest: before `UsageEvent` existed the budgets were summed from `Message`, and deleting a conversation reset them.
-- **`LoginAttempt` rows are never automatically pruned.** The table grows indefinitely; lockout/CAPTCHA logic only ever reads the most recent `LOGIN_MAX_FAILED_ATTEMPTS` rows per username, so correctness isn't affected, but there is no retention policy or cleanup job in the codebase.
+- **`LoginAttempt` rows are never automatically pruned.** The table grows indefinitely; lockout and CAPTCHA state live in `LoginThrottle` (pruned with `manage.py login_throttle prune`), so correctness isn't affected, but there is no retention policy or cleanup job in the codebase.
 
 ## Role-derived relationships (not FKs, but structurally important)
 

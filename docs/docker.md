@@ -427,6 +427,32 @@ behavior change to `config/settings.py`, and `SECURE_SSL_REDIRECT` stays
 off by default, so nothing breaks today) — add it deliberately when you
 actually put TLS in front of the stack.
 
+## Scheduled maintenance (proposed, not installed)
+
+Nothing in this repository schedules jobs on the host, and the stack does
+not run cron. One job is recommended: pruning stale login-throttle
+counters, hourly.
+
+```sh
+# Proposed host crontab entry (an owner installs it; adjust the path):
+17 * * * *  cd /srv/football-hub && docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T web python manage.py login_throttle prune >> /var/log/football-hub/login-throttle-prune.log 2>&1
+```
+
+- **What it does:** deletes `LoginThrottle` counters that are unlocked and
+  have not changed for longer than every window that could still read
+  them (at least 2 days). Active locks and the `LoginAttempt` audit trail
+  are never deleted, and running it twice in a row deletes nothing the
+  second time. It runs as the application database role, which already
+  has `DELETE` on application tables; no extra privilege is needed.
+- **Why hourly:** the table only grows with failed logins, so hourly keeps
+  it small during a spraying attack without load worth measuring. A
+  missed run is harmless; the next one catches up.
+- **Output:** one line, `Pruned N stale login throttle counter(s).`, also
+  logged at INFO. Alert if the job fails, not on N.
+- A systemd timer (`OnCalendar=hourly`, `Persistent=true`) running the same
+  command is equivalent. `LoginAttempt` rows are still never pruned; see
+  [docs/database/relationships.md](database/relationships.md).
+
 ## Limitations (read before calling this "production ready")
 
 - **Media storage is a single-host Docker volume, not object storage.** It

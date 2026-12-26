@@ -12,8 +12,11 @@ Login form (templates/users/login.html)
  v
 users.views.login_view
  |
- +--> users.security.check_lockout()      -- reject if locked, same message
- |                                            regardless of whether username exists
+ +--> users.throttle.status()             -- reject if the account name or the client
+ |                                            source is locked, same message regardless
+ |                                            of whether username exists
+ +--> users.throttle.begin_attempt()      -- count the attempt atomically before the
+ |                                            password is checked (settled on success)
  +--> users.security.requires_captcha()   -- require + validate CAPTCHA if recent
  |                                            failure streak crossed threshold
  +--> role in PUBLIC_LOGIN_ROLES check    -- reject invalid/admin role selection

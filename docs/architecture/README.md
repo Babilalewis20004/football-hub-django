@@ -92,7 +92,7 @@ Login Lockout & CAPTCHA
   |
   +--> users app
   |
-  +--> Model: LoginAttempt (audit trail; lockout state is derived, not stored)
+  +--> Models: LoginAttempt (audit trail), LoginThrottle (atomic lockout counters)
   |
   +--> Policy: users/security.py
   |

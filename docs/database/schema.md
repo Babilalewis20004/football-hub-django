@@ -31,6 +31,23 @@ Migration `0003_loginattempt`.
 
 `Meta.ordering = ["-timestamp"]`.
 
+Since W1-A the audit rows no longer drive the lockout: `LoginThrottle` does.
+
+### `LoginThrottle` (table: `users_loginthrottle`)
+Migration `0006_loginthrottle`. Failed-login counters for one account name or one client source (`users/throttle.py`), read and written under a row lock so concurrent attempts are counted exactly.
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | BigAutoField | PK | |
+| `scope` | CharField(8) | choices `account`, `source`; unique with `key` | |
+| `key` | CharField(64) | unique with `scope` | SHA-256 of the scope and the case-folded username, or of the client address (IPv6: its /64). Neither is stored in clear |
+| `failures` | PositiveIntegerField | default `0` | Failures in the current window |
+| `window_started_at` | DateTimeField | | Start of the current counting window |
+| `locked_until` | DateTimeField | null | Fixed when the lock is set; refused attempts never move it |
+| `lockouts` | PositiveIntegerField | default `0` | Recent lockouts, for the capped escalation |
+| `last_locked_at` | DateTimeField | null | |
+| `updated_at` | DateTimeField | auto_now, db_index | Used by `manage.py login_throttle prune` |
+
 ## `blog` app
 
 ### `Category` (table: `blog_category`)

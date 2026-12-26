@@ -7,22 +7,23 @@ Full detail behind the summary in [security-architecture.md](security-architectu
 ```mermaid
 flowchart TD
     A(["User opens /login/"]) --> B["Submits username, password, role"]
-    B --> C{"check_lockout(username)"}
-    C -- "Locked" --> D["record_attempt(reason=locked_out)<br/>Show lockout message<br/>(same wording regardless of whether<br/>the username is real)"]
+    B --> C{"throttle.status(username, client IP)<br/>account or source locked?"}
+    C -- "Locked" --> D["record_attempt(reason=locked_out)<br/>Show lockout message<br/>(same wording regardless of whether<br/>the username is real; never counted,<br/>so it cannot extend the lock)"]
     D --> B
-    C -- "Not locked" --> E{"requires_captcha(username)?<br/>(failure streak >= LOGIN_CAPTCHA_AFTER_ATTEMPTS)"}
+    C -- "Not locked" --> E{"requires_captcha(username)?<br/>(failures >= LOGIN_CAPTCHA_AFTER_ATTEMPTS,<br/>or recently locked)"}
     E -- "Yes" --> F{"CAPTCHA valid?"}
     F -- "No" --> G["record_attempt(reason=captcha_failed)<br/>(logged only: no password was checked,<br/>so it never counts towards the lockout)"]
     G --> C
-    F -- "Yes" --> H
-    E -- "No" --> H{"role in (editor, author, contributor, reader)?"}
+    F -- "Yes" --> T
+    E -- "No" --> T["throttle.begin_attempt(): atomically count<br/>this attempt as a failure up front<br/>(locks at the threshold; refused if a<br/>concurrent attempt locked meanwhile)"]
+    T --> H{"role in (editor, author, contributor, reader)?"}
     H -- "No" --> I["record_attempt(reason=invalid_role)<br/>Generic 'Invalid credentials'"]
     I --> B
     H -- "Yes" --> J["authenticate(username, password)"]
     J --> K{"user found AND<br/>user.role == submitted role?"}
-    K -- "No" --> L["record_attempt(reason=invalid_credentials<br/>or role_mismatch)<br/>Generic 'Invalid credentials'<br/>(re-check lockout immediately)"]
+    K -- "No" --> L["record_attempt(reason=invalid_credentials<br/>or role_mismatch)<br/>Generic 'Invalid credentials'<br/>(or the lock message if this attempt set it)"]
     L --> B
-    K -- "Yes" --> M["record_attempt(successful=True)<br/>django.contrib.auth.login(request, user)"]
+    K -- "Yes" --> M["throttle.settle_success(): take the count back<br/>record_attempt(successful=True)<br/>django.contrib.auth.login(request, user)"]
     M --> N["enforce_single_session signal handler:<br/>if role in {admin, editor, author},<br/>delete every other active Session row<br/>belonging to this user"]
     N --> O{"two_factor_gate(user)"}
     O -- "'setup'<br/>(role requires 2FA, none enrolled yet)" --> P["Redirect to /2fa/setup/"]
@@ -62,7 +63,7 @@ flowchart TD
 
 - **The lockout/CAPTCHA/error responses are indistinguishable for real vs. nonexistent usernames.** This is a deliberate anti-enumeration measure (see code comments in `users/security.py`), not an oversight — a penetration tester should expect this and not flag it as a bug.
 - **Role selection is a genuine authorization input, not decoration.** Because `login_view` compares the submitted `role` against `user.role`, a correct password with the wrong role selected fails exactly like a wrong password. `admin` is deliberately not one of the selectable options here - admin accounts authenticate through the separate `/admin/` login form instead (see below).
-- **The `/admin/` login path is a separate code path** (`users/forms.py: LockoutAwareAdminAuthenticationForm`, installed via `users.admin: admin.site.login_form = ...`) that duplicates the lockout/CAPTCHA logic against the same `LoginAttempt` table, but does **not** duplicate the role-matching check (Django admin login only checks `is_staff`). It is covered by `enforce_single_session` (via the shared `user_logged_in` signal) and by `TwoFactorEnforcementMiddleware` (which runs on every request regardless of login path), but not by `login_view`'s own post-login redirect logic.
+- **The `/admin/` login path is a separate code path** (`users/forms.py: LockoutAwareAdminAuthenticationForm`, installed via `users.admin: admin.site.login_form = ...`) that applies the same throttle (`users/throttle.py`) and CAPTCHA logic against the same counters, but does **not** duplicate the role-matching check (Django admin login only checks `is_staff`). It is covered by `enforce_single_session` (via the shared `user_logged_in` signal) and by `TwoFactorEnforcementMiddleware` (which runs on every request regardless of login path), but not by `login_view`'s own post-login redirect logic.
 - **2FA verification state lives on the session** (`django_otp`'s `is_verified()`), separate from Django's own `is_authenticated`. A user can be `is_authenticated=True` but not yet `is_verified()` — that gap is exactly what `TwoFactorEnforcementMiddleware` closes on every request, not just immediately after login.
 - **Recovery codes are single-use and finite.** `two_factor_verify` decrements availability implicitly (each `StaticToken` is deleted/consumed by django-otp on successful use — standard django-otp behavior); the UI warns the user with a remaining-count message when they're used.
 

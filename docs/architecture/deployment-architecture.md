@@ -213,12 +213,19 @@ deploy the same image described here.
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID` | No | `""` (empty → integration disabled) | Telegram publish announcements |
 | `EMAIL_BACKEND` | No | `django.core.mail.backends.console.EmailBackend` | Password-reset email delivery |
 | `DEFAULT_FROM_EMAIL` | No | `noreply@footballhub.local` | From-address for outgoing email |
-| `LOGIN_MAX_FAILED_ATTEMPTS` | No | `5` | Lockout threshold |
-| `LOGIN_LOCKOUT_MINUTES` | No | `2` | Lockout duration |
+| `LOGIN_MAX_FAILED_ATTEMPTS` | No | `5` | Per-account failures that lock the account name |
+| `LOGIN_FAILURE_WINDOW_MINUTES` | No | `15` | Window those failures must fall in |
+| `LOGIN_LOCKOUT_MINUTES` | No | `2` | First lockout; doubles on each further lockout |
+| `LOGIN_LOCKOUT_MAX_MINUTES` | No | `30` | Cap on an escalated lockout |
+| `LOGIN_LOCKOUT_RESET_HOURS` | No | `24` | Lockout-free period after which escalation resets |
+| `LOGIN_SOURCE_MAX_FAILURES` | No | `20` | Failures from one client address (IPv6: /64) that block it |
+| `LOGIN_SOURCE_WINDOW_MINUTES`, `LOGIN_SOURCE_LOCKOUT_MINUTES` | No | `15`, `15` | Per-source window and block duration |
+| `WEBSOCKET_REVALIDATE_SECONDS` | No | `30` | Longest an open chat socket works after its session is revoked, if the immediate revocation event is missed |
 | `LOGIN_CAPTCHA_AFTER_ATTEMPTS` | No | `2` | Progressive CAPTCHA threshold |
 | `SESSION_INACTIVITY_TIMEOUT` | No | `300` (5 min) | Session auto-logout window |
 | `CSP_VIOLATION_REPORT_PATH` | No | `/csp-report/` | CSP report-collection endpoint |
 | `CLIENT_IP_HEADER` | No | `""` (use `REMOTE_ADDR`) | `request.META` key holding the client IP set by *your* proxy. `docker-compose.prod.yml` sets `HTTP_X_REAL_IP`. Never point it at `X-Forwarded-For`. |
+| `TRUSTED_PROXY_IPS` | With `CLIENT_IP_HEADER` | `""` | Comma-separated addresses, CIDR ranges or host names of the proxies `CLIENT_IP_HEADER` is accepted from. `docker-compose.prod.yml` sets `nginx`. |
 | `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` | No | `10485760`, `5` | Size-based rotation for each file under `logs/` |
 | `ASSISTANT_ENABLED` | No | `False` | Master switch; every `/assistant/` endpoint 404s while off |
 | `ASSISTANT_MODEL`, `ASSISTANT_FALLBACK_MODEL` | Yes when enabled | `""` | PydanticAI `"<provider>:<model>"` ids, plus that provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) or `OLLAMA_BASE_URL` for a local Ollama server |
