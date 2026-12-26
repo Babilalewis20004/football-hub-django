@@ -163,6 +163,16 @@ def _redis_credentials(user, password_setting):
     return {'username': user, 'password': password} if password else {}
 
 
+# Read timeout for the channel layer's Redis connections. A consumer waits
+# for messages with a blocking BZPOPMIN of 5 s (channels_redis
+# RedisChannelLayer.brpop_timeout), and redis-py 8 gives every connection a
+# 5 s read timeout by default: the two race, and when the read timeout wins
+# an idle consumer dies with TimeoutError and its WebSocket closes with 1011
+# (django/channels_redis#422). Reads must outlast one blocking receive with
+# room to spare; finite, so a Redis that stops answering still fails a read
+# within this many seconds. The connect timeout keeps redis-py's default.
+CHANNELS_REDIS_SOCKET_TIMEOUT = 15
+
 if REDIS_URL:
     CHANNEL_LAYERS = {
         'default': {
@@ -173,6 +183,7 @@ if REDIS_URL:
                 'prefix': 'asgi',
                 'hosts': [{
                     'address': REDIS_URL,
+                    'socket_timeout': CHANNELS_REDIS_SOCKET_TIMEOUT,
                     **_redis_credentials(REDIS_CHANNELS_USER, 'REDIS_CHANNELS_PASSWORD'),
                 }],
             },
