@@ -16,8 +16,11 @@ services:
     restart: unless-stopped
     environment:
       # Nginx below overwrites X-Real-IP with the connecting peer, and is
-      # the only way in (web publishes no port), so it can be trusted.
+      # the only way in (web publishes no port), so it can be trusted. The
+      # header is honoured only on requests that come from the `nginx`
+      # service itself (users.security.get_client_ip).
       CLIENT_IP_HEADER: HTTP_X_REAL_IP
+      TRUSTED_PROXY_IPS: nginx
     volumes:
       - media_data:/app/media
       # No static volume: WhiteNoise serves STATIC_ROOT from inside the

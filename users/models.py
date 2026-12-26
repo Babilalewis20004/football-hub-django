@@ -78,3 +78,35 @@ class LoginAttempt(models.Model):
         status = "success" if self.successful else "failed"
         return f"{self.username} - {status} @ {self.timestamp:%Y-%m-%d %H:%M}"
 
+
+class LoginThrottle(models.Model):
+    """
+    Failed-login counter for one account name or one client source
+    (users.throttle, TM-03). Separate from the LoginAttempt audit trail so it
+    can be updated atomically: rows are read and written under a row lock.
+
+    `key` is a SHA-256 of the scope and the normalised username or source
+    network, so neither appears here in clear.
+    """
+
+    SCOPE_ACCOUNT = "account"
+    SCOPE_SOURCE = "source"
+    SCOPE_CHOICES = ((SCOPE_ACCOUNT, "Account"), (SCOPE_SOURCE, "Source"))
+
+    scope = models.CharField(max_length=8, choices=SCOPE_CHOICES)
+    key = models.CharField(max_length=64)
+    failures = models.PositiveIntegerField(default=0)
+    window_started_at = models.DateTimeField()
+    locked_until = models.DateTimeField(null=True, blank=True)
+    lockouts = models.PositiveIntegerField(default=0)
+    last_locked_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["scope", "key"], name="users_loginthrottle_scope_key"),
+        ]
+
+    def __str__(self):
+        return f"{self.scope} {self.key[:12]}: {self.failures} failures"
+

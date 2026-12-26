@@ -8,12 +8,12 @@ from django.core.exceptions import ValidationError
 from captcha.fields import CaptchaField
 
 from .models import CustomUser
+from . import throttle
 from .security import (
+    audit_name,
     get_client_ip,
     record_attempt,
-    check_lockout,
-    lockout_message,
-    requires_captcha,
+    throttle_message,
 )
 
 logger = logging.getLogger("users")
@@ -99,23 +99,30 @@ class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
     def __init__(self, request=None, *args, **kwargs):
         super().__init__(request=request, *args, **kwargs)
         username = self.data.get("username") if self.data else None
-        if requires_captcha(username):
+        ip_address = get_client_ip(request) if request is not None else None
+        self._throttle_status = throttle.status(username, ip_address)
+        if self._throttle_status.captcha_required:
             self.fields["captcha"] = CaptchaField()
+
+    def _refuse_locked(self, username, ip_address, scope, unlock_at):
+        # Audited but never counted, so refusals can't move the lock.
+        record_attempt(username, ip_address, successful=False, reason="admin_locked_out")
+        security_logger.warning(
+            "Admin login blocked - %s locked: '%s' from IP %s (unlocks %s)",
+            scope,
+            audit_name(username),
+            ip_address,
+            unlock_at.isoformat(),
+        )
+        raise ValidationError(throttle_message(scope, unlock_at), code="locked_out")
 
     def clean(self):
         username = self.cleaned_data.get("username") or self.data.get("username", "")
         ip_address = get_client_ip(self.request)
 
-        locked, unlock_at = check_lockout(username)
-        if locked:
-            record_attempt(username, ip_address, successful=False, reason="admin_locked_out")
-            security_logger.warning(
-                "Admin login blocked - account locked: '%s' from IP %s (unlocks %s)",
-                username,
-                ip_address,
-                unlock_at.isoformat(),
-            )
-            raise ValidationError(lockout_message(unlock_at), code="locked_out")
+        state = throttle.status(username, ip_address)
+        if state.locked:
+            self._refuse_locked(username, ip_address, state.locked_scope, state.unlock_at)
 
         # Checked separately from the rest of field validation so a wrong
         # CAPTCHA never lets execution reach super().clean() - that call
@@ -125,30 +132,45 @@ class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
         if self.errors.get("captcha"):
             record_attempt(username, ip_address, successful=False, reason="admin_captcha_failed")
             security_logger.warning(
-                "Admin login blocked - invalid CAPTCHA for '%s' from IP %s", username, ip_address,
+                "Admin login blocked - invalid CAPTCHA for '%s' from IP %s",
+                audit_name(username),
+                ip_address,
             )
             raise ValidationError("Incorrect CAPTCHA. Please try again.", code="invalid_captcha")
+
+        # A submission missing a field never reaches authenticate(): nothing
+        # to count or to settle (the field errors are already on the form).
+        if not username or not self.cleaned_data.get("password"):
+            return super().clean()
+
+        # Same atomic count-then-check as the public login view.
+        attempt = throttle.begin_attempt(username, ip_address)
+        if not attempt.allowed:
+            self._refuse_locked(username, ip_address, attempt.locked_scope, attempt.unlock_at)
 
         try:
             cleaned_data = super().clean()
         except ValidationError:
             record_attempt(username, ip_address, successful=False, reason="admin_invalid_login")
             security_logger.warning(
-                "Failed admin login attempt for '%s' from IP %s", username, ip_address,
+                "Failed admin login attempt for '%s' from IP %s", audit_name(username), ip_address,
             )
 
-            # This failure may have just tripped the lockout threshold -
-            # surface that immediately instead of waiting for one more try.
-            locked, unlock_at = check_lockout(username)
-            if locked:
+            # This failure may have just set a lock - surface that
+            # immediately instead of waiting for one more try.
+            if attempt.locked_scope:
                 security_logger.warning(
-                    "Account locked after repeated admin login failures: '%s' from IP %s",
-                    username,
+                    "Admin login locked (%s) after repeated failures: '%s' from IP %s",
+                    attempt.locked_scope,
+                    audit_name(username),
                     ip_address,
                 )
-                raise ValidationError(lockout_message(unlock_at), code="locked_out")
+                raise ValidationError(
+                    throttle_message(attempt.locked_scope, attempt.unlock_at), code="locked_out",
+                )
             raise
 
+        throttle.settle_success(attempt)
         record_attempt(username, ip_address, successful=True, reason="admin_success")
-        logger.info("Admin login successful: %s", username)
+        logger.info("Admin login successful: %s", audit_name(username))
         return cleaned_data

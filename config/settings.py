@@ -519,20 +519,48 @@ OTP_TOTP_ISSUER = "Football Hub"
 # see *whether* a device exists and reset enrollment, just not the secrets.
 OTP_ADMIN_HIDE_SENSITIVE_DATA = True
 
-# Login attempt lockout (see users.security)
+# Login throttling (see users.throttle for the full policy, TM-03).
+#
+# Account: LOGIN_MAX_FAILED_ATTEMPTS password failures within
+# LOGIN_FAILURE_WINDOW_MINUTES lock that username for LOGIN_LOCKOUT_MINUTES;
+# each further lockout doubles that, up to LOGIN_LOCKOUT_MAX_MINUTES, until a
+# success, a password change or LOGIN_LOCKOUT_RESET_HOURS without a lockout.
+# Five tries is ample for a person who mistyped; the short first lockout and
+# the cap keep a targeted lockout from denying service for long, while the
+# doubling holds one account to roughly 250 guesses a day even for an
+# attacker who solves every CAPTCHA.
 LOGIN_MAX_FAILED_ATTEMPTS = config("LOGIN_MAX_FAILED_ATTEMPTS", default=5, cast=int)
+LOGIN_FAILURE_WINDOW_MINUTES = config("LOGIN_FAILURE_WINDOW_MINUTES", default=15, cast=int)
 LOGIN_LOCKOUT_MINUTES = config("LOGIN_LOCKOUT_MINUTES", default=2, cast=int)
+LOGIN_LOCKOUT_MAX_MINUTES = config("LOGIN_LOCKOUT_MAX_MINUTES", default=30, cast=int)
+LOGIN_LOCKOUT_RESET_HOURS = config("LOGIN_LOCKOUT_RESET_HOURS", default=24, cast=int)
+
+# Source: LOGIN_SOURCE_MAX_FAILURES failures from one client address (an
+# IPv6 client's /LOGIN_SOURCE_IPV6_PREFIX network), across any usernames,
+# within LOGIN_SOURCE_WINDOW_MINUTES block that source for
+# LOGIN_SOURCE_LOCKOUT_MINUTES. Against password spraying, which stays under
+# every per-account limit. Twenty leaves room for a few people behind one NAT
+# mistyping at once.
+LOGIN_SOURCE_MAX_FAILURES = config("LOGIN_SOURCE_MAX_FAILURES", default=20, cast=int)
+LOGIN_SOURCE_WINDOW_MINUTES = config("LOGIN_SOURCE_WINDOW_MINUTES", default=15, cast=int)
+LOGIN_SOURCE_LOCKOUT_MINUTES = config("LOGIN_SOURCE_LOCKOUT_MINUTES", default=15, cast=int)
+LOGIN_SOURCE_IPV6_PREFIX = config("LOGIN_SOURCE_IPV6_PREFIX", default=64, cast=int)
 
 # request.META key holding the real client address when a reverse proxy that
 # overwrites it sits in front (e.g. "HTTP_X_REAL_IP" behind the bundled
-# Nginx). Leave empty when clients connect directly: any header is then
-# client-controlled, and REMOTE_ADDR is used. See users.security.get_client_ip.
+# Nginx). It is honoured only on requests whose TCP peer is one of
+# TRUSTED_PROXY_IPS (addresses, CIDR ranges or host names such as the Compose
+# service "nginx"); from anyone else the header is client-controlled and
+# REMOTE_ADDR is used. See users.security.get_client_ip.
 CLIENT_IP_HEADER = config("CLIENT_IP_HEADER", default="")
+TRUSTED_PROXY_IPS = [
+    entry.strip() for entry in config("TRUSTED_PROXY_IPS", default="").split(",") if entry.strip()
+]
 
-# Number of consecutive recent failures (see users.security.failed_streak) after
-# which a CAPTCHA is required on the next login attempt for that username.
-# Must stay below LOGIN_MAX_FAILED_ATTEMPTS so the CAPTCHA appears before the
-# account locks out, not after.
+# Number of failures (see users.throttle) after which a CAPTCHA is required
+# on the next login attempt for that username. Must stay below
+# LOGIN_MAX_FAILED_ATTEMPTS so the CAPTCHA appears before the account locks
+# out, not after.
 LOGIN_CAPTCHA_AFTER_ATTEMPTS = config("LOGIN_CAPTCHA_AFTER_ATTEMPTS", default=2, cast=int)
 
 # django-simple-captcha

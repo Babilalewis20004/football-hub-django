@@ -1,4 +1,5 @@
 from datetime import timedelta
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
@@ -108,11 +109,12 @@ class LoginLockoutTests(TestCase):
         for _ in range(MAX_FAILED_ATTEMPTS):
             self._post_login(self.username, "wrong-password", self.role)
 
-        # Fast-forward every recorded attempt to just past the lockout window.
-        past = timezone.now() - LOCKOUT_DURATION - timedelta(seconds=1)
-        LoginAttempt.objects.filter(username=self.username).update(timestamp=past)
-
-        response = self._post_login(self.username, self.password, self.role)
+        # Step the throttle's clock just past the lockout window. (Lock
+        # expiry is fixed when the lock is set - users.throttle - so the
+        # audit rows' timestamps no longer matter.)
+        later = timezone.now() + LOCKOUT_DURATION + timedelta(seconds=1)
+        with mock.patch("users.throttle.now", return_value=later):
+            response = self._post_login(self.username, self.password, self.role)
         self.assertRedirects(response, reverse("home"))
 
     def test_nonexistent_username_locks_out_identically(self):
@@ -279,10 +281,12 @@ class AdminLoginLockoutTests(TestCase):
         for _ in range(MAX_FAILED_ATTEMPTS):
             self._post_admin_login(self.username, "wrong-password")
 
-        past = timezone.now() - LOCKOUT_DURATION - timedelta(seconds=1)
-        LoginAttempt.objects.filter(username=self.username).update(timestamp=past)
-
-        response = self._post_admin_login(self.username, self.password)
+        # Step the throttle's clock just past the lockout window. (Lock
+        # expiry is fixed when the lock is set - users.throttle - so the
+        # audit rows' timestamps no longer matter.)
+        later = timezone.now() + LOCKOUT_DURATION + timedelta(seconds=1)
+        with mock.patch("users.throttle.now", return_value=later):
+            response = self._post_admin_login(self.username, self.password)
         # fetch_redirect_response=False: only the login redirect itself is
         # under test here. The admin-role test user has no confirmed TOTP
         # device, so actually following the redirect would hit the

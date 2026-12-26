@@ -15,13 +15,14 @@ from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from .forms import RegisterForm, ProfileUpdateForm, LoginCaptchaForm, TwoFactorCodeForm
+from . import throttle
 from .security import (
+    audit_name,
     get_client_ip,
     record_attempt,
-    check_lockout,
-    lockout_message,
     requires_captcha,
     safe_next_url,
+    throttle_message,
 )
 from .twofactor import (
     two_factor_gate,
@@ -42,25 +43,43 @@ logger = logging.getLogger("users")
 security_logger = logging.getLogger("security")
 
 
-def _record_failure_and_get_error(username, ip_address, reason):
+def _record_failure_and_get_error(username, ip_address, reason, attempt):
     """
-    Records a failed attempt, then re-checks lockout so a failure that just
-    tripped the threshold is reported immediately instead of requiring one
-    more attempt to notice. Always returns the same generic message for
+    Records a failed attempt (already counted by throttle.begin_attempt) and
+    reports a lock this very attempt set immediately, instead of requiring
+    one more attempt to notice. Always returns the same generic message for
     non-locked failures, regardless of `reason`.
     """
     record_attempt(username, ip_address, successful=False, reason=reason)
 
-    locked, unlock_at = check_lockout(username)
-    if locked:
+    if attempt.locked_scope:
         security_logger.warning(
-            "Account locked after repeated failures: '%s' from IP %s",
-            username,
+            "Login locked (%s) after repeated failures: '%s' from IP %s",
+            attempt.locked_scope,
+            audit_name(username),
             ip_address,
         )
-        return lockout_message(unlock_at)
+        return throttle_message(attempt.locked_scope, attempt.unlock_at)
 
     return "Invalid credentials"
+
+
+def _refuse_locked(request, username, ip_address, scope, unlock_at, next_url):
+    """A request refused because the account or source is locked. Audited,
+    but never counted, so it can't move the lock's expiry."""
+    record_attempt(username, ip_address, successful=False, reason="locked_out")
+    security_logger.warning(
+        "Login blocked - %s locked: '%s' from IP %s (unlocks %s)",
+        scope,
+        audit_name(username),
+        ip_address,
+        unlock_at.isoformat(),
+    )
+    return render(
+        request,
+        "users/login.html",
+        {"error": throttle_message(scope, unlock_at), "next": next_url},
+    )
 
 
 def _maybe_captcha_form(username):
@@ -113,33 +132,26 @@ def login_view(request):
         ip_address = get_client_ip(request)
 
         # Checked before anything else touches credentials, so a locked
-        # account never reaches authenticate() while it's locked.
-        locked, unlock_at = check_lockout(username)
-        if locked:
-            record_attempt(username, ip_address, successful=False, reason="locked_out")
-            security_logger.warning(
-                "Login blocked - account locked: '%s' from IP %s (unlocks %s)",
-                username,
-                ip_address,
-                unlock_at.isoformat(),
-            )
-            return render(
-                request,
-                "users/login.html",
-                {"error": lockout_message(unlock_at), "next": next_url},
+        # account or source never reaches authenticate() while it's locked.
+        state = throttle.status(username, ip_address)
+        if state.locked:
+            return _refuse_locked(
+                request, username, ip_address, state.locked_scope, state.unlock_at, next_url,
             )
 
         # Progressive CAPTCHA: once a username's recent failures cross
-        # LOGIN_CAPTCHA_AFTER_ATTEMPTS, the next attempt must include a
-        # solved CAPTCHA before role/credentials are even checked. A wrong
-        # CAPTCHA is logged but doesn't count towards the lockout (see
+        # LOGIN_CAPTCHA_AFTER_ATTEMPTS (or it was recently locked), the next
+        # attempt must include a solved CAPTCHA before role/credentials are
+        # even checked. A wrong CAPTCHA is logged but never counted (see
         # users.security.NO_CREDENTIAL_CHECK_REASONS), so locking someone
         # out takes a solved CAPTCHA per failure.
-        if requires_captcha(username):
+        if state.captcha_required:
             captcha_form = LoginCaptchaForm(request.POST)
             if not captcha_form.is_valid():
                 security_logger.warning(
-                    "Login blocked - invalid CAPTCHA for '%s' from IP %s", username, ip_address,
+                    "Login blocked - invalid CAPTCHA for '%s' from IP %s",
+                    audit_name(username),
+                    ip_address,
                 )
                 record_attempt(username, ip_address, successful=False, reason="captcha_failed")
 
@@ -153,14 +165,22 @@ def login_view(request):
                     },
                 )
 
+        # Counted as a failure before the password is checked, atomically,
+        # so concurrent guesses can't overshoot the limit; a correct
+        # password takes the count back (throttle.settle_success).
+        attempt = throttle.begin_attempt(username, ip_address)
+        if not attempt.allowed:  # locked by a concurrent attempt meanwhile
+            return _refuse_locked(
+                request, username, ip_address, attempt.locked_scope, attempt.unlock_at, next_url,
+            )
+
         if role not in PUBLIC_LOGIN_ROLES:
             security_logger.warning(
-                "Login attempt with invalid role '%s' for '%s' from IP %s",
-                role,
-                username,
+                "Login attempt with invalid role for '%s' from IP %s",
+                audit_name(username),
                 ip_address,
             )
-            error = _record_failure_and_get_error(username, ip_address, "invalid_role")
+            error = _record_failure_and_get_error(username, ip_address, "invalid_role", attempt)
             return render(
                 request,
                 "users/login.html",
@@ -175,18 +195,19 @@ def login_view(request):
         if user is None or user.role != role:
             security_logger.warning(
                 "Failed login attempt for '%s' (role '%s') from IP %s",
-                username,
-                role,
+                audit_name(username),
+                audit_name(role),
                 ip_address,
             )
             reason = "invalid_credentials" if user is None else "role_mismatch"
-            error = _record_failure_and_get_error(username, ip_address, reason)
+            error = _record_failure_and_get_error(username, ip_address, reason, attempt)
             return render(
                 request,
                 "users/login.html",
                 {"error": error, "next": next_url, "captcha_form": _maybe_captcha_form(username)},
             )
 
+        throttle.settle_success(attempt)
         record_attempt(username, ip_address, successful=True)
         login(request, user)
         logger.info("User logged in successfully: %s", user.username)

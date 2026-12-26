@@ -28,6 +28,7 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from .models import CustomUser
 from .session_policy import notify_sessions_revoked, notify_user_changed
+from .throttle import clear_account_throttle
 
 SINGLE_SESSION_ROLES = {"admin", "editor", "author"}
 
@@ -141,7 +142,8 @@ def revoke_sockets_of_deleted_session(sender, instance, **kwargs):
 def revalidate_sockets_on_auth_change(sender, instance, created, raw, **kwargs):
     """A changed password, active flag or role re-checks every socket of the
     user now (deactivation and demotion then close them; a session kept by
-    update_session_auth_hash stays open)."""
+    update_session_auth_hash stays open). A changed password also clears the
+    account's login lockout: whoever set it has already proved control."""
     if raw or created:
         instance._loaded_auth_state = instance.auth_state()
         return
@@ -153,6 +155,8 @@ def revalidate_sockets_on_auth_change(sender, instance, created, raw, **kwargs):
     instance._loaded_auth_state = after
 
     notify_user_changed(instance.pk)
+    if before[0] != after[0]:
+        clear_account_throttle(instance.username)
 
 
 @receiver(post_delete, sender=CustomUser)
