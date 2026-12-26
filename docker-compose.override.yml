@@ -18,8 +18,20 @@ services:
       # behaves when run natively (outside Docker): uploads land in
       # ./media, code edits are picked up by the autoreloader.
       - .:/app
+      # The app never needs to write to the repository's git data. Read-only
+      # stops a compromised dev container from planting git hooks or config
+      # that would run on the host at the next `git` command.
+      - ./.git:/app/.git:ro
+    # The source mount would otherwise expose every file in ./.secrets
+    # (admin and migrator passwords included). An empty tmpfs hides the
+    # directory; each container sees only its own /run/secrets entries.
+    tmpfs:
+      - /app/.secrets:size=64k,mode=0700
     ports:
-      - "8000:8000"
+      # Loopback only. A bare "8000:8000" listens on every host interface,
+      # putting the DEBUG=True dev server (tracebacks, settings dump) on the
+      # LAN or public Wi-Fi. Reach it at http://localhost:8000.
+      - "127.0.0.1:8000:8000"
     # Lets the containers reach a model server on the host (e.g. Ollama at
     # http://host.docker.internal:11434). Docker Desktop provides this name
     # already; on Linux it needs the host-gateway mapping.
@@ -31,5 +43,16 @@ services:
     # (rqworker does not autoreload: restart the worker after code edits.)
     volumes:
       - .:/app
+      - ./.git:/app/.git:ro
+    tmpfs:
+      - /app/.secrets:size=64k,mode=0700
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  migrate:
+    # Apply migrations from the live-edited source, like `web`.
+    volumes:
+      - .:/app
+      - ./.git:/app/.git:ro
+    tmpfs:
+      - /app/.secrets:size=64k,mode=0700

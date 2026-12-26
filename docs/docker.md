@@ -1,7 +1,8 @@
 # Docker
 
-Football Hub runs as three containers (`web`, `postgres`, `redis`) plus, in
-production, a fourth (`nginx`). This document covers day-to-day commands.
+Football Hub runs as four long-running containers (`web`, `worker`,
+`postgres`, `redis`) and a one-shot `migrate` container, plus `nginx` in
+production. This document covers day-to-day commands.
 For *why* the architecture looks like this, see
 [architecture/deployment-architecture.md](architecture/deployment-architecture.md)
 and [architecture/system-architecture.md](architecture/system-architecture.md).
@@ -13,12 +14,13 @@ and [architecture/system-architecture.md](architecture/system-architecture.md).
 
 ## One-time setup
 
-Copy the example env file and fill in real values (a strong `SECRET_KEY`, a
-database password, etc.):
+Copy the example env file and fill in real values (a strong `SECRET_KEY`,
+etc.), then create the service passwords (see [Credentials](#credentials)):
 
 ```bash
 cp .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(50))"   # paste as SECRET_KEY=
+python docker/init_local_secrets.py                            # creates ./.secrets
 ```
 
 The app refuses to start with an empty `SECRET_KEY` or a published
@@ -37,9 +39,79 @@ to populate each container's environment (`env_file:`). It is never copied
 into the image (see `.dockerignore`) — only injected at container-start
 time, so rebuilding the image doesn't require rebuilding secrets into it.
 
-`POSTGRES_DB`/`POSTGRES_USER`/`POSTGRES_PASSWORD` (used to initialize the
-`postgres` container) must match `DB_NAME`/`DB_USER`/`DB_PASSWORD` (used by
-Django to connect) — see the comments in `.env.example`.
+`POSTGRES_DB` must equal `DB_NAME`. Compose ignores `DB_USER`/`DB_PASSWORD`
+from `.env`: the containers get their database and Redis credentials from
+`./.secrets` instead (next section).
+
+## Credentials
+
+Every service password is a Compose secret: a file in `./.secrets`, which
+git and Docker builds both ignore. `python docker/init_local_secrets.py`
+creates any missing one with a random value; it never overwrites a file and
+never prints a value (`--check` only lists them). Each file is mounted
+read-only at `/run/secrets/<name>`, and only into the services that use it.
+No password is in `.env`, an image layer, a container's environment or a
+process's command line. `SECRET_KEY` is the exception: it still comes from
+`.env` through `env_file`, so it is visible to `docker inspect` and in the
+app containers' process environment, though never in an image or a log.
+
+| Secret | Mounted into | Account and what it may do |
+|---|---|---|
+| `postgres_admin_password` | `postgres` | `$POSTGRES_USER` superuser. Used only while initialising an empty data volume. |
+| `postgres_migrator_password` | `migrate` | `football_hub_migrator`: owns the tables and runs migrations. Not a superuser; cannot create roles, databases, schemas or extensions. |
+| `postgres_app_password` | `web`, `worker` | `football_hub_app`: `SELECT`/`INSERT`/`UPDATE`/`DELETE` on tables and use of sequences. No DDL, no `TRUNCATE`, no temporary tables. |
+| `redis_channels_password` | `web` | Redis user `fh_channels`: keys `asgi*` (Channels layer). |
+| `redis_cache_password` | `web`, `worker` | Redis user `fh_cache`: keys `fh:*` (Django cache). |
+| `redis_rq_password` | `web`, `worker` | Redis user `fh_rq`: keys and pub/sub channels `rq:*` (django-rq). |
+| `redis_ops_password` | `redis` | Redis user `fh_ops`, for the healthcheck: `PING`, `INFO` and key metadata, never values. |
+
+The database roles are created by
+`docker/postgres/initdb/10-football-hub-roles.sh`. That script also creates
+the `vector` extension, which only a superuser can do, so migrations never
+need one. Redis users are defined by `docker/redis/start.sh`, which passes
+redis-server only SHA-256 hashes of the passwords, on stdin. Redis's
+unauthenticated `default` user is off, and no application user can run
+administrative commands (`FLUSHALL`, `FLUSHDB`, `CONFIG`, `KEYS`, `DEBUG`,
+`ACL SETUSER`, `FUNCTION`, `SCRIPT FLUSH`, `SHUTDOWN`, ...) or touch
+another consumer's keys.
+
+**Migrations** run in the one-shot `migrate` service, as
+`football_hub_migrator`: `migrate`, `setup_roles` and `backfill_user_roles`,
+then the container exits. `web` and `worker` start only after it succeeds,
+and do not migrate themselves (`DJANGO_MIGRATE=0`).
+
+**Existing `postgres_data` volumes.** The postgres image applies
+`POSTGRES_PASSWORD_FILE` and runs the init script only when the data
+directory is empty. A volume created before these roles existed keeps its
+old superuser password and has neither role, so `migrate`, `web` and
+`worker` cannot log in. Do not delete the volume to get past this. Moving
+an existing database over means creating the two roles and transferring
+ownership of every table and sequence to `football_hub_migrator`. Back it
+up first (`pg_dump`) and plan it as a migration.
+
+**Rotating a password.** Put the new value in the file (delete the file and
+re-run `init_local_secrets.py`), then:
+
+- Redis: `docker compose up -d --force-recreate redis web worker`. Redis
+  reads the passwords at start-up.
+- Postgres: the cluster keeps the old password until you change it. Recreate
+  the `postgres` container so it mounts the new file, change the role's
+  password from that file without echoing it, then recreate the services
+  that use it:
+
+  ```bash
+  docker compose up -d --force-recreate postgres
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+  \set pw `cat /run/secrets/postgres_app_password`
+  SET log_statement = 'none';
+  ALTER ROLE football_hub_app PASSWORD :'pw';
+  SQL
+  docker compose up -d --force-recreate web worker
+  ```
+
+  Use `postgres_migrator_password` / `football_hub_migrator` for the
+  migrator, and `postgres_admin_password` / `CURRENT_USER` (psql connects
+  as the superuser) for the superuser.
 
 ## Development
 
@@ -109,8 +181,13 @@ What's different from dev:
 - The container's own `ENTRYPOINT` (see `docker/entrypoint.sh`) runs
   `collectstatic` on every start, then execs `daphne -b 0.0.0.0 -p 8000
   config.asgi:application` — real ASGI server, not the dev server.
-- `web` publishes no host port. **Nginx** is the only container reachable
-  from outside, on `:80` — it reverse-proxies everything to `web:8000`
+- `web` publishes no host port. **Nginx** is the only container with a
+  published port, `:80`, bound to `127.0.0.1` by default. That port is plain
+  HTTP, so on any other interface session cookies would cross the network
+  unencrypted. Once TLS terminates in front of this host (a load balancer,
+  or a `listen 443 ssl` block), set `NGINX_HTTP_BIND` in `.env` to the
+  address that proxy connects to (for example `0.0.0.0`). Nginx
+  reverse-proxies everything to `web:8000`
   (including `/ws/...` WebSocket upgrades) and serves `/media/...` directly
   from the `media_data` volume, because nothing in the Django codebase
   itself serves media once `DEBUG=False` (see deployment-architecture.md).
@@ -125,13 +202,16 @@ this. See "Before enabling HTTPS" below before setting
 
 ## Database migrations
 
-Migrations run automatically on every container start (`docker/entrypoint.sh`
-runs `python manage.py migrate --noinput` before the server starts, in both
-dev and production). To run them manually — e.g. after pulling new
-migration files without restarting the container:
+Migrations run automatically on every `docker compose up`, in both dev and
+production: the one-shot `migrate` service runs
+`python manage.py migrate --noinput` as the schema-owner role before `web`
+and `worker` start (see [Credentials](#credentials)). `web` runs as a role
+that cannot change the schema, so `docker compose exec web python manage.py
+migrate` fails with a permission error. To apply new migrations without
+restarting everything:
 
 ```bash
-docker compose exec web python manage.py migrate
+docker compose run --rm migrate
 ```
 
 ## Create a superuser
@@ -170,8 +250,8 @@ security-architecture.md for why).
 
 ## Role setup and backfill
 
-Two idempotent management commands run automatically on every container
-start (`docker/entrypoint.sh`, right after migrations), so a fresh
+Two idempotent management commands run automatically in the `migrate`
+service (`docker/entrypoint.sh`, right after migrations), so a fresh
 deployment never needs a manual step for either:
 
 - `python manage.py setup_roles` — creates/refreshes the five application
@@ -187,18 +267,19 @@ deployment never needs a manual step for either:
 
 The test runners (`pytest`, `pytest-django`, `pytest-cov`) are dev
 dependencies (`requirements-dev.txt`), deliberately **not** installed in
-the image — a production image shouldn't carry test tooling. To run the
-suite against a container, install them into the running container first:
+the image — a production image shouldn't carry test tooling.
+
+The suite creates and drops its own test database, which needs a role
+allowed to create databases. The Compose stack's roles deliberately cannot,
+so don't run the suite inside `web`. Run it the way CI does
+(`.github/workflows/security.yml`, job `test`): against a separate,
+throwaway PostgreSQL whose role may create databases, with
+`requirements-dev.txt` installed:
 
 ```bash
-docker compose exec web pip install -r requirements-dev.txt
-docker compose exec web python -m pytest -v
-docker compose exec web python -m pytest --cov=blog --cov-report=term-missing
+python -m pytest -v
+python -m pytest --cov=blog --cov-report=term-missing
 ```
-
-This installs into the container's writable layer, not the image — it
-does not persist across `docker compose build` / container recreation, and
-does not affect the production image at all.
 
 ## Rebuild
 
@@ -206,14 +287,18 @@ After changing `requirements.txt`, the `Dockerfile`, or (in production)
 application code:
 
 ```bash
-docker compose build web
+docker compose build
 docker compose up -d
 ```
+
+`web`, `worker` and `migrate` each build their own image from the same
+`Dockerfile`. Build all of them: a stale `migrate` image would skip new
+migrations.
 
 Force a clean rebuild ignoring the layer cache:
 
 ```bash
-docker compose build --no-cache web
+docker compose build --no-cache
 ```
 
 ## Remove volumes (destructive)
@@ -249,10 +334,33 @@ Only `web` (dev) and `nginx` (production) publish a port to the host.
 Postgres and Redis never do, in either environment — nothing outside the
 `backend` Docker network can reach them directly.
 
+In development `web` publishes `127.0.0.1:8000`, so the `DEBUG=True` dev
+server is reachable from this machine only, not from the LAN. To test from
+another device on purpose, change the binding locally and don't commit it.
+
+## Container isolation
+
+| Control | Where | Effect |
+|---|---|---|
+| `backend` network is `internal: true` | all services | Postgres and Redis sit only on it, so they have no route to the internet and cannot publish a port. `web` and `worker` also join `egress` for outbound calls (model provider, Telegram); in production `nginx` joins it to publish `:80`. |
+| `no-new-privileges:true` | every service, `nginx` included | setuid binaries can't raise privileges inside a container. |
+| `cap_drop: [ALL]` | every service, `nginx` included | `web`/`worker` run as the non-root `appuser` and add nothing back. `postgres` adds back `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`; `redis` adds back `SETGID`, `SETUID`; `nginx` adds back `CHOWN`, `NET_BIND_SERVICE`, `SETGID`, `SETUID`. Each set was tested as the minimum its image needs to set up its directories (and, for nginx, bind `:80`) before switching to its own unprivileged user. |
+| `./.git:/app/.git:ro` | dev `web`/`worker` | The source bind mount stays writable for live editing, but a compromised dev container can't plant git hooks that would run on the host. |
+
+`config/test_w0_hardening.py` asserts these, and the host port bindings,
+so a change that loosens them fails the test suite.
+
+`host.docker.internal` stays reachable from `web`/`worker` in development
+(for a local Ollama). Any service on the host is reachable through it too,
+so don't run host services you wouldn't expose to the dev containers.
+
 ## Health checks
 
 - **postgres**: `pg_isready -U $POSTGRES_USER -d $POSTGRES_DB`
-- **redis**: `redis-cli ping`
+- **redis**: an authenticated `PING` as the `fh_ops` user
+  (`docker/redis/start.sh healthcheck`; the password goes in on stdin)
+- **migrate**: none; it is a one-shot job, and `web`/`worker` wait for it
+  to exit successfully
 - **web**: no application health endpoint exists in this codebase (and one
   wasn't added just for this), so the healthcheck only confirms something
   is listening on the app port (a plain TCP connect via a one-line Python

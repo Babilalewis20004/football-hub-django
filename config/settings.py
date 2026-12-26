@@ -15,9 +15,27 @@ from urllib.parse import urlsplit, urlunsplit
 from decouple import config
 
 from csp.constants import NONE, NONCE, SELF, UNSAFE_INLINE
+
 from config.secret_guard import validate_secret_key, validate_secret_key_fallbacks
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def secret(name, default=None):
+    """`name` from the environment or .env, or the contents of the file that
+    `<name>_FILE` points to (a Compose secret mounted at /run/secrets, see
+    docker-compose.yml). The file wins when both are set. A relative path is
+    taken from BASE_DIR."""
+    path = config(f"{name}_FILE", default="")
+    if path:
+        file = Path(path)
+        if not file.is_absolute():
+            file = BASE_DIR / file
+        return file.read_text(encoding="utf-8").strip()
+    if default is None:
+        return config(name)
+    return config(name, default=default)
+
 
 SECRET_KEY = config("SECRET_KEY")
 
@@ -130,12 +148,33 @@ ASGI_APPLICATION = 'config.asgi.application'
 # messages out across processes via channels_redis.
 REDIS_URL = config('REDIS_URL', default='')
 
+# Redis ACL credentials, one user per consumer (docker/redis/start.sh). Each
+# password comes from REDIS_*_PASSWORD or, in Docker, REDIS_*_PASSWORD_FILE.
+# Left empty (native runs, CI), connections are unauthenticated as before.
+# Credentials are passed as separate username/password options, never
+# embedded in a URL, so Django's settings masking hides them.
+REDIS_CHANNELS_USER = config('REDIS_CHANNELS_USER', default='fh_channels')
+REDIS_CACHE_USER = config('REDIS_CACHE_USER', default='fh_cache')
+REDIS_RQ_USER = config('REDIS_RQ_USER', default='fh_rq')
+
+
+def _redis_credentials(user, password_setting):
+    password = secret(password_setting, default='')
+    return {'username': user, 'password': password} if password else {}
+
+
 if REDIS_URL:
     CHANNEL_LAYERS = {
         'default': {
             'BACKEND': 'channels_redis.core.RedisChannelLayer',
             'CONFIG': {
-                'hosts': [REDIS_URL],
+                # Keys are prefixed "asgi" (channels_redis's default), which
+                # is what the fh_channels ACL user is limited to.
+                'prefix': 'asgi',
+                'hosts': [{
+                    'address': REDIS_URL,
+                    **_redis_credentials(REDIS_CHANNELS_USER, 'REDIS_CHANNELS_PASSWORD'),
+                }],
             },
         },
     }
@@ -161,12 +200,17 @@ def _redis_url_for_db(url, db):
 #   2 - django-rq job queue
 # The cache and the queue are kept in separate databases because
 # RedisCache.clear() runs FLUSHDB, which must never wipe queued jobs.
+#
+# With Redis ACLs on, each consumer's user is also limited to its own key
+# prefix (asgi*, fh:*, rq:*), because ACLs cannot be scoped to a database.
 if REDIS_URL:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': _redis_url_for_db(REDIS_URL, 1),
+            # Keys become "fh:<version>:<key>": the fh_cache ACL pattern.
             'KEY_PREFIX': 'fh',
+            'OPTIONS': _redis_credentials(REDIS_CACHE_USER, 'REDIS_CACHE_PASSWORD'),
         },
     }
 else:
@@ -180,9 +224,27 @@ else:
 
 # django-rq. Only `manage.py rqworker` and (from Phase 1) enqueue calls
 # connect, so a missing Redis doesn't affect anything else at startup.
+def _rq_connection(url, db):
+    """django-rq connection settings for logical database `db`. With ACL
+    credentials it needs the HOST/PORT form: its URL form takes no separate
+    username or password."""
+    credentials = _redis_credentials(REDIS_RQ_USER, 'REDIS_RQ_PASSWORD')
+    if not credentials:
+        return {'URL': _redis_url_for_db(url, db)}
+    parts = urlsplit(url)
+    return {
+        'HOST': parts.hostname,
+        'PORT': parts.port or 6379,
+        'DB': db,
+        'USERNAME': credentials['username'],
+        'PASSWORD': credentials['password'],
+        'SSL': parts.scheme == 'rediss',
+    }
+
+
 RQ_QUEUES = {
     'default': {
-        'URL': _redis_url_for_db(REDIS_URL or 'redis://localhost:6379', 2),
+        **_rq_connection(REDIS_URL or 'redis://localhost:6379', 2),
         'DEFAULT_TIMEOUT': 300,
     },
 }
@@ -262,8 +324,9 @@ DATABASES = {
         'USER':
         config('DB_USER'),
 
+        # DB_PASSWORD, or in Docker the DB_PASSWORD_FILE secret.
         'PASSWORD':
-        config('DB_PASSWORD'),
+        secret('DB_PASSWORD'),
 
         'HOST':
         config('DB_HOST'),

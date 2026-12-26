@@ -2,9 +2,14 @@
 # Container startup sequence for the Django/Daphne image.
 #
 # Runs on every container start (dev and prod alike): wait for Postgres,
-# apply migrations, optionally collect static files, then hand off to
-# whatever command was given (daphne by default, `manage.py runserver`
-# in the dev override, `pytest` for test runs, etc.).
+# apply migrations unless DJANGO_MIGRATE=0, optionally collect static files,
+# then hand off to whatever command was given (daphne by default,
+# `manage.py runserver` in the dev override, `pytest` for test runs, etc.).
+#
+# In Docker Compose the one-shot `migrate` service does the migrating with
+# the schema-owner role, and web/worker set DJANGO_MIGRATE=0 because their
+# app role has no DDL privileges. Elsewhere (a single container on a managed
+# platform) the default, DJANGO_MIGRATE=1, keeps the old behaviour.
 set -e
 
 echo "entrypoint: waiting for database..."
@@ -19,7 +24,13 @@ host = os.environ.get("DB_HOST")
 port = os.environ.get("DB_PORT")
 name = os.environ.get("DB_NAME")
 user = os.environ.get("DB_USER")
-password = os.environ.get("DB_PASSWORD")
+# DB_PASSWORD_FILE (a Compose secret) takes precedence, as in config/settings.py.
+password_file = os.environ.get("DB_PASSWORD_FILE")
+if password_file:
+    with open(password_file, encoding="utf-8") as fh:
+        password = fh.read().strip()
+else:
+    password = os.environ.get("DB_PASSWORD")
 
 for attempt in range(1, 31):
     try:
@@ -37,14 +48,18 @@ else:
     sys.exit("entrypoint: database never became ready, giving up.")
 PYEOF
 
-echo "entrypoint: applying database migrations..."
-python manage.py migrate --noinput
+if [ "${DJANGO_MIGRATE:-1}" = "1" ]; then
+    echo "entrypoint: applying database migrations..."
+    python manage.py migrate --noinput
 
-echo "entrypoint: setting up default roles..."
-python manage.py setup_roles
+    echo "entrypoint: setting up default roles..."
+    python manage.py setup_roles
 
-echo "entrypoint: backfilling user roles..."
-python manage.py backfill_user_roles
+    echo "entrypoint: backfilling user roles..."
+    python manage.py backfill_user_roles
+else
+    echo "entrypoint: DJANGO_MIGRATE=0, skipping migrations and role setup."
+fi
 
 # Skipped in the dev override (DJANGO_COLLECTSTATIC=0): with DEBUG=True,
 # django.contrib.staticfiles serves STATICFILES_DIRS directly, so a

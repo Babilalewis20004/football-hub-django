@@ -5,13 +5,45 @@
 # Production explicitly combines this file with docker-compose.prod.yml
 # instead (see docs/docker.md) -> that combination does NOT pick up
 # docker-compose.override.yml.
+#
+# Before the first `up`, create the secrets: python docker/init_local_secrets.py
+#
+# Container isolation (see docs/docker.md "Container isolation"):
+#   - Every service runs with no-new-privileges and drops all Linux
+#     capabilities. web/worker/migrate run as the image's non-root `appuser`
+#     and need none back. postgres/redis add back only what their entrypoints
+#     use to fix data-dir ownership and then drop to their own user.
+#   - `backend` is an internal network: postgres and redis sit only on it,
+#     so they have no route to the internet and cannot publish host ports.
+#     web/worker also join `egress` for outbound calls (AI model provider,
+#     Telegram); the dev override publishes web's port through it.
+#
+# Credentials (see docs/docker.md "Credentials"):
+#   - Every password is a Compose secret: a file in ./.secrets (git- and
+#     docker-ignored), mounted read-only at /run/secrets/<name> into only the
+#     services that use it. None is in .env, an image layer or a command line.
+#   - Postgres: the superuser is used only to initialise the cluster.
+#     `football_hub_migrator` owns the schema and runs migrations (the
+#     one-shot `migrate` service); the app runs as `football_hub_app`, which
+#     has DML privileges only (docker/postgres/initdb/10-football-hub-roles.sh).
+#   - Redis: the unauthenticated `default` user is off. Channels, the cache
+#     and RQ each use their own ACL user limited to their key prefix
+#     (docker/redis/start.sh).
+# config/test_w0_hardening.py asserts all of this.
+
+# Applied to the application containers (web, worker, migrate).
+x-app-hardening: &app-hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
 
 services:
   postgres:
     # Postgres 16 with the pgvector extension preinstalled (used by the AI
     # assistant's article embeddings; see
-    # docs/architecture/ai-football-assistant.md). The extension is only
-    # *available* here; it is enabled per-database by a Django migration.
+    # docs/architecture/ai-football-assistant.md). pgvector is not a trusted
+    # extension, so the init script creates it as the superuser.
     #
     # Upgrading an existing postgres_data volume created by the previous
     # postgres:16-alpine image: this image is Debian/glibc-based, whereas
@@ -20,37 +52,107 @@ services:
     #   docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REINDEX DATABASE \"$POSTGRES_DB\";"'
     # so text indexes (e.g. the unique Post.slug index) are rebuilt with
     # glibc ordering. Fresh volumes need nothing.
+    #
+    # The init script and the *_PASSWORD_FILE secrets apply only when the
+    # data directory is empty. An existing volume keeps its roles and
+    # passwords: see docs/docker.md "Credentials" before reusing one.
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      FH_MIGRATOR_ROLE: football_hub_migrator
+      FH_APP_ROLE: football_hub_app
+    secrets:
+      - postgres_admin_password
+      - postgres_migrator_password
+      - postgres_app_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # The minimum the image's entrypoint needs (tested): chown/chmod the
+    # data directory, then switch to the `postgres` user.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     networks:
       - backend
-    # No host port published: only `web` needs to reach Postgres, and it
-    # does so over the internal `backend` network at hostname `postgres`.
+    # No host port published: only the app containers reach Postgres, over
+    # the internal `backend` network at hostname `postgres`.
 
   redis:
     image: redis:7-alpine
+    # Builds the ACL users from the secrets, then starts redis-server with
+    # its configuration on stdin (no password in argv or on disk).
+    command: ["sh", "/usr/local/bin/fh-redis-start.sh"]
+    secrets:
+      - redis_channels_password
+      - redis_cache_password
+      - redis_rq_password
+      - redis_ops_password
+    volumes:
+      - ./docker/redis/start.sh:/usr/local/bin/fh-redis-start.sh:ro
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # Authenticated PING as the metadata-only ops user.
+      test: ["CMD", "sh", "/usr/local/bin/fh-redis-start.sh", "healthcheck"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Only what the entrypoint needs to switch to the `redis` user (tested).
+    cap_add:
+      - SETGID
+      - SETUID
     networks:
       - backend
     # No host port published, same reasoning as postgres above.
 
+  # One-shot: applies migrations and role setup as the schema-owning
+  # migrator role, then exits. web and worker start only after it succeeds,
+  # and never hold the migrator's credentials themselves.
+  migrate:
+    <<: *app-hardening
+    build:
+      context: .
+    command: ["true"]
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: football_hub_migrator
+      DB_PASSWORD_FILE: /run/secrets/postgres_migrator_password
+      DJANGO_MIGRATE: "1"
+      DJANGO_COLLECTSTATIC: "0"
+      # Migrations need no Redis.
+      REDIS_URL: ""
+    secrets:
+      - postgres_migrator_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+
   web:
+    <<: *app-hardening
     build:
       context: .
     env_file:
@@ -62,8 +164,22 @@ services:
       # not the postgres/redis containers (see docs/docker.md).
       DB_HOST: postgres
       DB_PORT: "5432"
+      DB_USER: football_hub_app
+      DB_PASSWORD_FILE: /run/secrets/postgres_app_password
       REDIS_URL: redis://redis:6379/0
+      REDIS_CHANNELS_PASSWORD_FILE: /run/secrets/redis_channels_password
+      REDIS_CACHE_PASSWORD_FILE: /run/secrets/redis_cache_password
+      REDIS_RQ_PASSWORD_FILE: /run/secrets/redis_rq_password
+      # Migrations are the `migrate` service's job.
+      DJANGO_MIGRATE: "0"
+    secrets:
+      - postgres_app_password
+      - redis_channels_password
+      - redis_cache_password
+      - redis_rq_password
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -79,11 +195,13 @@ services:
       start_period: 30s
     networks:
       - backend
+      - egress
 
   # Background job worker (django-rq) for the AI assistant: article
-  # embedding and conversation summarisation. Same image, env and network as
-  # `web`. Nothing enqueues jobs yet (Phase 0), so it idles on the queue.
+  # embedding and conversation summarisation. Same image as `web`; it needs
+  # the queue and the cache, not the Channels layer.
   worker:
+    <<: *app-hardening
     build:
       context: .
     command: python manage.py rqworker default
@@ -93,26 +211,52 @@ services:
       # Same container-network overrides as `web` (see above).
       DB_HOST: postgres
       DB_PORT: "5432"
+      DB_USER: football_hub_app
+      DB_PASSWORD_FILE: /run/secrets/postgres_app_password
       REDIS_URL: redis://redis:6379/0
-      # The shared entrypoint also runs `migrate`/`setup_roles` (both
-      # no-ops by the time `web` is healthy, see depends_on below) and
-      # collectstatic, which a worker never needs.
+      REDIS_CACHE_PASSWORD_FILE: /run/secrets/redis_cache_password
+      REDIS_RQ_PASSWORD_FILE: /run/secrets/redis_rq_password
+      DJANGO_MIGRATE: "0"
       DJANGO_COLLECTSTATIC: "0"
+    secrets:
+      - postgres_app_password
+      - redis_cache_password
+      - redis_rq_password
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      # Waiting for `web` to be healthy means its entrypoint has already
-      # applied migrations, so the worker's entrypoint never races it on
-      # `migrate`.
-      web:
-        condition: service_healthy
     networks:
       - backend
+      # Embedding jobs call the model provider.
+      - egress
 
 networks:
+  # Data stores only. internal: no internet route, no published ports.
   backend:
+    internal: true
+  # Outbound access (and host port publishing) for the containers that need it.
+  egress:
+
+# Created by `python docker/init_local_secrets.py`; see docs/docker.md.
+secrets:
+  postgres_admin_password:
+    file: ./.secrets/postgres_admin_password
+  postgres_migrator_password:
+    file: ./.secrets/postgres_migrator_password
+  postgres_app_password:
+    file: ./.secrets/postgres_app_password
+  redis_channels_password:
+    file: ./.secrets/redis_channels_password
+  redis_cache_password:
+    file: ./.secrets/redis_cache_password
+  redis_rq_password:
+    file: ./.secrets/redis_rq_password
+  redis_ops_password:
+    file: ./.secrets/redis_ops_password
 
 volumes:
   postgres_data:

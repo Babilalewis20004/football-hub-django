@@ -126,17 +126,16 @@ and is never baked into the Docker image — **never commit it**.
 
 ### Also required when running via Docker Compose specifically
 
-`docker-compose.yml` uses `POSTGRES_DB`/`POSTGRES_USER`/`POSTGRES_PASSWORD`
-to initialize the `postgres` container itself. These **must exactly
-match** `DB_NAME`/`DB_USER`/`DB_PASSWORD` above, or Django and the
-database container will disagree on credentials and every request will
-fail with an authentication error.
+Compose ignores `DB_USER`/`DB_PASSWORD`. The containers connect as
+dedicated, least-privilege database roles, and every password (database
+and Redis) is a file in `./.secrets` created by
+`python docker/init_local_secrets.py`. See
+[docker.md, "Credentials"](docker.md#credentials).
 
 | Variable | Purpose |
 |---|---|
-| `POSTGRES_DB` | Must match `DB_NAME` |
-| `POSTGRES_USER` | Must match `DB_USER` |
-| `POSTGRES_PASSWORD` | Must match `DB_PASSWORD` |
+| `POSTGRES_DB` | Database the `postgres` container creates. Must match `DB_NAME` |
+| `POSTGRES_USER` | Name of its bootstrap superuser, used only to initialise an empty volume. Its password is the `postgres_admin_password` secret |
 
 ### Optional (have safe defaults)
 
@@ -175,10 +174,11 @@ it that way. Generate a unique `SECRET_KEY` for every environment, local
 included (`python -c "import secrets; print(secrets.token_urlsafe(50))"`):
 the app refuses to start with an empty key or a published placeholder such
 as `your-secret-key`, and with `DEBUG=False` also with one shorter than 50
-characters (`config/secret_guard.py`). A simple local database password is
-fine for development on your own machine only. Before any production
-deployment, replace `DB_PASSWORD`/`POSTGRES_PASSWORD` with strong, unique,
-randomly generated values — see [§21](#21-security-notes).
+characters (`config/secret_guard.py`). Under Docker Compose the database
+and Redis passwords are random values in `./.secrets` (gitignored), never
+in `.env`. For a native run, give `DB_PASSWORD` (or `DB_PASSWORD_FILE`) a
+strong, unique value before any production deployment — see
+[§21](#21-security-notes).
 
 ## 5. Create the Environment File
 
@@ -196,10 +196,16 @@ Copy-Item .env.example .env
 cp .env.example .env
 ```
 
-Then open `.env` in an editor and fill in at least `SECRET_KEY`,
-`DB_PASSWORD`, and `POSTGRES_PASSWORD` (see [§4](#4-environment-configuration)
-for what's required vs. optional). Any non-empty local values work for
-development — they only need to be strong, unique secrets in production.
+Then open `.env` in an editor and fill in at least `SECRET_KEY` (see
+[§4](#4-environment-configuration) for what's required vs. optional), and
+create the service passwords once:
+
+```bash
+python docker/init_local_secrets.py
+```
+
+This writes random database and Redis passwords to `./.secrets`
+(gitignored). It never overwrites an existing file and never prints a value.
 
 ## 6. Build and Start the Application
 
@@ -224,16 +230,18 @@ for rebuild-only commands.
 1. Compose merges `docker-compose.yml` (base service definitions) with
    `docker-compose.override.yml` (dev-only settings) automatically — no
    `-f` flags needed for local development.
-2. The `web` image is built from the repo's `Dockerfile` (multi-stage:
-   dependencies installed in a builder stage, copied into a slim
-   non-root runtime image).
+2. The `web`, `worker` and `migrate` images are built from the repo's
+   `Dockerfile` (multi-stage: dependencies installed in a builder stage,
+   copied into a slim non-root runtime image).
 3. `postgres` and `redis` start and must pass their health checks
-   (`pg_isready`, `redis-cli ping`) before `web` starts, per `depends_on:
-   condition: service_healthy` in `docker-compose.yml`.
-4. The container's entrypoint (`docker/entrypoint.sh`) runs: it polls the
-   database connection directly via `psycopg2` (up to 30 attempts, 2
-   seconds apart) as a second line of defense beyond the health check,
-   then runs `python manage.py migrate --noinput`.
+   (`pg_isready`, an authenticated Redis `PING`). On a new volume,
+   `postgres` first creates the application's database roles.
+4. The one-shot `migrate` container runs `docker/entrypoint.sh` as the
+   schema-owner role: it polls the database connection via `psycopg2` (up
+   to 30 attempts, 2 seconds apart), runs
+   `python manage.py migrate --noinput`, `setup_roles` and
+   `backfill_user_roles`, then exits. `web` and `worker` start only after
+   it succeeds, and connect as a role that cannot change the schema.
 5. In dev, `collectstatic` is **skipped** (`DJANGO_COLLECTSTATIC=0` is
    set by `docker-compose.override.yml`) because `DEBUG=True` serves
    static files directly from `static/`.
@@ -252,14 +260,17 @@ by Django's autoreloader — no rebuild needed for ordinary code changes.
 docker compose ps
 ```
 
-A healthy local deployment shows three services, all `Up` (`postgres` and
-`redis` should also show `(healthy)` once their health checks pass):
+A healthy local deployment shows four running services (`postgres`,
+`redis` and `web` also show `(healthy)` once their health checks pass).
+The one-shot `migrate` container has exited, so it appears only with
+`docker compose ps -a`, as `Exited (0)`:
 
 ```text
 NAME                     STATUS
 <project>-postgres-1     Up (healthy)
 <project>-redis-1        Up (healthy)
 <project>-web-1          Up (healthy)
+<project>-worker-1       Up
 ```
 
 If `web` is missing or restarting, check its logs (`docker compose logs
@@ -267,17 +278,20 @@ web`) — see [§17](#17-troubleshooting).
 
 ## 8. Database Initialisation
 
-**Migrations are applied automatically on every container start.**
-`docker/entrypoint.sh` runs `python manage.py migrate --noinput` before
-starting the server — you do not need to run this manually after the
-initial `docker compose up`.
+**Migrations are applied automatically on every `docker compose up`.**
+The one-shot `migrate` service runs `python manage.py migrate --noinput`
+before `web` and `worker` start, so you do not need to run it manually
+after the initial `docker compose up`.
 
 If you pull new migration files while the containers are already
 running (without restarting them), apply them manually:
 
 ```bash
-docker compose exec web python manage.py migrate
+docker compose run --rm migrate
 ```
+
+`docker compose exec web python manage.py migrate` fails with a permission
+error by design: `web` connects as a role that cannot change the schema.
 
 ## 9. Create a Django Superuser
 
@@ -400,11 +414,13 @@ docker compose up -d
 # Stop services (containers removed, volumes kept)
 docker compose down
 
-# Rebuild the web image (after requirements.txt / Dockerfile changes)
-docker compose build web
+# Rebuild the app images: web, worker, migrate (after requirements.txt /
+# Dockerfile changes). Build all three: a stale migrate image would skip
+# new migrations.
+docker compose build
 
 # Rebuild ignoring the layer cache entirely
-docker compose build --no-cache web
+docker compose build --no-cache
 
 # View logs for all services (follow)
 docker compose logs -f
@@ -437,23 +453,23 @@ exact command the CI security pipeline runs (`.github/workflows/security.yml`).
 
 `pytest`/`pytest-django`/`pytest-cov` are **dev-only dependencies**
 (`requirements-dev.txt`), deliberately not installed in the production
-image. To run the suite inside the running `web` container, install them
-first:
+image.
+
+The suite creates its own test database, so it needs a database role that
+may create databases. The Compose stack's roles deliberately cannot, so run
+the suite the way CI does: with `requirements-dev.txt` installed, against a
+separate, throwaway PostgreSQL (the `test` job in
+`.github/workflows/security.yml` shows the settings):
 
 ```bash
-docker compose exec web pip install -r requirements-dev.txt
-docker compose exec web python -m pytest -v
+python -m pytest -v
 ```
 
 With coverage (for the `blog` app, matching [../TESTING.md](../TESTING.md)):
 
 ```bash
-docker compose exec web python -m pytest --cov=blog --cov-report=term-missing
+python -m pytest --cov=blog --cov-report=term-missing
 ```
-
-This installs test tooling into the container's writable layer only — it
-does not persist across `docker compose build` / container recreation,
-and never affects the production image.
 
 ## 17. Troubleshooting
 
@@ -479,24 +495,20 @@ docker compose logs postgres
 docker compose ps
 ```
 Confirm `postgres` shows `(healthy)`. If it's crash-looping, check that
-`POSTGRES_DB`/`POSTGRES_USER`/`POSTGRES_PASSWORD` in `.env` are all set
-(they have no defaults).
+`POSTGRES_DB`/`POSTGRES_USER` are set in `.env` (they have no defaults) and
+that `python docker/init_local_secrets.py --check` reports every secret
+present.
 
 **Database authentication failure**
-This almost always means `POSTGRES_DB`/`POSTGRES_USER`/`POSTGRES_PASSWORD`
-don't exactly match `DB_NAME`/`DB_USER`/`DB_PASSWORD` in `.env` — see
-[§4](#4-environment-configuration). Fix `.env`, then recreate (changing
-Postgres credentials after the volume already exists requires a reset —
-see below):
-```bash
-docker compose down
-docker compose up -d
-```
-If the *volume* was already initialized with the old credentials, a
-plain restart won't fix it — Postgres only applies `POSTGRES_PASSWORD`
-etc. the first time it initializes an empty data directory. You'll need
-to remove the `postgres_data` volume (destructive — see
-[§18](#18-clean-reset)) and let it reinitialize.
+Check that `./.secrets` holds every secret
+(`python docker/init_local_secrets.py --check`) and that `DB_NAME` equals
+`POSTGRES_DB`. Postgres applies the password files and creates the
+application roles only the first time it initialises an empty data
+directory. A `postgres_data` volume created before the current role setup
+therefore has neither role nor the current passwords. **Do not delete the
+volume to fix this:** see
+[docker.md, "Credentials"](docker.md#credentials) for bringing an existing
+database over, and for rotating a password in place.
 
 **Port already in use** (`8000` in dev, `80` in production)
 Another process on your host is already bound to that port. Either stop
@@ -512,7 +524,8 @@ environment variable, or a database connection problem (see above).
 
 **Migration errors**
 ```bash
-docker compose exec web python manage.py migrate
+docker compose run --rm migrate
+docker compose logs migrate
 ```
 Run manually to see the full traceback. If migrations conflict after a
 `git pull`, confirm you're on the correct branch and that no local,
@@ -543,9 +556,11 @@ the bundled Nginx config.
 **Redis connection problems**
 ```bash
 docker compose logs redis
-docker compose exec redis redis-cli ping
+docker compose exec redis sh /usr/local/bin/fh-redis-start.sh healthcheck && echo PONG
 ```
-Should return `PONG`. If `web` can't reach it, confirm you haven't
+Should print `PONG`. A plain `redis-cli ping` returns `NOAUTH`: every
+client must authenticate (see [docker.md, "Credentials"](docker.md#credentials)).
+If `web` can't reach it, confirm you haven't
 overridden `REDIS_URL` in `.env` to point somewhere unreachable —
 Compose normally overrides it to `redis://redis:6379/0` automatically
 regardless of `.env` (see [§4](#4-environment-configuration)).
@@ -567,7 +582,7 @@ local data.
 Any change to `requirements.txt` or the `Dockerfile` requires a rebuild —
 a plain restart re-uses the existing image and won't pick up the change:
 ```bash
-docker compose build web
+docker compose build
 docker compose up -d
 ```
 
@@ -606,17 +621,16 @@ is done, the normal day-to-day loop is:
 git pull
 
 # Rebuild only if requirements.txt or the Dockerfile changed
-docker compose build web
+docker compose build
 
-# Start the application
+# Start the application (applies new migrations first, via `migrate`)
 docker compose up -d
 
-# Apply any new migrations (normally automatic on container start,
-# but explicit if you didn't restart the container — see §8)
-docker compose exec web python manage.py migrate
+# Apply new migrations without restarting the stack (see §8)
+docker compose run --rm migrate
 
-# Run tests before committing (see §16)
-docker compose exec web python -m pytest -v
+# Run tests before committing, against a throwaway database (see §16)
+python -m pytest -v
 
 # Inspect logs while developing
 docker compose logs -f web
@@ -659,7 +673,9 @@ specifically needs (all set via `.env`, per `docker-compose.prod.yml` and
 
 - `DEBUG=False`
 - A strong, unique `SECRET_KEY` (not the local placeholder)
-- Strong `DB_PASSWORD` / `POSTGRES_PASSWORD`
+- Strong, unique service passwords in `./.secrets`
+  (`python docker/init_local_secrets.py` on the production host; never
+  copied from a development machine)
 - `ALLOWED_HOSTS` set to your real domain(s)
 - `REDIS_URL` — required in any multi-worker production deployment (see
   [§14](#14-real-time-features)); Docker Compose provides this
@@ -701,9 +717,10 @@ Per [docker.md](docker.md#limitations-read-before-calling-this-production-ready)
   you — `DEBUG=True` exposes stack traces, settings, and other internals.
 - **Set `ALLOWED_HOSTS`** to your actual production domain(s) — do not
   leave it as the local default.
-- **Use secure, unique database credentials** in production —
-  `DB_PASSWORD`/`POSTGRES_PASSWORD` must match each other (see
-  [§4](#4-environment-configuration)) and must not be the local dev value.
+- **Use secure, unique database and Redis credentials** in production:
+  generate `./.secrets` on the production host and never reuse a
+  development value. The app connects as a role without schema or admin
+  privileges; see [docker.md, "Credentials"](docker.md#credentials).
 - **Use HTTPS in production** — set `SECURE_SSL_REDIRECT`,
   `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, and `SECURE_HSTS_SECONDS`
   only once TLS is actually terminated in front of the app (see
@@ -759,7 +776,8 @@ For an experienced developer who just wants the commands:
 git clone https://github.com/Babilalewis20004/football-hub-django.git
 cd football-hub-django
 cp .env.example .env            # Windows: Copy-Item .env.example .env
-# edit .env — set SECRET_KEY, DB_PASSWORD, POSTGRES_PASSWORD (must match DB_*)
+# edit .env — set SECRET_KEY
+python docker/init_local_secrets.py   # database and Redis passwords in ./.secrets
 docker compose up --build -d
 docker compose exec web python manage.py createsuperuser
 ```

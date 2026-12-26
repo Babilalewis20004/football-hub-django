@@ -177,6 +177,7 @@ git clone https://github.com/Babilalewis20004/football-hub-django.git
 cd football-hub-django
 cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
 # Edit .env: set SECRET_KEY to a long random value.
+python docker/init_local_secrets.py   # database and Redis passwords in ./.secrets
 docker compose up --build -d
 docker compose exec web python manage.py createsuperuser
 ```
@@ -230,8 +231,8 @@ lists defaults. The application refuses to start without `SECRET_KEY` and the
 |---|---|
 | `SECRET_KEY` | Django signing key. Also keys the assistant's prompt canary |
 | `DEBUG` | `True` for local development only |
-| `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_HOST` / `DB_PORT` | Database connection Django uses |
-| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | Initialize the Postgres container; must match `DB_*` |
+| `DB_NAME` / `DB_USER` / `DB_PASSWORD` (or `DB_PASSWORD_FILE`) / `DB_HOST` / `DB_PORT` | Database connection for a native run. Docker Compose sets the user and password itself, from `./.secrets` |
+| `POSTGRES_DB` / `POSTGRES_USER` | Database and bootstrap superuser the Postgres container creates. `POSTGRES_DB` must match `DB_NAME`. Database and Redis passwords for Docker come from `python docker/init_local_secrets.py`; see [docs/docker.md](docs/docker.md#credentials) |
 | `ALLOWED_HOSTS` | Comma-separated host allowlist |
 | `REDIS_URL` | Channel layer, cache and job queue. Compose sets it; unset falls back to in-memory (single process only) |
 | `SECURE_SSL_REDIRECT` / `SESSION_COOKIE_SECURE` / `CSRF_COOKIE_SECURE` / `SECURE_HSTS_SECONDS` | HTTPS hardening; off by default, turn on in production |

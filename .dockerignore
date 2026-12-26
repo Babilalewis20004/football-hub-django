@@ -47,3 +47,6 @@ docs/
 
 # Claude Code project metadata
 .claude/
+
+# Local Compose secrets: mounted at runtime, never baked into an image.
+.secrets/

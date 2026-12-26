@@ -48,3 +48,6 @@ trivy-*-results.sarif
 zap-report.json
 zap-report.html
 zap.yaml
+
+# Local Compose secrets (docker/init_local_secrets.py). Never commit.
+.secrets/
