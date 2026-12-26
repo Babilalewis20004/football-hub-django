@@ -56,7 +56,8 @@ jobs:
     env:
       # CI-only dummy values for an ephemeral, network-isolated service
       # container - never real credentials. See docs/security.md.
-      SECRET_KEY: "ci-only-dummy-key-never-used-in-production-8mP3qR7vN2wL9xJ4hT6yB1cF5dQ0sA"
+      # SECRET_KEY is not set here: each job generates a random, masked
+      # one in a step right after checkout ("Generate a per-run Django SECRET_KEY").
       DEBUG: "False"
       ALLOWED_HOSTS: "localhost,127.0.0.1"
       DB_NAME: football_hub_ci
@@ -67,6 +68,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate a per-run Django SECRET_KEY
+        # Random for every run and masked in the log, so the repository holds
+        # no fixed key that could be copied into a real deployment.
+        run: |
+          key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          echo "::add-mask::$key"
+          echo "SECRET_KEY=$key" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -97,6 +106,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Generate a per-run Django SECRET_KEY
+        # Random for every run and masked in the log, so the repository holds
+        # no fixed key that could be copied into a real deployment.
+        run: |
+          key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          echo "::add-mask::$key"
+          echo "SECRET_KEY=$key" >> "$GITHUB_ENV"
+
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -109,7 +126,6 @@ jobs:
 
       - name: Run manage.py check --deploy
         env:
-          SECRET_KEY: "ci-only-dummy-key-never-used-in-production-8mP3qR7vN2wL9xJ4hT6yB1cF5dQ0sA"
           DEBUG: "False"
           ALLOWED_HOSTS: "example.com"
           DB_NAME: ci
@@ -500,7 +516,6 @@ jobs:
       # to a single page. Scanning over plain HTTP locally is the standard
       # way to run a baseline DAST scan in CI; the HTTPS-specific config
       # itself is already covered by django-security-checks.
-      SECRET_KEY: "ci-only-dummy-key-never-used-in-production-8mP3qR7vN2wL9xJ4hT6yB1cF5dQ0sA"
       DEBUG: "False"
       ALLOWED_HOSTS: "localhost,127.0.0.1"
       DB_NAME: football_hub_ci
@@ -511,6 +526,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate a per-run Django SECRET_KEY
+        # Random for every run and masked in the log, so the repository holds
+        # no fixed key that could be copied into a real deployment.
+        run: |
+          key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          echo "::add-mask::$key"
+          echo "SECRET_KEY=$key" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0

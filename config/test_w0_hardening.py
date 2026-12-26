@@ -12,7 +12,7 @@ instead of passing silently.
   TM-12  Secrets lifecycle and operator privilege: SECRET_KEY and fallback
          validation, .env and .secrets kept out of git and images, read-only
          .git, Compose file secrets, separate admin / migrator / app database
-         roles.
+         roles, no fixed CI key.
 
 TM-17 (assistant usage ledger) is an open W3 item with no W0 change. The
 assistant tests at the end pin its shipped defaults; they are not TM-17.
@@ -80,6 +80,9 @@ SERVICE_SECRETS = {
     'web': {'postgres_app_password', 'redis_channels_password', 'redis_cache_password', 'redis_rq_password'},
     'worker': {'postgres_app_password', 'redis_cache_password', 'redis_rq_password'},
 }
+
+# The fixed key .github/workflows/security.yml carried before W0-R2.
+RETIRED_CI_KEY = 'ci-only-dummy-key-never-used-in-production-8mP3qR7vN2wL9xJ4hT6yB1cF5dQ0sA'
 
 
 def load_compose(name):
@@ -478,6 +481,25 @@ class TM12SecretKeyGuardTests(SimpleTestCase):
         # The value .env.example shipped before W0; local .env files copied
         # from it still carry it.
         self.assertIn('your-secret-key', KNOWN_PLACEHOLDER_KEYS)
+
+    def test_retired_ci_key_is_rejected_everywhere(self):
+        for debug in (True, False):
+            with self.subTest(debug=debug), self.assertRaises(ImproperlyConfigured):
+                validate_secret_key(RETIRED_CI_KEY, debug)
+
+    def test_ci_workflows_hold_no_fixed_secret_key(self):
+        workflows = BASE_DIR / '.github' / 'workflows'
+        if not workflows.is_dir():
+            self.skipTest('.github is not in this tree')
+        for path in workflows.glob('*.y*ml'):
+            text = path.read_text(encoding='utf-8')
+            with self.subTest(workflow=path.name):
+                self.assertNotIn(RETIRED_CI_KEY, text)
+                for match in re.finditer(r'^\s*SECRET_KEY:\s*(.*)$', text, re.M):
+                    self.assertRegex(match.group(1), r'^\$\{\{\s*secrets\.', 'literal SECRET_KEY in CI')
+        text = (workflows / 'security.yml').read_text(encoding='utf-8')
+        self.assertIn('echo "::add-mask::$key"', text)
+        self.assertIn('echo "SECRET_KEY=$key" >> "$GITHUB_ENV"', text)
 
     def test_weak_keys_are_rejected_without_debug(self):
         for key in ('short-but-not-a-placeholder', 'a' * 60, 'django-insecure-' + 'x1Y2z3' * 10):

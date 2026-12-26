@@ -9,8 +9,9 @@ password-reset tokens and anything built on django.core.signing.
 """
 from django.core.exceptions import ImproperlyConfigured
 
-# Values published in this repository's .env.example (now and historically)
-# and common copy-paste placeholders. Compared case-insensitively.
+# Values published in this repository (.env.example and CI, now and
+# historically) and common copy-paste placeholders. Stored lower-case and
+# compared case-insensitively.
 KNOWN_PLACEHOLDER_KEYS = frozenset({
     'your-secret-key',
     'your_secret_key',
@@ -21,6 +22,9 @@ KNOWN_PLACEHOLDER_KEYS = frozenset({
     'change-me',
     'replace-me',
     'django-insecure',
+    # Fixed CI key once committed in .github/workflows/security.yml (CI now
+    # generates a random key per run). Public, so never acceptable.
+    'ci-only-dummy-key-never-used-in-production-8mp3qr7vn2wl9xj4ht6yb1cf5dq0sa',
 })
 
 # Django's own deploy check (security.W009) uses the same thresholds.
