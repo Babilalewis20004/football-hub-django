@@ -551,12 +551,22 @@ SESSION_COOKIE_HTTPONLY = True
 # treated as expired.
 SESSION_INACTIVITY_TIMEOUT = config("SESSION_INACTIVITY_TIMEOUT", default=300, cast=int)
 
+# Longest an open WebSocket keeps working after its session stops passing
+# the policy (logout elsewhere, timeout, 2FA, role or account change) when
+# the immediate revocation event is missed. See users.session_policy.
+WEBSOCKET_REVALIDATE_SECONDS = config("WEBSOCKET_REVALIDATE_SECONDS", default=30, cast=int)
+
 # Backstop at the storage layer: even without the middleware, the session
 # store itself will not honour a session older than this many seconds
 # since it was last saved. SESSION_SAVE_EVERY_REQUEST makes that a sliding
 # window keyed on activity (like the middleware above) rather than a fixed
 # time-since-login.
 SESSION_COOKIE_AGE = SESSION_INACTIVITY_TIMEOUT
+
+# The database session backend, except that saving an existing session never
+# moves its activity stamp backwards (an HTTP request finishing after a
+# WebSocket recorded newer activity). See users/session_store.py.
+SESSION_ENGINE = "users.session_store"
 SESSION_SAVE_EVERY_REQUEST = True
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 

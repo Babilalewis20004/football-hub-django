@@ -20,11 +20,14 @@ form, which the public login view's role gate never touches.
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_in
 from django.contrib.sessions.models import Session
-from django.db.models.signals import post_save
+from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from django.utils import timezone
+from django_otp.plugins.otp_static.models import StaticDevice
+from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from .models import CustomUser
+from .session_policy import notify_sessions_revoked, notify_user_changed
 
 SINGLE_SESSION_ROLES = {"admin", "editor", "author"}
 
@@ -116,3 +119,53 @@ def sync_role_group(sender, instance, created, raw, **kwargs):
 
     apply_role_group(instance)
     instance._loaded_role = instance.role
+
+
+# --- WebSocket revocation (TM-02) -------------------------------------------
+#
+# Open sockets do not see HTTP-side changes by themselves. These receivers
+# tell them, after the change commits; users.session_policy explains the
+# periodic re-check that backs them up.
+
+
+@receiver(post_delete, sender=Session)
+def revoke_sockets_of_deleted_session(sender, instance, **kwargs):
+    """Logout, inactivity timeout, single-session eviction, cycle_key() after
+    a password change and admin deletion all delete the session row. Rows
+    already past expiry (clearsessions) have no live sockets to tell."""
+    if instance.expire_date > timezone.now():
+        notify_sessions_revoked([instance.session_key])
+
+
+@receiver(post_save, sender=CustomUser)
+def revalidate_sockets_on_auth_change(sender, instance, created, raw, **kwargs):
+    """A changed password, active flag or role re-checks every socket of the
+    user now (deactivation and demotion then close them; a session kept by
+    update_session_auth_hash stays open)."""
+    if raw or created:
+        instance._loaded_auth_state = instance.auth_state()
+        return
+
+    before = instance._loaded_auth_state
+    after = instance.auth_state()
+    if before == after:
+        return
+    instance._loaded_auth_state = after
+
+    notify_user_changed(instance.pk)
+
+
+@receiver(post_delete, sender=CustomUser)
+def revalidate_sockets_of_deleted_user(sender, instance, **kwargs):
+    notify_user_changed(instance.pk)
+
+
+@receiver(post_save, sender=TOTPDevice)
+@receiver(post_delete, sender=TOTPDevice)
+@receiver(post_save, sender=StaticDevice)
+@receiver(post_delete, sender=StaticDevice)
+def revalidate_sockets_on_device_change(sender, instance, **kwargs):
+    """Enabling, resetting or disabling 2FA changes which sessions pass the
+    2FA gate (users.twofactor.session_passes_two_factor)."""
+    if not kwargs.get("raw"):
+        notify_user_changed(instance.user_id)

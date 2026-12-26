@@ -40,6 +40,15 @@ class CustomUser(AbstractUser):
         # from an unrelated save (e.g. login's last_login update) and
         # avoid clobbering group membership that wasn't touched.
         self._loaded_role = self.role
+        # What the WebSocket revocation signal (users.signals) compares
+        # against after a save. Read from __dict__ so a deferred field is
+        # never fetched here.
+        self._loaded_auth_state = self.auth_state()
+
+    def auth_state(self):
+        """The fields whose change must re-check every open socket of this
+        user (users.session_policy): password, active flag, role."""
+        return tuple(self.__dict__.get(name) for name in ("password", "is_active", "role"))
 
     def __str__(self):
         return self.username

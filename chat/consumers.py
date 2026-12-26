@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import time
@@ -6,16 +7,19 @@ from collections import deque
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
 
+from users.session_policy import (
+    revalidate_interval,
+    session_group,
+    touch_activity,
+    user_group,
+)
+
 from .models import CHAT_MESSAGE_MAX_CHARS, ChatSession, ChatMessage
 from .permissions import is_support_agent, socket_session_user
 from .services import SUPPORT_GROUP, get_unread_count
 
 logger = logging.getLogger('chat')
 security_logger = logging.getLogger('security')
-
-# Re-check the session at most this often before forwarding a broadcast to
-# a socket. Inbound messages are always checked.
-OUTBOUND_RECHECK_SECONDS = 30
 
 # Per-connection flood limit for inbound messages; a client over it is
 # disconnected. Far above anything a person typing can reach.
@@ -28,13 +32,29 @@ CLOSE_POLICY = 4408
 
 
 class AuthorisedSocketMixin:
-    """Who may use the socket is decided from the session, not from
+    """
+    Who may use the socket is decided from the session, not from
     scope['user']: that is loaded once at connect and never refreshed, and
     Channels skips the Django middleware that enforces 2FA and the
-    inactivity timeout (see chat.permissions.socket_session_user)."""
+    inactivity timeout (see users.session_policy).
+
+    The policy is re-checked:
+      * at connect and before every inbound message;
+      * immediately, when an auth.revoke event arrives on the socket's
+        session group (the session was deleted) or an auth.revalidate event
+        on its user group (password, active flag, role or 2FA changed);
+      * every WEBSOCKET_REVALIDATE_SECONDS by a background task, so an idle
+        socket that misses an event still closes within that interval;
+      * before forwarding a broadcast once the last check is older than that
+        interval.
+    Once revoked, a socket forwards nothing more and is closed.
+    """
 
     user = None
     _checked_at = 0.0
+    _revoked = False
+    _auth_groups = ()
+    _revalidation_task = None
 
     def _session_key(self):
         session = self.scope.get('session')
@@ -50,13 +70,70 @@ class AuthorisedSocketMixin:
 
     async def _still_authorised(self):
         """For outbound events: a recent check is good enough."""
-        if self.user is not None and time.monotonic() - self._checked_at < OUTBOUND_RECHECK_SECONDS:
+        if self._revoked:
+            return False
+        if self.user is not None and time.monotonic() - self._checked_at < revalidate_interval():
             return True
         return await self._current_user() is not None
 
+    async def _record_activity(self, user):
+        """A valid inbound message is activity, as an HTTP request is."""
+        await database_sync_to_async(touch_activity)(self._session_key(), user)
+
+    async def _start_session_watch(self, user):
+        """Call once the socket is accepted."""
+        self._auth_groups = (session_group(self._session_key()), user_group(user.pk))
+        for group in self._auth_groups:
+            await self.channel_layer.group_add(group, self.channel_name)
+        self._revalidation_task = asyncio.create_task(self._revalidate_periodically())
+
+    async def _stop_session_watch(self):
+        """Call from disconnect(): ends the background task and leaves the
+        revocation groups, so nothing outlives the connection."""
+        task = self._revalidation_task
+        self._revalidation_task = None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        for group in self._auth_groups:
+            await self.channel_layer.group_discard(group, self.channel_name)
+        self._auth_groups = ()
+
+    async def _revalidate_periodically(self):
+        try:
+            while not self._revoked:
+                await asyncio.sleep(revalidate_interval())
+                if self._revoked:
+                    return
+                if await self._current_user() is None:
+                    await self._close_unauthorised()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # fail closed
+            security_logger.exception('Socket re-check failed; closing the socket')
+            await self._close_unauthorised()
+
     async def _close_unauthorised(self):
+        if self._revoked:
+            return
+        self._revoked = True
         self.user = None
         await self.close(code=CLOSE_UNAUTHORISED)
+
+    async def auth_revoke(self, event):
+        """This socket's session was deleted elsewhere."""
+        await self._close_unauthorised()
+
+    async def auth_revalidate(self, event):
+        """Something about this socket's user changed: check now."""
+        if self._revoked:
+            return
+        if await self._current_user() is None:
+            await self._close_unauthorised()
 
     def may_use(self, user):
         raise NotImplementedError
@@ -88,16 +165,18 @@ class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
 
         await self.channel_layer.group_add(self.room_group_name, self.channel_name)
         await self.accept()
+        await self._start_session_watch(user)
 
     def may_use(self, user):
         return is_support_agent(user) or self.visitor_id == user.id
 
     async def disconnect(self, close_code):
+        await self._stop_session_watch()
         if hasattr(self, 'room_group_name'):
             await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
 
     async def receive(self, text_data=None, bytes_data=None):
-        if text_data is None:
+        if self._revoked or text_data is None:
             return
         try:
             data = json.loads(text_data)
@@ -137,6 +216,9 @@ class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
         )
         if message is None:
             return
+        # Only now, with a valid message accepted, does the socket count as
+        # activity; invalid input never extends the session.
+        await self._record_activity(user)
 
         payload = {
             'session_id': int(self.session_id),
@@ -214,6 +296,7 @@ class SupportInboxConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
 
         await self.channel_layer.group_add(SUPPORT_GROUP, self.channel_name)
         await self.accept()
+        await self._start_session_watch(self.user)
 
         count = await database_sync_to_async(get_unread_count)()
         await self.send(text_data=json.dumps({'type': 'unread.count', 'count': count}))
@@ -222,6 +305,7 @@ class SupportInboxConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
         return is_support_agent(user)
 
     async def disconnect(self, close_code):
+        await self._stop_session_watch()
         await self.channel_layer.group_discard(SUPPORT_GROUP, self.channel_name)
 
     async def _forward(self, event):

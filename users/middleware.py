@@ -16,17 +16,18 @@ what happened instead of a silent redirect.
 """
 from urllib.parse import quote
 
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import logout
 from django.shortcuts import redirect
 from django.urls import Resolver404, resolve, reverse
-from django.utils import timezone
 
+from .session_policy import (  # noqa: F401  (re-exported for callers and tests)
+    LAST_ACTIVITY_SESSION_KEY,
+    SESSION_INACTIVITY_TIMEOUT,
+    idle_expired,
+    now_ts,
+)
 from .twofactor import two_factor_gate
-
-SESSION_INACTIVITY_TIMEOUT = getattr(settings, "SESSION_INACTIVITY_TIMEOUT", 300)
-LAST_ACTIVITY_SESSION_KEY = "last_activity"
 
 SESSION_TIMEOUT_MESSAGE = "Your session expired due to inactivity. Please log in again."
 
@@ -37,10 +38,10 @@ class SessionInactivityTimeoutMiddleware:
 
     def __call__(self, request):
         if request.user.is_authenticated:
-            now = timezone.now().timestamp()
-            last_activity = request.session.get(LAST_ACTIVITY_SESSION_KEY)
+            # The same rule WebSocket consumers apply (users.session_policy).
+            now = now_ts()
 
-            if last_activity is not None and now - last_activity > SESSION_INACTIVITY_TIMEOUT:
+            if idle_expired(request.session, now):
                 logout(request)
                 messages.error(request, SESSION_TIMEOUT_MESSAGE)
             else:
