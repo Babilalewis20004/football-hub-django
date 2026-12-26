@@ -246,6 +246,9 @@ RQ_QUEUES = {
     'default': {
         **_rq_connection(REDIS_URL or 'redis://localhost:6379', 2),
         'DEFAULT_TIMEOUT': 300,
+        # Job payloads use RQ's default (pickle) serializer; see
+        # docs/security/w0-local-hardening-2026-12-26.md for the JSON
+        # migration assessment.
     },
 }
 

@@ -18,7 +18,8 @@ TM-17 (assistant usage ledger) is an open W3 item with no W0 change. The
 assistant tests at the end pin its shipped defaults; they are not TM-17.
 
 No database access: every test here is a SimpleTestCase. The live behaviour
-(logins refused, commands denied) is verified against a running stack.
+(logins refused, commands denied) is verified against a running stack; see
+docs/security/w0-local-hardening-2026-12-26.md.
 """
 import contextlib
 import importlib.util
