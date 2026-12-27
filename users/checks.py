@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.core.checks import Warning, register
+from django.core.checks import Error, Warning, register
 
 
 @register()
@@ -17,6 +17,86 @@ def client_ip_header_needs_trusted_proxies(app_configs, **kwargs):
                     "host name such as 'nginx'), or unset CLIENT_IP_HEADER."
                 ),
                 id="users.W001",
+            )
+        ]
+    return []
+
+
+@register()
+def account_email_origin_configured(app_configs, **kwargs):
+    """Account emails (password reset, recovery-address and enrollment links)
+    are built from ACCOUNT_EMAIL_ORIGIN only, never from the request's Host
+    (users.recovery_address). Without a usable origin none is sent."""
+    from .recovery_address import email_origin
+
+    if email_origin() is None:
+        return [
+            Warning(
+                "ACCOUNT_EMAIL_ORIGIN is not set to an absolute http(s) origin, so no password-reset, "
+                "recovery-address or enrollment email is sent.",
+                hint="Set ACCOUNT_EMAIL_ORIGIN to the site's public origin, e.g. https://footballhub.example.",
+                id="users.W002",
+            )
+        ]
+    return []
+
+
+@register()
+def account_email_delivery_configured(app_configs, **kwargs):
+    """With DEBUG off the default EMAIL_BACKEND discards mail (so recovery
+    tokens never reach the console log); say so instead of failing silently."""
+    if not settings.DEBUG and settings.EMAIL_BACKEND == "django.core.mail.backends.dummy.EmailBackend":
+        return [
+            Warning(
+                "EMAIL_BACKEND discards all mail: password-reset, recovery-address and enrollment "
+                "emails are not delivered.",
+                hint="Set EMAIL_BACKEND (SMTP or a local mail catcher) to deliver account email.",
+                id="users.W003",
+            )
+        ]
+    return []
+
+
+# Backends that write whole messages - one-time recovery links included - to
+# logs or files instead of delivering them.
+LOGGING_EMAIL_BACKENDS = (
+    "django.core.mail.backends.console.EmailBackend",
+    "django.core.mail.backends.filebased.EmailBackend",
+)
+
+
+@register()
+def account_email_not_logged(app_configs, **kwargs):
+    """W1-B-R1: with DEBUG off, account email must not be written to the
+    console (container logs) or to files. Recovery is never "read the reset
+    link out of the logs"; use a real mail server or a mail catcher."""
+    if not settings.DEBUG and settings.EMAIL_BACKEND in LOGGING_EMAIL_BACKENDS:
+        return [
+            Error(
+                f"EMAIL_BACKEND is {settings.EMAIL_BACKEND} with DEBUG off: password-reset, recovery-address "
+                "and enrollment links would be written to logs or files.",
+                hint="Use an SMTP backend (or a local mail catcher in test stacks), or leave EMAIL_BACKEND "
+                     "unset to discard mail.",
+                id="users.E001",
+            )
+        ]
+    return []
+
+
+SMTP_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+
+
+@register(deploy=True)
+def smtp_credentials_encrypted(app_configs, **kwargs):
+    """W1-B-R1: SMTP credentials are not sent in clear text (deploy check)."""
+    if (settings.EMAIL_BACKEND == SMTP_BACKEND and settings.EMAIL_HOST_USER
+            and not (settings.EMAIL_USE_TLS or settings.EMAIL_USE_SSL)):
+        return [
+            Warning(
+                "SMTP credentials are configured without EMAIL_USE_TLS or EMAIL_USE_SSL: the mail password "
+                "would cross the network unencrypted.",
+                hint="Set EMAIL_USE_TLS=True (port 587) or EMAIL_USE_SSL=True (port 465).",
+                id="users.W004",
             )
         ]
     return []

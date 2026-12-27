@@ -27,6 +27,14 @@
         </p>
         {% endif %}
 
+        {% if replacing %}
+        <p class="login-subtitle">
+            You are replacing your current authenticator. It keeps working until you confirm
+            the new one below; confirming it removes the old one, issues new recovery codes and
+            signs out your other sessions.
+        </p>
+        {% endif %}
+
         <p class="tfa-step-label">Step 1 — Scan this QR code</p>
         <p class="login-subtitle" style="margin-bottom: 10px;">
             Open your authenticator app and scan the code below to add this account.

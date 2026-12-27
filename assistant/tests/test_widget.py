@@ -53,7 +53,13 @@ class WidgetSelectionTests(TestCase):
         self.client.force_login(self.reader)
         self.assertNoWidget(self.home())
 
-        self.client.force_login(make_user('staffer', is_staff=True))
+        # Staff accounts must use 2FA (W1-B), so the staff session is OTP-verified.
+        staffer = make_user('staffer', is_staff=True)
+        device = TOTPDevice.objects.create(user=staffer, name='test-device', confirmed=True)
+        self.client.force_login(staffer)
+        session = self.client.session
+        session[DEVICE_ID_SESSION_KEY] = device.persistent_id
+        session.save()
         self.assertAssistantWidget(self.home(), 'assistant')
 
     @ENABLED

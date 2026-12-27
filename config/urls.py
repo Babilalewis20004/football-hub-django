@@ -22,7 +22,8 @@ from django.conf.urls.static import static
 from django.contrib.auth import views as auth_views
 from django.contrib.sitemaps.views import sitemap
 
-from users import views as user_views
+from users import password_reset, views as user_views
+from users.headers import recovery_page
 from config.views import csp_report_view, robots_txt
 from blog.sitemaps import PostSitemap, CategorySitemap, StaticViewSitemap
 
@@ -56,36 +57,27 @@ urlpatterns = [
     path('login/', user_views.login_view, name='login'),
     path('logout/', user_views.logout_view, name='logout'),
 
-    path(
-        'password-reset/',
-        auth_views.PasswordResetView.as_view(
-            template_name='users/password_reset_form.html',
-            email_template_name='users/password_reset_email.html',
-            subject_template_name='users/password_reset_subject.txt',
-            success_url='/password-reset/done/',
-        ),
-        name='password_reset',
-    ),
+    # W1-B (TM-23): rate-limited, uniform, trusted-origin reset requests and
+    # a confirm step that re-checks the token under a row lock. See
+    # users.password_reset.
+    path('password-reset/', password_reset.password_reset_request, name='password_reset'),
     path(
         'password-reset/done/',
-        auth_views.PasswordResetDoneView.as_view(
+        recovery_page(auth_views.PasswordResetDoneView.as_view(
             template_name='users/password_reset_done.html',
-        ),
+        )),
         name='password_reset_done',
     ),
     path(
         'password-reset/confirm/<uidb64>/<token>/',
-        auth_views.PasswordResetConfirmView.as_view(
-            template_name='users/password_reset_confirm.html',
-            success_url='/password-reset/complete/',
-        ),
+        password_reset.PasswordResetConfirm.as_view(),
         name='password_reset_confirm',
     ),
     path(
         'password-reset/complete/',
-        auth_views.PasswordResetCompleteView.as_view(
+        recovery_page(auth_views.PasswordResetCompleteView.as_view(
             template_name='users/password_reset_complete.html',
-        ),
+        )),
         name='password_reset_complete',
     ),
 ]

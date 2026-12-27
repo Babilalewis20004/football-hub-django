@@ -386,8 +386,16 @@ LOGGING = {
         },
     },
 
+    # Masks one-time account-recovery tokens (reset, address verification,
+    # enrollment links) and secret query values in every log line, whatever
+    # logger produced it (W1-B-R1; config.log_redaction).
+    "filters": {
+        "redact_tokens": {"()": "config.log_redaction.RedactingFilter"},
+    },
+
     "handlers": {
         "error_file": {
+            "filters": ["redact_tokens"],
             "level": "ERROR",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -397,6 +405,7 @@ LOGGING = {
         },
 
         "security_file": {
+            "filters": ["redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -406,6 +415,7 @@ LOGGING = {
         },
 
         "activity_file": {
+            "filters": ["redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -415,6 +425,7 @@ LOGGING = {
         },
 
         "csp_file": {
+            "filters": ["redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -426,6 +437,7 @@ LOGGING = {
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "standard",
+            "filters": ["redact_tokens"],
         },
     },
 
@@ -471,6 +483,15 @@ LOGGING = {
             "level": "INFO",
             "propagate": False,
         },
+
+        # Daphne's own warnings and errors (its access log is separate: see
+        # config.daphne_server). Routed here so they pass the token filter
+        # instead of Python's unfiltered last-resort handler.
+        "daphne": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
     },
 }
 
@@ -501,13 +522,77 @@ LOGIN_URL = 'login'
 LOGIN_REDIRECT_URL = '/'
 LOGOUT_REDIRECT_URL = 'home'
 
-# Dev only: prints reset emails to the console instead of sending them.
-# Swap for a real SMTP backend before deploying.
+# Account emails (password reset, recovery-address verification, MFA
+# enrollment links) carry one-time tokens. With DEBUG on they are printed to
+# the console for local development; with DEBUG off the default discards
+# them, so no token is ever written to container logs. Set EMAIL_BACKEND
+# (SMTP, to a real mail server or a local mail catcher) to deliver them;
+# users.W003 warns while they are being discarded, and users.E001 refuses
+# the console and file backends with DEBUG off.
 EMAIL_BACKEND = config(
     "EMAIL_BACKEND",
-    default="django.core.mail.backends.console.EmailBackend"
+    default=(
+        "django.core.mail.backends.console.EmailBackend" if DEBUG
+        else "django.core.mail.backends.dummy.EmailBackend"
+    ),
 )
 DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="noreply@footballhub.local")
+# Bounds every SMTP call, so a slow mail server cannot hold a request open.
+EMAIL_TIMEOUT = config("EMAIL_TIMEOUT", default=10, cast=int)
+# SMTP delivery (W1-B-R1). The password may come from a Compose secret
+# (EMAIL_HOST_PASSWORD_FILE). users.W004 warns when credentials would be
+# sent without TLS.
+EMAIL_HOST = config("EMAIL_HOST", default="localhost")
+EMAIL_PORT = config("EMAIL_PORT", default=25, cast=int)
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = secret("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=False, cast=bool)
+EMAIL_USE_SSL = config("EMAIL_USE_SSL", default=False, cast=bool)
+
+# --- Account recovery and MFA lifecycle (W1-B: TM-23, TM-26) ---------------
+# The one origin (scheme://host[:port]) every account email link points at.
+# Never taken from the request's Host or forwarded headers. Empty: no account
+# email is sent at all (users.W002), rather than one with an untrusted link.
+ACCOUNT_EMAIL_ORIGIN = config(
+    "ACCOUNT_EMAIL_ORIGIN", default="http://localhost:8000" if DEBUG else "",
+).rstrip("/")
+# Password-reset links expire after 30 minutes (Django's default is 3 days).
+PASSWORD_RESET_TIMEOUT = 30 * 60
+# Reset requests: at most N per submitted address (and per resolved account)
+# and M per client source within the window. Over the limit the response is
+# unchanged and nothing is sent; the account's login is never locked by it.
+PASSWORD_RESET_MAX_PER_ADDRESS = config("PASSWORD_RESET_MAX_PER_ADDRESS", default=3, cast=int)
+PASSWORD_RESET_MAX_PER_SOURCE = config("PASSWORD_RESET_MAX_PER_SOURCE", default=20, cast=int)
+PASSWORD_RESET_WINDOW_MINUTES = config("PASSWORD_RESET_WINDOW_MINUTES", default=15, cast=int)
+# Every reset request takes at least this long, whether or not an email is
+# sent, so response time does not reveal whether an account exists.
+PASSWORD_RESET_MIN_RESPONSE_SECONDS = config(
+    "PASSWORD_RESET_MIN_RESPONSE_SECONDS", default=0.75, cast=float,
+)
+# Off by default (W1-B-R1): a reset link goes only to a verified, usable
+# recovery address. Existing users verify their registration address from
+# their profile (a signed-in, step-up flow); anyone who cannot sign in is
+# helped by an operator (`manage.py account_recovery send-reset`). Setting
+# True re-enables, for ordinary accounts only, reset through an unverified
+# registration address that is unique and has no recovery address.
+# Privileged accounts never reset that way.
+PASSWORD_RESET_LEGACY_EMAIL_FALLBACK = config(
+    "PASSWORD_RESET_LEGACY_EMAIL_FALLBACK", default=False, cast=bool,
+)
+# Recovery-address verification links expire after this long.
+RECOVERY_ADDRESS_VERIFY_MINUTES = config("RECOVERY_ADDRESS_VERIFY_MINUTES", default=30, cast=int)
+# An address set by a session with no second factor becomes usable for
+# recovery only after this long (the previous address is notified).
+RECOVERY_ADDRESS_SETTLE_HOURS = config("RECOVERY_ADDRESS_SETTLE_HOURS", default=24, cast=int)
+# Authenticator enrollment authorisations expire after this long (max 15).
+MFA_ENROLLMENT_GRANT_MINUTES = min(config("MFA_ENROLLMENT_GRANT_MINUTES", default=15, cast=int), 15)
+# Failed step-ups (password + current code) and failed OTP verifications
+# allowed per account in MFA_ATTEMPT_WINDOW_MINUTES; then refused until the
+# window ends. Separate from the login lockout.
+MFA_STEP_UP_MAX_FAILURES = config("MFA_STEP_UP_MAX_FAILURES", default=5, cast=int)
+MFA_VERIFY_MAX_FAILURES = config("MFA_VERIFY_MAX_FAILURES", default=10, cast=int)
+MFA_ENROLLMENT_CODE_MAX_FAILURES = config("MFA_ENROLLMENT_CODE_MAX_FAILURES", default=5, cast=int)
+MFA_ATTEMPT_WINDOW_MINUTES = config("MFA_ATTEMPT_WINDOW_MINUTES", default=15, cast=int)
 
 # Optional: posts a message to a Telegram channel whenever a post is
 # published (see blog.services.telegram). Leave both unset to disable —

@@ -17,11 +17,12 @@ from django.core import mail
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import OperationalError, connections
-from django.test import Client, TestCase, TransactionTestCase
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from . import throttle
-from .models import LoginAttempt, LoginThrottle
+from .models import LoginAttempt, LoginThrottle, RecoveryAddress
 from .test_w1a_login_throttling import (
     MAX_FAILURES, PASSWORD, SOURCE_MAX_FAILURES, WRONG, logged_in, post_admin_login, post_login, solved_captcha,
 )
@@ -86,6 +87,10 @@ class UsernameNormalisationTests(TestCase):
         self.assertContains(post_admin_login(self.client, "r1staff", PASSWORD), "temporarily locked")
 
 
+# W1-B: reset links are built from the configured ACCOUNT_EMAIL_ORIGIN, never
+# from the request's Host header, and no reset mail is sent when it is unset.
+# The response-time floor is switched off here only to keep the test fast.
+@override_settings(ACCOUNT_EMAIL_ORIGIN="https://hub.example.test", PASSWORD_RESET_MIN_RESPONSE_SECONDS=0)
 class PasswordResetFlowTests(TestCase):
     """Through the real reset views, not just the form."""
 
@@ -93,6 +98,9 @@ class PasswordResetFlowTests(TestCase):
         self.user = User.objects.create_user(
             username="r1reset", email="r1reset@example.test", password=PASSWORD, role="reader",
         )
+        # W1-B-R1: reset links go only to a verified recovery address.
+        RecoveryAddress.objects.create(user=self.user, email="r1reset@example.test",
+                                       verified_at=timezone.now(), usable_after=timezone.now())
         for _ in range(MAX_FAILURES):
             post_login(self.client, "r1reset", WRONG)
 

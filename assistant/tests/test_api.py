@@ -7,6 +7,8 @@ from django.contrib.auth import get_user_model
 from django.core.cache import caches
 from django.test import AsyncClient, TestCase, override_settings
 from django.urls import reverse
+from django_otp import DEVICE_ID_SESSION_KEY
+from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from assistant import guardrails
 from assistant.agent import agent
@@ -86,7 +88,12 @@ class AccessTests(AssistantApiTestCase):
         await self.login(self.reader)
         self.assertEqual((await self.async_client.get(reverse('assistant:conversations'))).status_code, 404)
 
+        # Staff accounts must use 2FA (W1-B), so the staff session is OTP-verified.
+        device = await TOTPDevice.objects.acreate(user=staff, name='test-device', confirmed=True)
         await self.login(staff)
+        session = await self.async_client.asession()
+        await session.aset(DEVICE_ID_SESSION_KEY, device.persistent_id)
+        await session.asave()
         self.assertEqual((await self.async_client.get(reverse('assistant:conversations'))).status_code, 200)
 
     @ENABLED

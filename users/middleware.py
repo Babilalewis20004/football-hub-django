@@ -66,7 +66,14 @@ class TwoFactorEnforcementMiddleware:
     populated request.user.is_verified().
     """
 
-    EXEMPT_URL_NAMES = {"two_factor_setup", "two_factor_verify", "logout"}
+    EXEMPT_URL_NAMES = {
+        "two_factor_setup", "two_factor_verify", "logout",
+        # Emailed one-time links only move their token into the session and
+        # redirect to a clean URL (which is not exempt). Redirecting them to
+        # setup/verify instead would copy the token into ?next= (W1-B-R1).
+        "password_reset_confirm", "two_factor_enroll_link",
+        "recovery_address_verify", "recovery_address_approve_link",
+    }
 
     # Requests that shouldn't be hijacked even though they're not part of
     # the 2FA flow itself: the CSP violation beacon is fired automatically

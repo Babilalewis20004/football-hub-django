@@ -1,0 +1,7 @@
+Hi {{ user.get_username }},
+
+{% if event == "changed" %}The recovery address of your Football Hub account was changed to a new address. This address will no longer receive account-recovery email.{% else %}Someone signed in to your Football Hub account asked to change its recovery address.{% endif %}
+
+If this was not you, sign in, change your password and check your two-factor authentication settings, or contact an administrator.
+
+{{ site_name }}
