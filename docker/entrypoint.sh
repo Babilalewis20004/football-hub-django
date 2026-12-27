@@ -73,8 +73,10 @@ if [ "$#" -eq 0 ]; then
     # No command supplied (the normal production path): serve HTTP and
     # WebSocket traffic through Daphne. Honours $PORT for container
     # platforms that inject their own port (see docs/docker.md).
+    # config.daphne_server is the `daphne` command with an access log that
+    # masks one-time account-recovery tokens in request paths (W1-B-R1).
     echo "entrypoint: starting Daphne on port ${PORT:-8000}..."
-    exec daphne -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
+    exec python -m config.daphne_server -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
 fi
 
 exec "$@"

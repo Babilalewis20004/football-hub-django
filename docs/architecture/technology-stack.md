@@ -91,7 +91,7 @@ No other external API integrations (no email service beyond Django's console/SMT
 | Technology | Version (pinned) | Role |
 |---|---|---|
 | Gunicorn | 23.0.0 | WSGI server dependency — present in `requirements.txt`, retained (not removed) but **not invoked** in the Docker setup; the ASGI production command is `daphne`, run directly by `docker/entrypoint.sh`. See `docs/docker.md` and `deployment-architecture.md`. |
-| Daphne | 4.2.3 | ASGI server — required to serve WebSocket traffic; also listed under Real-time above. Production start command: `daphne -b 0.0.0.0 -p 8000 config.asgi:application` |
+| Daphne | 4.2.3 | ASGI server — required to serve WebSocket traffic; also listed under Real-time above. Production start command: `python -m config.daphne_server -b 0.0.0.0 -p 8000 config.asgi:application` |
 | WhiteNoise | 6.9.0 | Serves static files directly from the Django/ASGI process (`whitenoise.middleware.WhiteNoiseMiddleware`) |
 | Docker | **Used**, as of this Dockerization — `Dockerfile`, `docker-compose.yml`, `docker-compose.override.yml` (dev), `docker-compose.prod.yml`, `docker/entrypoint.sh`, `docker/nginx/default.conf`, `.dockerignore`. See `docs/docker.md`. | n/a |
 | CI | **Security pipeline only** — `.github/workflows/security.yml` (SAST, dependency, secret and container scanning, plus the test suite) and `codeql.yml`. No deploy job; see [docs/security.md](../security.md). | n/a |

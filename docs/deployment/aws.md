@@ -411,7 +411,7 @@ defines a `ProtocolTypeRouter` routing `http` to the normal Django app and
 resolves this and is what this deployment must keep using unmodified:
 
 ```bash
-daphne -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
+python -m config.daphne_server -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
 ```
 
 Gunicorn (`gunicorn==23.0.0` in `requirements.txt`) is **not invoked** in

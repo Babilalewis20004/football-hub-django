@@ -179,8 +179,10 @@ What's different from dev:
 - No source bind mount — the image is immutable; a code change requires a
   rebuild.
 - The container's own `ENTRYPOINT` (see `docker/entrypoint.sh`) runs
-  `collectstatic` on every start, then execs `daphne -b 0.0.0.0 -p 8000
-  config.asgi:application` — real ASGI server, not the dev server.
+  `collectstatic` on every start, then execs `python -m config.daphne_server
+  -b 0.0.0.0 -p 8000 config.asgi:application` — Daphne (a real ASGI server,
+  not the dev server) with an access log that masks one-time account-recovery
+  tokens.
 - `web` publishes no host port. **Nginx** is the only container with a
   published port, `:80`, bound to `127.0.0.1` by default. That port is plain
   HTTP, so on any other interface session cookies would cross the network
@@ -390,7 +392,7 @@ compatibility notes below are what those two guides build on.
   Railway) are handled automatically; platforms that don't (a plain VM) get
   `8000`.
 - **Startup command**: the image's `ENTRYPOINT` already runs
-  migrate → collectstatic → `daphne -b 0.0.0.0 -p $PORT config.asgi:application`
+  migrate → collectstatic → `python -m config.daphne_server -b 0.0.0.0 -p $PORT config.asgi:application`
   with no arguments needed — deploy the image as-is.
 - **Required environment variables**: `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS`,
   `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` (all required —

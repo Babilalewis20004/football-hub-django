@@ -384,7 +384,7 @@ Channels** over WebSockets, not plain HTTP polling.
   because `daphne` is registered first in `INSTALLED_APPS`
   (`config/settings.py`) — Channels patches the dev server to handle ASGI
   automatically. In production, `docker/entrypoint.sh`'s default command
-  runs Daphne directly: `daphne -b 0.0.0.0 -p 8000 config.asgi:application`.
+  runs Daphne directly: `python -m config.daphne_server -b 0.0.0.0 -p 8000 config.asgi:application`.
 - **Is Redis required?** Not strictly, for a single dev process. Django
   falls back to `channels.layers.InMemoryChannelLayer` when `REDIS_URL`
   is unset (the default in `.env.example`), which is correct for a

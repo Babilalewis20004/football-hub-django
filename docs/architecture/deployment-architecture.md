@@ -72,7 +72,7 @@ volume and reverse-proxies everything else (including `/ws/...` WebSocket
 upgrades) to Daphne. Without it, avatar and post-image uploads would
 404 in any production run of this container image.
 
-**ASGI server, resolved:** `daphne -b 0.0.0.0 -p 8000 config.asgi:application`
+**ASGI server, resolved:** `python -m config.daphne_server -b 0.0.0.0 -p 8000 config.asgi:application`
 is the production startup command (`docker/entrypoint.sh`, after
 `migrate`/`collectstatic`). This was previously "not determinable from the
 codebase" (§ below); it's now pinned down by the Docker implementation,
@@ -246,7 +246,7 @@ deploy the same image described here.
 | Database | PostgreSQL (same engine as prod — **no SQLite fallback exists**) | PostgreSQL |
 | Channel layer | `InMemoryChannelLayer` (default, no `REDIS_URL`) | `RedisChannelLayer` (required if running >1 worker) |
 | Cache / job queue | `LocMemCache`; no queue without `REDIS_URL` (Compose always sets it) | Redis DB 1 / DB 2, plus the `worker` container |
-| ASGI server | `manage.py runserver` (Daphne-integrated via `INSTALLED_APPS`) | `daphne -b 0.0.0.0 -p 8000 config.asgi:application` (`docker/entrypoint.sh`) |
+| ASGI server | `manage.py runserver` (Daphne-integrated via `INSTALLED_APPS`) | `python -m config.daphne_server -b 0.0.0.0 -p 8000 config.asgi:application` (`docker/entrypoint.sh`) |
 | HTTPS | Off (`SECURE_SSL_REDIRECT=False` etc., correct for local HTTP) | Must be turned on via env vars once a reverse proxy terminates TLS in front |
 | Media serving | Django serves `/media/` directly (`DEBUG=True` conditional route) | **Not handled by this codebase** — needs a reverse proxy or other mechanism outside the repo |
 | Static files | WhiteNoise serves from `STATIC_ROOT` after `collectstatic` | Same — WhiteNoise works identically in both, no separate CDN/static server required for correctness |
