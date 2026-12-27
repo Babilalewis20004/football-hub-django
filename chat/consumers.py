@@ -30,6 +30,12 @@ MESSAGE_RATE_WINDOW_SECONDS = 10
 CLOSE_UNAUTHORISED = 4403
 CLOSE_POLICY = 4408
 
+# Longest a consumer that is shutting down waits for its cancelled
+# background re-check to finish. The task only sleeps or awaits a session
+# read, so it normally ends at once; the bound keeps a stuck read from
+# holding up the consumer's exit.
+REVALIDATION_STOP_TIMEOUT = 2.0
+
 
 class AuthorisedSocketMixin:
     """
@@ -48,6 +54,11 @@ class AuthorisedSocketMixin:
       * before forwarding a broadcast once the last check is older than that
         interval.
     Once revoked, a socket forwards nothing more and is closed.
+
+    The background task ends with the consumer however the consumer ends:
+    disconnect() stops it, and __call__ stops it again on every other exit
+    (an exception such as a lost channel layer, for which Channels never
+    calls disconnect(), or cancellation).
     """
 
     user = None
@@ -55,6 +66,14 @@ class AuthorisedSocketMixin:
     _revoked = False
     _auth_groups = ()
     _revalidation_task = None
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # The consumer's own exception or cancellation still propagates:
+            # this neither raises nor swallows anything.
+            await self._end_revalidation()
 
     def _session_key(self):
         session = self.scope.get('session')
@@ -90,17 +109,28 @@ class AuthorisedSocketMixin:
     async def _stop_session_watch(self):
         """Call from disconnect(): ends the background task and leaves the
         revocation groups, so nothing outlives the connection."""
+        await self._end_revalidation()
+        groups, self._auth_groups = self._auth_groups, ()
+        for group in groups:
+            await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def _end_revalidation(self):
+        """Cancel the background re-check and wait for it to end, for at most
+        REVALIDATION_STOP_TIMEOUT. Idempotent, and never raises: the task's
+        own outcome is collected here rather than left unretrieved."""
         task = self._revalidation_task
         self._revalidation_task = None
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        for group in self._auth_groups:
-            await self.channel_layer.group_discard(group, self.channel_name)
-        self._auth_groups = ()
+        if task is None or task is asyncio.current_task():
+            return
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=REVALIDATION_STOP_TIMEOUT)
+        if not done:
+            security_logger.warning(
+                'Socket re-check task did not stop within %ss of cancellation',
+                REVALIDATION_STOP_TIMEOUT,
+            )
+        elif not task.cancelled():
+            task.exception()  # retrieve it, so it is not reported as unhandled
 
     async def _revalidate_periodically(self):
         try:
