@@ -195,11 +195,14 @@ class HandoffApiTests(TestCase):
         self.assertIn('Retry-After', response)
 
     @ENABLED
-    async def test_agent_can_hand_off_when_asked(self):
+    async def test_agent_can_only_offer_a_handoff(self):
+        # Consolidated brief G (TM-16): the tool used to open the support
+        # chat itself, so injected article text could page every agent.
+        # It now only offers; the reader confirms through the endpoint.
         conversation = await Conversation.objects.acreate(user=self.reader)
         await self.async_client.aforce_login(self.reader)
 
-        model = handoff_model('Wants to change their email', "I've passed you to our team.")
+        model = handoff_model('Wants to change their email', "Press Talk to a person to reach our team.")
         with agent.override(model=model):
             response = await self.async_client.post(
                 reverse('assistant:messages', args=[conversation.id]),
@@ -211,17 +214,37 @@ class HandoffApiTests(TestCase):
         names = [name for name, _ in events]
         self.assertEqual(names[0], 'meta')
         self.assertIn('tool', names)
-        self.assertLess(names.index('handoff'), names.index('done'))
-        tool = dict(events)['tool']
-        self.assertEqual(tool['label'], 'Connecting you to our team…')
+        self.assertNotIn('handoff', names)
+        self.assertLess(names.index('handoff_offer'), names.index('done'))
+        self.assertEqual(dict(events)['tool']['label'], 'Offering to connect you to our team…')
+        self.assertEqual(dict(events)['handoff_offer']['confirm_url'], self.handoff_url(conversation))
 
-        session = await ChatSession.objects.aget(pk=dict(events)['handoff']['session_id'])
-        self.assertEqual(session.conversation_id, conversation.id)
-        self.assertEqual((await session.messages.aget()).body, 'Wants to change their email')
+        # Nothing was created or escalated by the model.
+        self.assertFalse(await ChatSession.objects.filter(conversation=conversation).aexists())
         await conversation.arefresh_from_db()
-        self.assertEqual(conversation.status, Conversation.STATUS_ESCALATED)
-        reply = await Message.objects.aget(pk=dict(events)['done']['message_id'])
-        self.assertEqual(reply.content, "I've passed you to our team.")
+        self.assertEqual(conversation.status, Conversation.STATUS_ACTIVE)
+
+        # The reader's confirmation opens it, without the model's reason.
+        confirmed = await self.post_handoff(conversation)
+        self.assertEqual(confirmed.status_code, 201)
+        session = await ChatSession.objects.aget(conversation=conversation)
+        self.assertEqual((await session.messages.aget()).body, DEFAULT_HANDOFF_MESSAGE)
+
+    @ENABLED
+    @override_settings(ASSISTANT_HANDOFFS_PER_DAY=2, ASSISTANT_RATE_LIMIT_PER_MINUTE=100)
+    async def test_daily_handoff_cap(self):
+        await self.async_client.aforce_login(self.reader)
+        conversations = [await Conversation.objects.acreate(user=self.reader) for _ in range(3)]
+
+        self.assertEqual((await self.post_handoff(conversations[0])).status_code, 201)
+        # Re-confirming an open handoff is idempotent and not counted.
+        self.assertEqual((await self.post_handoff(conversations[0])).status_code, 200)
+        self.assertEqual((await self.post_handoff(conversations[1])).status_code, 201)
+        refused = await self.post_handoff(conversations[2])
+
+        self.assertEqual((refused.status_code, json.loads(refused.content)['error']), (429, 'handoff_limit'))
+        self.assertIn('Retry-After', refused)
+        self.assertEqual(await ChatSession.objects.filter(visitor=self.reader).acount(), 2)
 
 
 class SupportViewsTests(TestCase):

@@ -101,6 +101,11 @@ class AccessRuleTests(TestCase):
             self.assertTrue(guardrails.can_use_assistant(reader))
 
 
+# Consolidated brief H (TM-17): a summary is now admitted through the usage
+# ledger, which refuses a model with no known price. These tests use an
+# offline model, so they configure a price (as agent_helpers.ENABLED does).
+@override_settings(ASSISTANT_MODEL='test', ASSISTANT_FALLBACK_MODEL='',
+                   ASSISTANT_INPUT_PRICE_PER_MTOK=1.0, ASSISTANT_OUTPUT_PRICE_PER_MTOK=2.0)
 class MemoryTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user('m', 'm@test.com', 'Password123!')

@@ -56,23 +56,25 @@ class PostSaveSignalTests(TestCase):
 
 class EnqueueTests(TestCase):
     def test_not_configured_queues_nothing(self):
-        with mock.patch('assistant.tasks.django_rq.get_queue') as get_queue:
+        with mock.patch('core.jobs.get_queue') as get_queue:
             self.assertFalse(enqueue_post_index(1))
         get_queue.assert_not_called()
 
     @CONFIGURED
     def test_queues_the_index_job_with_retries(self):
-        with mock.patch('assistant.tasks.django_rq.get_queue') as get_queue:
+        with mock.patch('core.jobs.get_queue') as get_queue:
             self.assertTrue(enqueue_post_index(42))
 
-        get_queue.assert_called_once_with('default')
+        # Brief D: the JSON, allowlisted queue (core.jobs), by dotted path -
+        # was django_rq.get_queue('default') with the function object.
+        get_queue.assert_called_once_with()
         args, kwargs = get_queue.return_value.enqueue.call_args
-        self.assertEqual(args, (index_post_job, 42))
+        self.assertEqual(args, ('assistant.tasks.index_post_job', 42))
         self.assertEqual(kwargs['retry'].max, 3)
 
     @CONFIGURED
     def test_redis_outage_is_logged_not_raised(self):
-        with mock.patch('assistant.tasks.django_rq.get_queue', side_effect=RedisConnectionError('down')), \
+        with mock.patch('core.jobs.get_queue', side_effect=RedisConnectionError('down')), \
                 self.assertLogs('assistant', level='ERROR') as logs:
             self.assertFalse(enqueue_post_index(42))
 
@@ -81,7 +83,7 @@ class EnqueueTests(TestCase):
     @CONFIGURED
     def test_redis_outage_does_not_break_publishing(self):
         author, category = make_author(), make_category()
-        with mock.patch('assistant.tasks.django_rq.get_queue', side_effect=RedisConnectionError('down')), \
+        with mock.patch('core.jobs.get_queue', side_effect=RedisConnectionError('down')), \
                 self.assertLogs('assistant', level='ERROR'), \
                 self.captureOnCommitCallbacks(execute=True):
             post = make_post(author, category, title='Match report', content='Report.')

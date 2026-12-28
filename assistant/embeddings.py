@@ -6,6 +6,7 @@ environment variable. Everything else in the app talks to PostEmbedder, so
 swapping providers is a settings change plus `reindex_posts --all`.
 """
 from collections.abc import Sequence
+from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -24,26 +25,67 @@ class EmbeddingDimensionMismatch(ValueError):
     pass
 
 
+class EmbeddingRefused(RuntimeError):
+    """The usage ledger refused the call (no price, or the monthly cap)."""
+
+
 class PostEmbedder:
     """Thin wrapper over pydantic_ai's Embedder that batches requests and
     rejects vectors whose size doesn't match the PostChunk column."""
 
-    def __init__(self, model: str | EmbeddingModel, *, dimensions: int, model_name: str | None = None):
+    def __init__(self, model: str | EmbeddingModel, *, dimensions: int, model_name: str | None = None,
+                 usage_user_id=None):
         self.dimensions = dimensions
         # Stored on each PostChunk; a change of model forces re-embedding.
         self.model_name = model_name or (model if isinstance(model, str) else model.model_name)
+        # Whose budget a query embedding counts against (None: site-wide,
+        # e.g. indexing). Every provider call is reserved and settled in
+        # the usage ledger (assistant.ledger), like turns and summaries.
+        self.usage_user_id = usage_user_id
         self._embedder = Embedder(model, settings=EmbeddingSettings(dimensions=dimensions))
+
+    def _metered(self, texts: Sequence[str], call):
+        from . import ledger
+        from .memory import estimate_tokens
+        from .models import UsageEvent
+
+        estimate = sum(estimate_tokens(t) for t in texts)
+        try:
+            reservation = ledger.admit(
+                user_id=self.usage_user_id, kind=UsageEvent.KIND_EMBEDDING,
+                models=[self.model_name], reserve_tokens=estimate,
+            )
+        except (ledger.Unpriced, ledger.AdmissionRefused) as exc:
+            raise EmbeddingRefused(type(exc).__name__) from exc
+        rates = ledger.rates_for(self.model_name, UsageEvent.KIND_EMBEDDING)
+        try:
+            result = call()
+        except BaseException:
+            ledger.settle(reservation.pk, input_tokens=estimate, output_tokens=0,
+                          cost_usd=rates.cost(estimate, 0), outcome=UsageEvent.OUTCOME_ERROR, estimated=True)
+            raise
+        reported = getattr(getattr(result, 'usage', None), 'input_tokens', 0) or 0
+        tokens = reported or estimate
+        try:
+            cost = Decimal(str(result.cost().total_price))
+        except Exception:  # noqa: BLE001 - not in the price table: configured rate
+            cost = rates.cost(tokens, 0)
+        if not cost:
+            cost = rates.cost(tokens, 0)
+        ledger.settle(reservation.pk, input_tokens=tokens, output_tokens=0, cost_usd=cost,
+                      model=self.model_name, estimated=not reported)
+        return result
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), BATCH_SIZE):
             batch = list(texts[start:start + BATCH_SIZE])
-            result = self._embedder.embed_documents_sync(batch)
+            result = self._metered(batch, lambda: self._embedder.embed_documents_sync(batch))
             vectors.extend(self._checked(v) for v in result.embeddings)
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
-        result = self._embedder.embed_query_sync(text)
+        result = self._metered([text], lambda: self._embedder.embed_query_sync(text))
         return self._checked(result.embeddings[0])
 
     def _checked(self, vector: Sequence[float]) -> list[float]:
@@ -59,10 +101,11 @@ def embeddings_configured() -> bool:
     return bool(settings.ASSISTANT_EMBEDDING_MODEL)
 
 
-def get_embedder() -> PostEmbedder:
+def get_embedder(usage_user_id=None) -> PostEmbedder:
     if not embeddings_configured():
         raise EmbeddingNotConfigured('ASSISTANT_EMBEDDING_MODEL is not set.')
     return PostEmbedder(
         settings.ASSISTANT_EMBEDDING_MODEL,
         dimensions=settings.ASSISTANT_EMBEDDING_DIMS,
+        usage_user_id=usage_user_id,
     )

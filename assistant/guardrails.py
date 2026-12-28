@@ -17,6 +17,7 @@ import math
 import re
 import time
 import unicodedata
+from html import escape
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -30,6 +31,7 @@ from django.db.models import Sum
 from django.utils import timezone
 
 from chat.models import SUPPORT_ROLES
+from core.security_events import DENIED, emit
 
 from .models import UsageEvent
 
@@ -116,6 +118,22 @@ def clean_input(raw) -> str:
             400,
         )
     return text
+
+
+# Outbound minimisation (TM-18): contact details a reader types are not
+# needed to answer a football question, so they are replaced before the
+# text leaves for the model provider. What is stored and shown back to the
+# reader is unchanged.
+_EMAIL = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+')
+# 9+ digits, optionally led by + and split by spaces, dots, dashes or
+# brackets. Scores ("2-1"), years and short numbers are left alone.
+_PHONE = re.compile(r'(?<![\w])\+?\d(?:[\s().-]{0,2}\d){8,}(?![\w])')
+
+
+def redact_pii(text: str) -> str:
+    if not settings.ASSISTANT_REDACT_PII or not text:
+        return text
+    return _PHONE.sub('[phone number]', _EMAIL.sub('[email address]', text))
 
 
 # --------------------------------------------------------------------------
@@ -244,19 +262,83 @@ def enforce_monthly_budget() -> None:
         )
 
 
+def seconds_to_midnight() -> int:
+    reset = _start_of_day() + timedelta(days=1)
+    return max(1, math.ceil((reset - timezone.now()).total_seconds()))
+
+
+def handoffs_today(user_id: int) -> int:
+    """Support chats the user opened today, UTC (handoffs and
+    direct chats both notify every agent)."""
+    from chat.models import ChatSession
+
+    return ChatSession.objects.filter(visitor_id=user_id, created_at__gte=_start_of_day()).count()
+
+
 def enforce_turn_limits(user_id: int) -> None:
-    """All pre-model checks except the stream lock (which is async)."""
+    """Cheap pre-checks before the stream lock. They read cached/settled
+    totals only; the authoritative check is admit_turn(), which also
+    counts reservations in flight, under a lock."""
     enforce_monthly_budget()
     enforce_daily_budget(user_id)
     enforce_rate_limit(user_id)
 
 
+ADMISSION_MESSAGES = {
+    'unavailable': ('The assistant is taking a break for now. Please try again later.', 503),
+    'daily_budget': ("You have used today's assistant allowance. It resets at midnight UTC.", 429),
+    'busy': ('The assistant is busy right now. Try again in a few seconds.', 429),
+}
+
+
+def _refusal(code: str, retry_after: int | None) -> GuardrailError:
+    message, status = ADMISSION_MESSAGES[code]
+    return GuardrailError(code, message, status, retry_after=retry_after)
+
+
+def admit_turn(user_id: int):
+    """Reserve one turn's worst-case spend (assistant.ledger). Returns the
+    reservation id; raises GuardrailError when refused."""
+    from . import ledger
+
+    try:
+        reservation = ledger.admit(
+            user_id=user_id,
+            kind=UsageEvent.KIND_TURN,
+            models=ledger.turn_models(),
+            reserve_tokens=settings.ASSISTANT_TURN_TOKEN_LIMIT,
+            daily_headroom=settings.ASSISTANT_MAX_OUTPUT_TOKENS,
+            concurrency=True,
+        )
+    except ledger.Unpriced as exc:
+        _warn_unpriced(exc.model_ref or 'unset')
+        emit('assistant.unpriced_model', DENIED, user_id=user_id, model=exc.model_ref or 'unset')
+        raise _refusal('unavailable', 3600) from exc
+    except ledger.AdmissionRefused as exc:
+        if exc.code == 'unavailable':
+            logger.warning('Assistant monthly budget reached (with reservations); refusing new turns.')
+        emit('assistant.budget_refused', DENIED, user_id=user_id, reason=exc.code)
+        raise _refusal(exc.code, exc.retry_after) from exc
+    return reservation.pk
+
+
 _warned_unpriced: set[str] = set()
 
 
-def turn_cost(input_tokens: int, output_tokens: int, responses=()) -> Decimal:
+def _warn_unpriced(name: str) -> None:
+    if name not in _warned_unpriced:
+        _warned_unpriced.add(name)
+        logger.warning(
+            'No price known for model %s: calls to it are refused (set '
+            'ASSISTANT_*_PRICE_PER_MTOK, or ASSISTANT_ALLOW_ZERO_PRICE for a free model).', name,
+        )
+
+
+def turn_cost(input_tokens: int, output_tokens: int, responses=(), rates=None) -> Decimal:
     """USD for one turn. Uses the configured per-million prices when set,
-    otherwise PydanticAI's price table per model response."""
+    otherwise PydanticAI's price table per model response. A response the
+    table cannot price is charged at ``rates`` (the admitted worst case)
+    when given, so an unexpected model name never makes a turn free."""
     pin, pout = settings.ASSISTANT_INPUT_PRICE_PER_MTOK, settings.ASSISTANT_OUTPUT_PRICE_PER_MTOK
     if pin or pout:
         return (Decimal(str(pin)) * input_tokens + Decimal(str(pout)) * output_tokens) / Decimal(1_000_000)
@@ -267,12 +349,11 @@ def turn_cost(input_tokens: int, output_tokens: int, responses=()) -> Decimal:
             total += Decimal(str(response.cost().total_price))
         except Exception:  # unknown model/provider in the price table
             name = getattr(response, 'model_name', None) or 'unknown'
-            if name not in _warned_unpriced:
-                _warned_unpriced.add(name)
-                logger.warning(
-                    'No price known for model %s: its spend is not counted towards '
-                    'ASSISTANT_MONTHLY_BUDGET_USD. Set ASSISTANT_*_PRICE_PER_MTOK.', name,
-                )
+            usage = getattr(response, 'usage', None)
+            if rates is not None and usage is not None:
+                total += rates.cost(getattr(usage, 'input_tokens', 0) or 0, getattr(usage, 'output_tokens', 0) or 0)
+            else:
+                _warn_unpriced(name)
     return total
 
 
@@ -293,22 +374,53 @@ def _href_allowed(href: str) -> bool:
     return parts.scheme == 'https' and (parts.hostname or '') in settings.ASSISTANT_LINK_ALLOWED_HOSTS
 
 
-def _attribute_filter(tag, attribute, value):
-    if tag == 'a' and attribute == 'href' and not _href_allowed(value):
-        return None
-    return value
+def _site_path(href: str) -> str:
+    return urlsplit(href.strip()).path
 
 
-def render_answer_html(text: str) -> str:
+def _attribute_filter_for(sources):
+    """Keep an href only if it passes _href_allowed and, when the turn's
+    retrieved sources are known, a site link points at one of them. The
+    model may only link to articles its tools actually returned (an
+    injected article cannot plant a link to an arbitrary site page)."""
+    source_paths = None if sources is None else {_site_path(url) for url in sources}
+
+    def attribute_filter(tag, attribute, value):
+        if tag == 'a' and attribute == 'href':
+            if not _href_allowed(value):
+                return None
+            if source_paths is not None and value.strip().startswith('/') and _site_path(value) not in source_paths:
+                return None
+        return value
+
+    return attribute_filter
+
+
+_EXTERNAL_LINK = re.compile(r'(<a href="https://([^"/?#]+)[^"]*"[^>]*>.*?</a>)', re.S)
+
+
+def _show_external_hosts(html: str) -> str:
+    """Make an external (allowlisted) link's destination visible next to it."""
+    def add_host(match):
+        host = escape(match.group(2).lower())
+        return f'{match.group(1)} ({host})'
+    return _EXTERNAL_LINK.sub(add_host, html)
+
+
+def render_answer_html(text: str, sources=None) -> str:
+    """Markdown -> the safe HTML subset. ``sources`` is the turn's
+    retrieved-source map (url -> source); live turns always pass it. None
+    (offline evals) only applies the syntactic link rules."""
     html = markdown.markdown(text or '', extensions=['sane_lists'])
-    return nh3.clean(
+    cleaned = nh3.clean(
         html,
         tags=ALLOWED_TAGS,
         attributes={'a': {'href'}},
         url_schemes={'https'},
         link_rel='nofollow noopener noreferrer',
-        attribute_filter=_attribute_filter,
+        attribute_filter=_attribute_filter_for(sources),
     )
+    return _show_external_hosts(cleaned)
 
 
 def canary() -> str:

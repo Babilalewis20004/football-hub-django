@@ -10,14 +10,15 @@ from django.db import transaction
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse
 
-from . import guardrails
+from . import guardrails, ledger
 from .agent import _quote
-from .memory import HISTORY_TOKEN_BUDGET, turns_to_summarize
+from .memory import HISTORY_TOKEN_BUDGET, estimate_tokens, turns_to_summarize
 from .models import Conversation, UsageEvent
 
 logger = logging.getLogger('assistant')
 
 SUMMARY_MAX_TOKENS = 400
+SUMMARY_PROMPT_OVERHEAD_TOKENS = 200  # instructions around the transcript
 
 summary_agent = Agent(
     name='football-hub-summarizer',
@@ -46,28 +47,60 @@ def summarize_conversation(conversation_id, *, model=None, budget=HISTORY_TOKEN_
         return 'nothing-to-do'
 
     transcript = '\n\n'.join(
-        f'Reader: {_quote(t.user.content)}\nAssistant: {_quote(t.assistant.content)}' for t in turns
+        f'Reader: {_quote(guardrails.redact_pii(t.user.content))}\nAssistant: {_quote(t.assistant.content)}' for t in turns
     )
     prompt = (
         f'Existing summary:\n{_quote(conversation.summary) or "(none)"}\n\n'
         f'New turns:\n<turns>\n{transcript}\n</turns>'
     )
-    result = summary_agent.run_sync(
-        prompt,
-        model=model or summary_model(),
-        model_settings={'max_tokens': SUMMARY_MAX_TOKENS},
-    )
+    # Reserve worst-case spend first (assistant.ledger): a summary is a
+    # paid call like a turn, so it is refused when the monthly cap (with
+    # reservations in flight) would be exceeded or the model has no price.
+    configured = summary_model()
+    try:
+        reservation = ledger.admit(
+            user_id=conversation.user_id,
+            kind=UsageEvent.KIND_SUMMARY,
+            models=[configured] if configured else [],
+            reserve_tokens=estimate_tokens(prompt) + SUMMARY_PROMPT_OVERHEAD_TOKENS + SUMMARY_MAX_TOKENS,
+        )
+    except (ledger.Unpriced, ledger.AdmissionRefused) as exc:
+        logger.warning('Summary of conversation %s refused by admission (%s)', conversation_id, type(exc).__name__)
+        return 'refused'
+
+    try:
+        result = summary_agent.run_sync(
+            prompt,
+            model=model or configured,
+            model_settings={'max_tokens': SUMMARY_MAX_TOKENS},
+        )
+    except BaseException:
+        # The provider may have billed a failed call: charge the prompt.
+        ledger.settle(
+            reservation.pk,
+            input_tokens=estimate_tokens(prompt) + SUMMARY_PROMPT_OVERHEAD_TOKENS,
+            output_tokens=0,
+            cost_usd=guardrails.turn_cost(estimate_tokens(prompt) + SUMMARY_PROMPT_OVERHEAD_TOKENS, 0),
+            outcome=UsageEvent.OUTCOME_ERROR,
+            estimated=True,
+        )
+        raise
 
     # Summaries are paid for like turns, so they count towards the reader's
     # daily budget and the monthly cap whether or not the result is kept.
     responses = [m for m in result.new_messages() if isinstance(m, ModelResponse)]
-    guardrails.record_usage(
-        conversation.user_id,
-        UsageEvent.KIND_SUMMARY,
+    try:
+        rates = ledger.worst_rates([configured]) if configured else None
+    except ledger.Unpriced:
+        rates = None
+    ledger.settle(
+        reservation.pk,
         input_tokens=result.usage.input_tokens or 0,
         output_tokens=result.usage.output_tokens or 0,
-        cost_usd=guardrails.turn_cost(result.usage.input_tokens or 0, result.usage.output_tokens or 0, responses),
-        model=responses[-1].model_name if responses and responses[-1].model_name else str(model or summary_model()),
+        cost_usd=guardrails.turn_cost(
+            result.usage.input_tokens or 0, result.usage.output_tokens or 0, responses, rates,
+        ),
+        model=responses[-1].model_name if responses and responses[-1].model_name else str(model or configured),
     )
 
     with transaction.atomic():

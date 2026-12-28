@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
+from .guardrails import redact_pii
 from .models import Conversation, Message
 
 HISTORY_TOKEN_BUDGET = 4000
@@ -21,8 +22,9 @@ HISTORY_SCAN_LIMIT = 60
 
 
 def estimate_tokens(text: str) -> int:
-    """~4 characters per token for English. Only used for budgeting the
-    history window, never for billing."""
+    """~4 characters per token for English. Used for budgeting the history
+    window and for reservations/estimates in assistant.ledger (a cancelled
+    stream's charge is flagged UsageEvent.estimated)."""
     return len(text or '') // 4 + 1
 
 
@@ -78,7 +80,7 @@ def build_history(conversation: Conversation, *, exclude_ids=(), budget=HISTORY_
 
     messages = []
     for turn in window:
-        messages.append(ModelRequest(parts=[UserPromptPart(content=turn.user.content)]))
+        messages.append(ModelRequest(parts=[UserPromptPart(content=redact_pii(turn.user.content))]))
         messages.append(ModelResponse(parts=[TextPart(content=turn.assistant.content)]))
 
     return History(

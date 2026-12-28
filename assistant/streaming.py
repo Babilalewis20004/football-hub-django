@@ -4,7 +4,8 @@ Events (each `event: <name>\\ndata: <json>\\n\\n`):
   meta       {message_id, conversation_id}           once, first
   tool       {name, label}                           when a tool is called
   delta      {text}                                  streamed answer text
-  handoff    {session_id}                            the agent handed the chat to staff
+  handoff    {session_id}                            a confirmed handoff (not sent by the agent)
+  handoff_offer {confirm_url}                       the agent offers a handoff; the reader confirms
   citations  {citations: [{post_id, slug, title, url}]}
   done       {message_id, html, usage}               final sanitized reply
   error      {code, message}                         instead of citations/done
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import transaction
+from django.urls import reverse
 from django.utils import timezone
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
@@ -34,7 +36,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.run import AgentRunResultEvent
 
-from . import guardrails
+from . import guardrails, ledger
 from .agent import TOOL_LABELS, AssistantDeps, agent, cited_sources, get_model, model_settings, usage_limits
 from .memory import History, build_history, estimate_tokens
 from .models import Conversation, Message, UsageEvent
@@ -57,9 +59,13 @@ class Turn:
     user_message_id: int
     assistant_message_id: int
     history: History
+    # The admission reservation this turn settles (assistant.ledger). None
+    # only for callers that bypass the views (tests, evals): their usage is
+    # then recorded without a reservation.
+    reservation_id: object = None
 
 
-def prepare_turn(conversation: Conversation, user_id: int, prompt: str) -> Turn:
+def prepare_turn(conversation: Conversation, user_id: int, prompt: str, reservation_id=None) -> Turn:
     """Persist the question and a placeholder reply, and build the history
     (which must not include either).
 
@@ -86,21 +92,64 @@ def prepare_turn(conversation: Conversation, user_id: int, prompt: str) -> Turn:
         conversation.save(update_fields=['title', 'updated_at'])
 
     history = build_history(conversation, exclude_ids=[user_message.id, assistant_message.id])
-    return Turn(conversation.id, user_id, prompt, user_message.id, assistant_message.id, history)
+    return Turn(conversation.id, user_id, prompt, user_message.id, assistant_message.id, history, reservation_id)
 
 
-def _save_reply(turn: Turn, **fields) -> None:
-    """Persist the reply and add its usage to the budget ledger together."""
+OUTCOMES = {
+    Message.STATUS_COMPLETE: UsageEvent.OUTCOME_COMPLETE,
+    Message.STATUS_CANCELLED: UsageEvent.OUTCOME_CANCELLED,
+    Message.STATUS_ERROR: UsageEvent.OUTCOME_ERROR,
+    Message.STATUS_BLOCKED: UsageEvent.OUTCOME_BLOCKED,
+}
+
+
+def _save_reply(turn: Turn, *, estimated: bool = False, **fields) -> None:
+    """Persist the reply and settle its usage in the ledger together."""
+    usage = {
+        'input_tokens': fields.get('input_tokens', 0),
+        'output_tokens': fields.get('output_tokens', 0),
+        'cost_usd': fields.get('cost_usd', 0),
+        'model': fields.get('model') or settings.ASSISTANT_MODEL,
+    }
     with transaction.atomic():
         Message.objects.filter(pk=turn.assistant_message_id).update(**fields)
-        guardrails.record_usage(
-            turn.user_id,
-            UsageEvent.KIND_TURN,
-            input_tokens=fields.get('input_tokens', 0),
-            output_tokens=fields.get('output_tokens', 0),
-            cost_usd=fields.get('cost_usd', 0),
-            model=fields.get('model') or settings.ASSISTANT_MODEL,
-        )
+        if turn.reservation_id is not None:
+            ledger.settle(
+                turn.reservation_id,
+                outcome=OUTCOMES.get(fields.get('status'), UsageEvent.OUTCOME_ERROR),
+                estimated=estimated,
+                **usage,
+            )
+        else:
+            guardrails.record_usage(turn.user_id, UsageEvent.KIND_TURN, **usage)
+
+
+def release_reservation(reservation_id) -> None:
+    """Free a reservation whose turn never started (no model call made)."""
+    if reservation_id is not None:
+        ledger.settle(reservation_id, input_tokens=0, output_tokens=0, cost_usd=0,
+                      outcome=UsageEvent.OUTCOME_ERROR)
+
+
+def _turn_rates():
+    try:
+        return ledger.worst_rates(ledger.turn_models())
+    except ledger.Unpriced:
+        return None
+
+
+def _estimate(turn: Turn, partial: str, requests: int, rates) -> tuple[int, int, object]:
+    """Usage for a turn whose provider never reported it (stopped, or
+    failed mid-stream). Every model request resends the whole context, so
+    the input estimate is multiplied by the requests seen."""
+    output_estimate = estimate_tokens(partial)
+    input_estimate = (
+        turn.history.token_estimate + estimate_tokens(turn.prompt) + SYSTEM_PROMPT_TOKEN_ESTIMATE
+    ) * max(1, requests)
+    cost = guardrails.turn_cost(input_estimate, output_estimate)
+    if not cost and rates is not None:
+        cost = rates.cost(input_estimate, output_estimate)
+    return input_estimate, output_estimate, cost
 
 
 def _maybe_queue_summary(turn: Turn) -> None:
@@ -126,6 +175,8 @@ async def stream_turn(turn: Turn):
     )
     streamed: list[str] = []
     persisted = False
+    requests_seen = 1  # one model request, plus one per tool round-trip
+    rates = await sync_to_async(_turn_rates)()
 
     try:
         yield sse('meta', {'message_id': turn.assistant_message_id, 'conversation_id': str(turn.conversation_id)})
@@ -134,7 +185,7 @@ async def stream_turn(turn: Turn):
         status, error = Message.STATUS_COMPLETE, None
         try:
             async with agent.run_stream_events(
-                turn.prompt,
+                guardrails.redact_pii(turn.prompt),
                 message_history=turn.history.messages,
                 deps=deps,
                 model=get_model(),
@@ -148,6 +199,7 @@ async def stream_turn(turn: Turn):
                     elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
                         text = event.delta.content_delta
                     elif isinstance(event, FunctionToolCallEvent):
+                        requests_seen += 1
                         name = event.part.tool_name
                         yield sse('tool', {'name': name, 'label': TOOL_LABELS.get(name, 'Working…')})
                     elif isinstance(event, AgentRunResultEvent):
@@ -171,19 +223,28 @@ async def stream_turn(turn: Turn):
         input_tokens = usage.input_tokens if usage else 0
         output_tokens = usage.output_tokens if usage else 0
         responses = [m for m in result.new_messages() if isinstance(m, ModelResponse)] if result else []
-        cost = guardrails.turn_cost(input_tokens, output_tokens, responses)
+        cost = guardrails.turn_cost(input_tokens, output_tokens, responses, rates)
+        estimated = False
+        if usage is None and (streamed or requests_seen > 1):
+            # Failed or blocked after the provider had started answering:
+            # it bills for that, so charge an estimate rather than nothing.
+            input_tokens, output_tokens, cost = _estimate(turn, ''.join(streamed), requests_seen, rates)
+            estimated = True
         model_name = (responses[-1].model_name if responses and responses[-1].model_name else settings.ASSISTANT_MODEL)
 
         if deps.handoff:
-            # Already committed by the tool, whatever happens to the answer.
             yield sse('handoff', deps.handoff)
+        if deps.handoff_offer and status != Message.STATUS_BLOCKED:
+            # The reader decides: the widget shows a confirm button that
+            # posts to the handoff endpoint (brief G).
+            yield sse('handoff_offer', {'confirm_url': reverse('assistant:handoff', args=[turn.conversation_id])})
 
         if status == Message.STATUS_BLOCKED:
             guardrails.log_canary_leak(turn.user_id, turn.conversation_id)
             await sync_to_async(_save_reply)(
                 turn, status=status, content='', content_html='',
                 input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
-                model=model_name, latency_ms=latency_ms,
+                model=model_name, latency_ms=latency_ms, estimated=estimated,
             )
             persisted = True
             yield sse('error', {'code': 'blocked', 'message': 'That reply was withheld. Please ask something else.'})
@@ -193,14 +254,14 @@ async def stream_turn(turn: Turn):
             await sync_to_async(_save_reply)(
                 turn, status=status, content=''.join(streamed),
                 input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost,
-                model=model_name, latency_ms=latency_ms,
+                model=model_name, latency_ms=latency_ms, estimated=estimated,
             )
             persisted = True
             yield sse('error', {'code': error[0], 'message': error[1]})
             return
 
         answer = result.output if result is not None else ''.join(streamed)
-        html = guardrails.render_answer_html(answer)
+        html = guardrails.render_answer_html(answer, deps.sources)
         citations = cited_sources(answer, deps.sources)
         await sync_to_async(_save_reply)(
             turn,
@@ -229,19 +290,17 @@ async def stream_turn(turn: Turn):
         # estimate: exact usage is only known when a run finishes.
         if not persisted:
             partial = ''.join(streamed)
-            output_estimate = estimate_tokens(partial)
-            input_estimate = (
-                turn.history.token_estimate + estimate_tokens(turn.prompt) + SYSTEM_PROMPT_TOKEN_ESTIMATE
-            )
+            input_estimate, output_estimate, cost_estimate = _estimate(turn, partial, requests_seen, rates)
             await asyncio.shield(sync_to_async(_save_reply)(
                 turn,
                 status=Message.STATUS_CANCELLED,
                 content=partial,
-                content_html=guardrails.render_answer_html(partial),
+                content_html=guardrails.render_answer_html(partial, deps.sources),
                 input_tokens=input_estimate,
                 output_tokens=output_estimate,
-                cost_usd=guardrails.turn_cost(input_estimate, output_estimate),
+                cost_usd=cost_estimate,
                 latency_ms=int((time.monotonic() - started) * 1000),
+                estimated=True,
             ))
         raise
     finally:

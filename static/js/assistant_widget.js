@@ -2,7 +2,7 @@
  * Football Hub AI assistant widget.
  *
  * Talks to the /assistant/ JSON + event-stream API (assistant/views.py).
- * After a handoff ("Talk to a person", or the agent's request_human_handoff
+ * After a handoff ("Talk to a person", or confirming the agent's offer
  * tool) the same panel becomes a live chat with staff over the existing
  * /ws/chat/<session_id>/ WebSocket, until staff close it.
  * A turn is one POST whose response body is a stream of server-sent events:
@@ -196,6 +196,22 @@
         note.className = `assistant-reply-note assistant-reply-note-${kind}`;
         note.textContent = text;
         reply.el.appendChild(note);
+    }
+
+    function addHandoffOffer(reply) {
+        // The assistant can only offer a handoff; the reader confirms it.
+        const wrap = document.createElement('div');
+        wrap.className = 'assistant-reply-note assistant-reply-note-muted';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm btn-outline-primary';
+        btn.textContent = 'Talk to a person';
+        btn.addEventListener('click', () => {
+            btn.disabled = true;
+            requestHuman();
+        });
+        wrap.appendChild(btn);
+        reply.el.appendChild(wrap);
     }
 
     function safeLocalUrl(url) {
@@ -507,11 +523,14 @@
                     scrollToBottom();
                 } else if (name === 'handoff') {
                     handoffSessionId = data.session_id;
+                } else if (name === 'handoff_offer') {
+                    reply.handoffOffered = true;
                 } else if (name === 'citations') {
                     reply.citations = data.citations || [];
                 } else if (name === 'done') {
                     reply.messageId = data.message_id || reply.messageId;
                     finishReply(reply, { html: data.html, citations: reply.citations, feedback: 0 });
+                    if (reply.handoffOffered) addHandoffOffer(reply);
                     scrollToBottom();
                 } else if (name === 'error') {
                     reply.finished = true;

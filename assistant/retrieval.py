@@ -35,15 +35,17 @@ class RetrievedChunk:
 
 
 def _published_chunks():
-    return PostChunk.objects.filter(post__is_published=True)
+    # Current revision only: chunks from an earlier revision (the post was
+    # edited and the re-index is pending, or failed) are never served.
+    return PostChunk.objects.filter(post__is_published=True, post_revision=F('post__revision'))
 
 
-def hybrid_search(query: str, *, limit: int = DEFAULT_LIMIT, embedder=None) -> list[RetrievedChunk]:
+def hybrid_search(query: str, *, limit: int = DEFAULT_LIMIT, embedder=None, user_id=None) -> list[RetrievedChunk]:
     query = (query or '').strip()
     if not query or limit <= 0:
         return []
 
-    embedder = embedder or get_embedder()
+    embedder = embedder or get_embedder(usage_user_id=user_id)
     query_vector = embedder.embed_query(query)
 
     vector_ids = list(
@@ -70,7 +72,11 @@ def hybrid_search(query: str, *, limit: int = DEFAULT_LIMIT, embedder=None) -> l
             scores[chunk_id] += 1.0 / (RRF_K + rank)
 
     top_ids = sorted(scores, key=lambda cid: (-scores[cid], cid))[:limit]
-    chunks = PostChunk.objects.select_related('post').in_bulk(top_ids)
+    # Re-filtered: a post edited, unpublished or re-indexed between the
+    # ranking queries and this one drops out instead of serving stale text
+    # (or raising KeyError for a chunk that was replaced).
+    chunks = _published_chunks().select_related('post').in_bulk(top_ids)
+    top_ids = [cid for cid in top_ids if cid in chunks]
     return [
         RetrievedChunk(
             chunk_id=cid,

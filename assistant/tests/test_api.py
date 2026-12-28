@@ -4,6 +4,7 @@ from unittest import mock
 
 from asgiref.sync import sync_to_async
 from django.contrib.auth import get_user_model
+from django.conf import settings
 from django.core.cache import caches
 from django.test import AsyncClient, TestCase, override_settings
 from django.urls import reverse
@@ -274,7 +275,13 @@ class StreamingTests(AssistantApiTestCase):
         self.assertNotIn('<script', html)
         self.assertNotIn('evil.example', html)
         self.assertNotIn('javascript:', html)
-        self.assertIn('<a href="/post/fine/" rel="nofollow noopener noreferrer">ok</a>', html)
+        # Since the consolidated output-provenance control, a site link keeps
+        # its href only when it points at an article retrieved for this turn
+        # (none here), so even the harmless-looking one is reduced to text;
+        # test_consolidated_ledger.OutputProvenanceAndRedactionTests covers
+        # the kept-link case.
+        self.assertIn('<a rel="nofollow noopener noreferrer">ok</a>', html)
+        self.assertNotIn('href=', html)
 
     async def test_canary_leak_blocks_the_reply(self):
         conversation = await self.new_conversation()
@@ -413,5 +420,9 @@ class FeedbackTests(AssistantApiTestCase):
 
 class CacheIsolationTests(TestCase):
     def test_cache_is_local_memory_in_tests(self):
-        # Rate-limit tests rely on a private cache, not a shared Redis.
-        self.assertEqual(caches['default'].__class__.__name__, 'LocMemCache')
+        # Rate-limit tests rely on a private cache, not a shared Redis. In the
+        # redis test mode (REDIS_URL set) the cache is the ACL-restricted
+        # Redis on purpose, and agent_helpers.reset_cache() empties the
+        # site's keys between tests instead (consolidated register OI-6).
+        expected = 'RedisCache' if settings.REDIS_URL else 'LocMemCache'
+        self.assertEqual(caches['default'].__class__.__name__, expected)

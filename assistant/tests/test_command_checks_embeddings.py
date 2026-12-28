@@ -96,7 +96,13 @@ class EmbeddingChecksTests(SimpleTestCase):
         self.assertEqual([e.id for e in check_embedding_settings(None)], ['assistant.E002'])
 
 
-class PostEmbedderTests(SimpleTestCase):
+class PostEmbedderTests(TestCase):
+    # Real embedder calls are now metered by the spend ledger (consolidated
+    # brief H): each call writes a reservation, hence TestCase rather than
+    # SimpleTestCase, and a model it cannot price is refused. The fake 'test'
+    # model is given an explicit price so these tests still exercise batching
+    # and dimension checks; the ledger tests cover the unpriced refusal.
+    @override_settings(ASSISTANT_EMBEDDING_PRICE_PER_MTOK='0.02')
     def test_embeds_in_batches_and_returns_one_vector_per_text(self):
         embedder = PostEmbedder(TestEmbeddingModel(dimensions=8), dimensions=8)
 
@@ -107,6 +113,7 @@ class PostEmbedderTests(SimpleTestCase):
         self.assertTrue(all(len(v) == 8 for v in vectors))
         self.assertEqual(len(embedder.embed_query('a')), 8)
 
+    @override_settings(ASSISTANT_EMBEDDING_PRICE_PER_MTOK='0.02')
     def test_wrong_vector_size_is_rejected(self):
         embedder = PostEmbedder(TestEmbeddingModel(dimensions=8), dimensions=8)
         embedder.dimensions = 16  # what the column expects

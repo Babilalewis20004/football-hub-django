@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from django.contrib.postgres.search import SearchVector
 from django.db import transaction
+from django.db.models import F
 from django.utils.html import strip_tags
 
 from blog.models import Post
@@ -33,7 +34,7 @@ FTS_CONFIG = 'english'
 @dataclass(frozen=True)
 class IndexResult:
     post_id: int
-    action: str  # 'indexed' | 'unchanged' | 'removed' | 'skipped'
+    action: str  # 'indexed' | 'unchanged' | 'removed' | 'skipped' | 'superseded'
     chunks: int = 0
     embedded: int = 0
     reused: int = 0
@@ -88,6 +89,7 @@ def index_post(post_id: int, *, force: bool = False, embedder=None) -> IndexResu
 
     embedder = embedder or get_embedder()
     model_name = embedder.model_name
+    revision = post.revision
     texts = chunk_post(post)
     hashes = [content_hash(t) for t in texts]
 
@@ -99,6 +101,16 @@ def index_post(post_id: int, *, force: bool = False, embedder=None) -> IndexResu
     if not force and [(e['content_hash'], e['embedding_model']) for e in existing] == [
         (h, model_name) for h in hashes
     ]:
+        # Same text: only re-stamp the revision (e.g. an excerpt-only edit),
+        # under the same lock and recheck as a full write.
+        with transaction.atomic():
+            current = _locked_state(post_id)
+            if current is None or not current['is_published']:
+                deleted, _ = PostChunk.objects.filter(post_id=post_id).delete()
+                return IndexResult(post_id, 'removed' if deleted else 'skipped')
+            if current['revision'] != revision:
+                return IndexResult(post_id, 'superseded')
+            PostChunk.objects.filter(post_id=post_id).exclude(post_revision=revision).update(post_revision=revision)
         return IndexResult(post_id, 'unchanged', chunks=len(texts), reused=len(texts))
 
     vectors = {} if force else {
@@ -116,13 +128,25 @@ def index_post(post_id: int, *, force: bool = False, embedder=None) -> IndexResu
         vectors.update(zip(missing.keys(), new_vectors))
 
     with transaction.atomic():
-        # Serialises concurrent jobs for the same post; the last writer wins.
-        Post.objects.select_for_update().filter(pk=post_id).first()
+        # Lock the post and re-check it: the embedding call above took
+        # time, and the post may have been edited, unpublished or deleted
+        # meanwhile. Only chunks built from the post's *current* revision
+        # are ever written, so a slow job can never overwrite newer chunks
+        # with older text (the job for the newer revision does the write).
+        current = _locked_state(post_id)
+        if current is None or not current['is_published']:
+            deleted, _ = PostChunk.objects.filter(post_id=post_id).delete()
+            return IndexResult(post_id, 'removed' if deleted else 'skipped')
+        if current['revision'] != revision:
+            logger.info('Index of post %s superseded (revision %s -> %s)', post_id, revision, current['revision'])
+            return IndexResult(post_id, 'superseded')
+
         PostChunk.objects.filter(post_id=post_id).delete()
         PostChunk.objects.bulk_create([
             PostChunk(
                 post_id=post_id,
                 chunk_index=index,
+                post_revision=revision,
                 content=text,
                 content_hash=digest,
                 embedding=vectors[digest],
@@ -139,3 +163,24 @@ def index_post(post_id: int, *, force: bool = False, embedder=None) -> IndexResu
         post_id, len(texts), len(missing), reused,
     )
     return IndexResult(post_id, 'indexed', chunks=len(texts), embedded=len(missing), reused=reused)
+
+
+def _locked_state(post_id: int):
+    """The post's publication state and revision, row-locked (call inside
+    an atomic block). Post.save() locks the same row, so an edit and an
+    index write for the same post are serialised."""
+    return Post.objects.select_for_update().filter(pk=post_id).values('is_published', 'revision').first()
+
+
+def stale_index_post_ids():
+    """Published posts whose chunks are missing or from another revision,
+    and unpublished/deleted posts that still have chunks."""
+    published = Post.objects.filter(is_published=True)
+    missing = published.exclude(assistant_chunks__isnull=False).values_list('pk', flat=True)
+    outdated = (
+        PostChunk.objects.filter(post__is_published=True)
+        .exclude(post_revision=F('post__revision'))
+        .values_list('post_id', flat=True)
+    )
+    orphaned = PostChunk.objects.filter(post__is_published=False).values_list('post_id', flat=True)
+    return sorted(set(missing) | set(outdated) | set(orphaned))

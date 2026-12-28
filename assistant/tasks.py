@@ -1,15 +1,18 @@
-"""Background jobs (django-rq, run by the `worker` service)."""
+"""Background jobs (django-rq, run by the `worker` service).
+
+Queued through core.jobs: JSON payloads on the `fh_jobs` queue, and the
+worker runs only the functions in core.jobs.ALLOWED_JOBS (brief D).
+"""
 import logging
 
-import django_rq
 from rq import Retry
+
+from core import jobs
 
 from .embeddings import embeddings_configured
 from .indexing import index_post
 
 logger = logging.getLogger('assistant')
-
-QUEUE_NAME = 'default'
 
 
 def index_post_job(post_id: int):
@@ -26,8 +29,8 @@ def summarize_conversation_job(conversation_id) -> str:
 def enqueue_conversation_summary(conversation_id) -> bool:
     """Queue a rolling-summary update. Never raises (same reasoning as below)."""
     try:
-        django_rq.get_queue(QUEUE_NAME).enqueue(
-            summarize_conversation_job,
+        jobs.enqueue(
+            'assistant.tasks.summarize_conversation_job',
             str(conversation_id),
             retry=Retry(max=2, interval=[30, 120]),
         )
@@ -43,10 +46,11 @@ def enqueue_post_index(post_id: int) -> bool:
     if not embeddings_configured():
         return False
     try:
-        django_rq.get_queue(QUEUE_NAME).enqueue(
-            index_post_job,
-            post_id,
-            # Embedding-provider hiccups are usually transient.
+        jobs.enqueue(
+            'assistant.tasks.index_post_job',
+            int(post_id),
+            # Embedding-provider hiccups are usually transient. Retries need
+            # the worker's scheduler (rqworker --with-scheduler).
             retry=Retry(max=3, interval=[10, 60, 300]),
         )
     except Exception:

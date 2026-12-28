@@ -5,6 +5,7 @@ and answer 404 when either says no (so the feature is invisible, not
 "forbidden"). They are ordinary Django views: session auth, CSRF, the 2FA
 gate and the inactivity timeout all apply, unlike Channels consumers.
 """
+import asyncio
 import json
 from functools import wraps
 
@@ -15,11 +16,12 @@ from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
 
 from chat.services import create_handoff, open_handoff
+from core.security_events import DENIED, SUCCESS, emit
 
 from . import guardrails
 from .guardrails import GuardrailError
 from .models import Conversation, Message
-from .streaming import prepare_turn, stream_turn
+from .streaming import prepare_turn, release_reservation, stream_turn
 
 CONVERSATION_LIST_LIMIT = 50
 
@@ -153,9 +155,14 @@ async def conversation_messages(request, user, conversation_id):
     if not await guardrails.aacquire_stream_lock(user.id):
         return _error('busy', 'Wait for the current reply to finish first.', 429, retry_after=5)
 
+    reservation_id = None
     try:
-        turn = await sync_to_async(prepare_turn)(conversation, user.id, prompt)
+        # Authoritative budget/concurrency check: reserves the turn's
+        # worst-case spend under a site-wide lock (assistant.ledger).
+        reservation_id = await sync_to_async(guardrails.admit_turn)(user.id)
+        turn = await sync_to_async(prepare_turn)(conversation, user.id, prompt, reservation_id)
     except BaseException:
+        await asyncio.shield(sync_to_async(release_reservation)(reservation_id))
         await guardrails.arelease_stream_lock(user.id)
         raise
 
@@ -176,9 +183,25 @@ async def request_handoff(request, user, conversation_id):
         raise GuardrailError('invalid_reason', 'Send the reason as text.', 400)
     reason = guardrails.clean_input(reason) if reason.strip() else ''
 
-    # Each handoff pings every support agent: it shares the question limits.
+    existing = await sync_to_async(open_handoff)(conversation)
+    if existing is not None:  # idempotent: re-confirming costs nothing
+        return JsonResponse(_handoff_json(existing), status=200)
+
+    # Each handoff pings every support agent: it shares the question
+    # limits, and has its own daily cap (database-counted, so it does not
+    # fail open with the cache).
     await sync_to_async(guardrails.enforce_rate_limit)(user.id)
+    if await sync_to_async(guardrails.handoffs_today)(user.id) >= settings.ASSISTANT_HANDOFFS_PER_DAY:
+        await sync_to_async(emit)('assistant.handoff_refused', DENIED, user_id=user.id)
+        raise GuardrailError(
+            'handoff_limit',
+            "You have reached today's limit for contacting the team from the assistant. Try again tomorrow.",
+            429,
+            retry_after=guardrails.seconds_to_midnight(),
+        )
     session, created = await sync_to_async(create_handoff)(conversation, reason=reason)
+    if created:
+        await sync_to_async(emit)('assistant.handoff', SUCCESS, user_id=user.id, chat_id=session.id)
     return JsonResponse(_handoff_json(session), status=201 if created else 200)
 
 

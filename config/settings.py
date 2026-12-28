@@ -365,6 +365,34 @@ ASSISTANT_TURN_TOKEN_LIMIT = config('ASSISTANT_TURN_TOKEN_LIMIT', default=20000,
 # model (a warning is logged), or the monthly cap can't see that spend.
 ASSISTANT_INPUT_PRICE_PER_MTOK = config('ASSISTANT_INPUT_PRICE_PER_MTOK', default=0.0, cast=float)
 ASSISTANT_OUTPUT_PRICE_PER_MTOK = config('ASSISTANT_OUTPUT_PRICE_PER_MTOK', default=0.0, cast=float)
+# Embedding price (input only) for the ledger when the price table lacks it.
+ASSISTANT_EMBEDDING_PRICE_PER_MTOK = config('ASSISTANT_EMBEDDING_PRICE_PER_MTOK', default=0.0, cast=float)
+
+# A model with no configured price and none in the price table is refused
+# (the turn fails closed with "unavailable"), because the monthly cap
+# could not see its spend. Set True only for genuinely free/self-hosted
+# models; their calls are then recorded at $0.
+ASSISTANT_ALLOW_ZERO_PRICE = config('ASSISTANT_ALLOW_ZERO_PRICE', default=False, cast=bool)
+
+# Admission control (assistant.ledger). Turns in flight site-wide, and
+# how long a reservation is held before `assistant_reconcile` settles it
+# at its full reserved amount (a crashed worker never frees budget early).
+ASSISTANT_MAX_CONCURRENT_TURNS = config('ASSISTANT_MAX_CONCURRENT_TURNS', default=20, cast=int)
+ASSISTANT_RESERVATION_TTL_SECONDS = config('ASSISTANT_RESERVATION_TTL_SECONDS', default=300, cast=int)
+
+# Handoffs to human support a reader may request per day (each one
+# notifies every support agent). The model can only *offer* a handoff;
+# the reader confirms it.
+ASSISTANT_HANDOFFS_PER_DAY = config('ASSISTANT_HANDOFFS_PER_DAY', default=5, cast=int)
+
+# Retention for the append-only ledgers (`manage.py prune_audit_records`,
+# run as the schema owner). See docs/OPERATIONS-SECURITY.md.
+AUDIT_RETENTION_DAYS = config('AUDIT_RETENTION_DAYS', default=365, cast=int)
+USAGE_RETENTION_DAYS = config('USAGE_RETENTION_DAYS', default=400, cast=int)
+
+# Replace e-mail addresses and phone numbers in readers' questions before
+# they are sent to the model provider (stored text is unchanged).
+ASSISTANT_REDACT_PII = config('ASSISTANT_REDACT_PII', default=True, cast=bool)
 
 # Hosts (besides this site's own relative links) that links in assistant
 # replies may point to. Everything else has its href removed.
