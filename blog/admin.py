@@ -100,9 +100,10 @@ class PostAdmin(admin.ModelAdmin):
         # The editor's import map is an inline <script>: give it the nonce.
         from js_asset import Media
 
-        nonce = getattr(request, "csp_nonce", "")
-        if nonce and context.get("media") is not None:
-            context["media"] = Media.from_media(context["media"], nonce=str(nonce))
+        if context.get("media") is not None:
+            # str() first: the lazy nonce is falsy until something reads it.
+            nonce = str(getattr(request, "csp_nonce", ""))
+            context["media"] = Media.from_media(context["media"], nonce=nonce)
         return super().render_change_form(request, context, *args, **kwargs)
 
     def save_model(self, request, obj, form, change):

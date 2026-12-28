@@ -19,7 +19,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django_otp import DEVICE_ID_SESSION_KEY
 from django_otp.oath import totp as raw_totp
-from django_otp.plugins.otp_static.models import StaticToken
+from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from . import grants, mfa_secrets
@@ -105,6 +105,11 @@ class ParallelFactorChangeTests(TransactionTestCase):
         session.save()
         return client
 
+    def matches(self, codes):
+        """How many different stored codes `codes` match."""
+        device = StaticDevice.objects.get(user=self.reader)
+        return len({match.pk for match in (mfa_secrets.find_code(device, c) for c in codes) if match})
+
     def test_concurrent_regenerations_leave_exactly_one_whole_batch(self):
         clients = [self.verified(), self.verified()]
 
@@ -112,19 +117,18 @@ class ParallelFactorChangeTests(TransactionTestCase):
             response = client.post(reverse("two_factor_regenerate_codes"), {"password": self.pw, "code": code})
             if response.status_code != 200:
                 return None
-            # Codes are shown in dashed groups of four since brief K; compare
-            # them in the form they are stored in (normalized or digested).
-            shown = re.findall(r"<li>\s*([a-z0-9-]+)\s*</li>", response.content.decode())
-            return {mfa_secrets.stored_form(code) for code in shown}
+            # Codes are shown in dashed groups of four since brief K.
+            return re.findall(r"<li>\s*([a-z0-9-]+)\s*</li>", response.content.decode())
 
         results, errors = run_in_threads(
             lambda: regenerate(clients[0], self.codes[0]), lambda: regenerate(clients[1], self.codes[1]),
         )
         self.assertEqual(errors, [])
-        stored = set(StaticToken.objects.filter(device__user=self.reader).values_list("token", flat=True))
-        self.assertEqual(len(stored), 10)
-        self.assertIn(stored, [r for r in results if r])
-        self.assertTrue(stored.isdisjoint(self.codes))
+        self.assertEqual(StaticToken.objects.filter(device__user=self.reader).count(), 10)
+        # Stored codes cannot be read back (RFR-1), so ask which batches work.
+        working = [batch for batch in results if batch and self.matches(batch) == 10]
+        self.assertEqual(len(working), 1)
+        self.assertEqual(self.matches(self.codes), 0)
 
     def test_regeneration_while_a_recovery_code_is_being_checked_does_not_deadlock(self):
         """W1-B-R1 finding: verify_with_lock holds the recovery device row and
@@ -134,7 +138,6 @@ class ParallelFactorChangeTests(TransactionTestCase):
         the device lock across a barrier so the regeneration starts inside
         that window; both must now finish, one after the other."""
         from . import twofactor
-        from django_otp.plugins.otp_static.models import StaticDevice
 
         meet = rendezvous(2)
         real_verify = StaticDevice.verify_token
@@ -157,10 +160,8 @@ class ParallelFactorChangeTests(TransactionTestCase):
             results, errors = run_in_threads(check, regenerate)
         self.assertEqual(errors, [])
         self.assertTrue(results[0])  # the code was checked against the batch it belonged to
-        stored = set(StaticToken.objects.filter(device__user=self.reader).values_list("token", flat=True))
-        # generate_recovery_codes returns the displayed (dashed) form; the
-        # stored form is normalized or digested (brief K).
-        self.assertEqual(stored, {mfa_secrets.stored_form(code) for code in results[1]})
+        self.assertEqual(StaticToken.objects.filter(device__user=self.reader).count(), 10)
+        self.assertEqual(self.matches(results[1]), 10)
 
 
 @override_settings(ACCOUNT_EMAIL_ORIGIN="https://hub.example.test")

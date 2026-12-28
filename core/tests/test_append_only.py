@@ -48,6 +48,7 @@ class AppendOnlyTriggerTests(TestCase):
         with connection.cursor() as cursor:
             cursor.execute(f'CREATE ROLE {APP_ROLE} NOLOGIN')
             cursor.execute(f'GRANT USAGE ON SCHEMA public TO {APP_ROLE}')
+            cursor.execute(f'GRANT SELECT, DELETE ON users_customuser TO {APP_ROLE}')
             for table in TABLES:
                 cursor.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON {table} TO {APP_ROLE}')
                 cursor.execute('SELECT pg_get_serial_sequence(%s, %s)', [table, 'id'])
@@ -97,19 +98,55 @@ class AppendOnlyTriggerTests(TestCase):
         self.assertEqual((self.audit.outcome, self.audit.reason), ('success', ''))
         self.assertEqual(self.usage.cost_usd, Decimal('0.1'))
 
-    def test_app_role_may_only_null_user_links(self):
-        # What on_delete=SET_NULL issues when an account is deleted.
-        self.assertIsNone(self.as_app(
-            'UPDATE users_accountsecurityevent SET actor_id = NULL, target_id = NULL WHERE id = %s', [self.audit.pk],
-        ))
-        self.assertIsNone(self.as_app('UPDATE assistant_usageevent SET user_id = NULL WHERE id = %s', [self.usage.pk]))
-        # ...but not combined with any other change.
+    def test_app_role_cannot_clear_attribution_of_an_existing_account(self):
+        # IR-06: allowed by migration 0002 until core 0003.
+        for sql, pk in (
+            ('UPDATE users_accountsecurityevent SET actor_id = NULL WHERE id = %s', self.audit.pk),
+            ('UPDATE users_accountsecurityevent SET actor_id = NULL, target_id = NULL WHERE id = %s', self.audit.pk),
+            ('UPDATE assistant_usageevent SET user_id = NULL WHERE id = %s', self.usage.pk),
+            ('UPDATE assistant_usageevent SET user_uid = NULL WHERE id = %s', self.usage.pk),
+            ('UPDATE users_accountsecurityevent SET actor_uid = 1, target_uid = 1 WHERE id = %s', self.audit.pk),
+        ):
+            with self.subTest(sql=sql):
+                self.assertIn('append-only', str(self.as_app(sql, [pk])))
+        self.audit.refresh_from_db()
+        self.usage.refresh_from_db()
+        self.assertEqual((self.audit.actor_id, self.audit.target_id, self.usage.user_id), (self.actor.pk,) * 3)
+
+    def test_app_role_may_null_user_links_only_while_deleting_the_account(self):
+        # What on_delete=SET_NULL and the deletion issue, in one transaction.
+        uid = self.actor.pk
+        self.actor.groups.clear()  # the role group; not a ledger link
+        with transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+            cursor.execute('SET CONSTRAINTS ALL DEFERRED')
+            cursor.execute(f'SET LOCAL ROLE {APP_ROLE}')
+            cursor.execute('UPDATE users_accountsecurityevent SET actor_id = NULL, target_id = NULL '
+                           'WHERE actor_id = %s', [uid])
+            cursor.execute('UPDATE assistant_usageevent SET user_id = NULL WHERE user_id = %s', [uid])
+            cursor.execute('DELETE FROM users_customuser WHERE id = %s', [uid])
+            cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')  # what COMMIT would check
+            cursor.execute('RESET ROLE')
+        self.audit.refresh_from_db()
+        self.usage.refresh_from_db()
+        self.assertEqual((self.audit.actor_id, self.audit.target_id, self.usage.user_id), (None, None, None))
+        # The pseudonymous account id stays.
+        self.assertEqual((self.audit.actor_uid, self.audit.target_uid, self.usage.user_uid), (uid, uid, uid))
+
+    def test_nulling_cannot_be_combined_with_another_change(self):
         self.assertIsNotNone(self.as_app(
             'UPDATE assistant_usageevent SET user_id = NULL, input_tokens = 0 WHERE id = %s', [self.usage.pk],
         ))
-        self.audit.refresh_from_db()
         self.usage.refresh_from_db()
-        self.assertEqual((self.audit.actor_id, self.usage.user_id, self.usage.input_tokens), (None, None, 5))
+        self.assertEqual(self.usage.input_tokens, 5)
+
+    def test_app_role_cannot_forge_the_account_id_on_insert(self):
+        self.assertIsNone(self.as_app(
+            "INSERT INTO assistant_usageevent (kind, model, input_tokens, output_tokens, cost_usd, created_at, "
+            "outcome, estimated, user_id, user_uid) VALUES ('turn', 'forged', 1, 1, 0, now(), '', false, %s, 424242)",
+            [self.actor.pk],
+        ))
+        self.assertEqual(UsageEvent.objects.get(model='forged').user_uid, self.actor.pk)
 
     def test_app_role_can_still_append(self):
         self.assertIsNone(self.as_app(

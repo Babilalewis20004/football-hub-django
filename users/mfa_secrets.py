@@ -1,49 +1,53 @@
-"""Authenticator secrets at rest (RG-D, consolidated brief K).
+"""Authenticator secrets at rest (RG-D; RFR-1 workstream A).
 
 TOTP seeds
     Sealed with AES-256-GCM (the `cryptography` package's AESGCM) under a
     key from MFA_SEED_KEYS_FILE and stored in django-otp's own
     TOTPDevice.key column as
 
-        enc1:<key id>:<base64url(nonce | ciphertext | tag)>
+        enc2:<key id>:<base64url(nonce | ciphertext | tag)>
 
-    The associated data binds a sealed seed to its account
-    (b"fh-totp-v1|<user id>"), so a sealed value copied onto another
-    device row does not decrypt. A 20-byte seed seals to 78 characters at
-    most, inside the column's 80.
+    The associated data binds a sealed seed to its account and its device
+    row (b"fh-totp-v2|<user id>|<device pk>"): copied to another account, or
+    to another device of the same account, it does not open (R-30). The
+    older enc1 format, bound to the account only, is still read;
+    `manage.py mfa_secrets migrate --apply` rewrites it.
 
 Recovery codes
-    Stored in django-otp's StaticToken.token as an HMAC-SHA-256 digest
-    under a pepper from MFA_CODE_PEPPERS_FILE:
+    20 characters (about 99 bits). Each code has a django-otp StaticToken,
+    which now holds only a random handle, and a RecoveryCodeDigest with the
+    full HMAC-SHA-256 of (account id, device pk, code) under a pepper from
+    MFA_CODE_PEPPERS_FILE (R-27, IR-01). Older 12-character codes stored in
+    StaticToken.token itself, as a truncated digest or in plain form, still
+    work once each until they are used or regenerated.
 
-        $<pepper id><first 14 base32 characters of the HMAC>   (16 chars)
-
-    A database read alone yields neither a usable seed nor a usable code.
+    What is stored is never accepted as input: a digest or handle read from
+    the database is not a code.
 
 Key files (Compose secrets; docker-compose.secrets.yml)
-    One key per line, `<id>:<base64 of 32 random bytes>`; the first line is
-    the active key, later lines are older keys still accepted for reading.
-    Seed key ids are 1-8 characters [A-Za-z0-9]; pepper ids exactly one
-    character [a-z0-9] (the digest must fit the 16-character column).
-    `manage.py mfa_secrets generate-key` writes a new line to a file without
-    printing it.
+    One key per line, `<id>:<base64 of 32 random bytes>`. Every key in the
+    file can be *read* with. Which one is *written* with is recorded in the
+    database (MfaKey), so all processes switch at the same moment and a
+    process with an old file cannot keep writing under a retired key (R-25):
+    a write whose active key is not in this process's file is refused, and a
+    PostgreSQL trigger refuses any write under a retired key. The first line
+    of the file is used only once, to register the first active key.
+    A changed file is picked up without a restart when the container can
+    see the change; see docs/security/mfa-key-management.md.
 
-Compatibility and migration
-    Reading is dual: a plaintext (hex) seed or plaintext code still works,
-    so turning this on changes nothing for existing users until
-    `manage.py mfa_secrets migrate --apply` seals/hashes their rows. With no
-    key file configured nothing is sealed and the system check warns
-    (users.W010). A sealed row whose key id is missing from the keyring
-    cannot be read: verification fails closed (never a 500), a security
-    event is logged, and `mfa_secrets status` reports the row; the check
-    errors (users.E011) when the configured keyring cannot be parsed.
+Failure behaviour (R-26)
+    A configured keyring that is missing, empty, malformed or unreadable is
+    never treated as "no encryption": writes raise SecretStorageUnavailable
+    (HTTP 503, nothing stored) and reads of sealed values fail closed.
+    With no keyring configured, writes are refused too, unless
+    MFA_ALLOW_PLAINTEXT=True *and* DEBUG is on (local development).
+    Errors name key ids and file names, never key material.
 
 django-otp integration
     install() (UsersConfig.ready) replaces exactly three members of
     django-otp's models: TOTPDevice.bin_key (unseal), TOTPDevice.verify_token
     (fail closed on an unreadable seed) and StaticDevice.verify_token (digest
-    lookup). Everything else - drift, replay window, throttling, the device
-    tables, the signals other code relies on - is django-otp's own. A
+    lookup). Drift, replay window and throttling stay django-otp's own. A
     pre_save receiver seals a new seed before it is first written, whatever
     code path created the device.
 """
@@ -54,26 +58,39 @@ import logging
 import os
 import re
 import secrets as _secrets
+from binascii import Error as BinasciiError
 from binascii import unhexlify
 from functools import lru_cache
 from pathlib import Path
 
 from django.conf import settings
+from django.db import IntegrityError, connections, router, transaction
 
 logger = logging.getLogger("security")
 
-SEALED_PREFIX = "enc1:"
-DIGEST_PREFIX = "$"
+SEED = "seed"
+PEPPER = "pepper"
+
+SEALED_V1 = "enc1:"
+SEALED_V2 = "enc2:"
+SEALED_PREFIXES = (SEALED_V1, SEALED_V2)
+DIGEST_PREFIX = "$"      # legacy digest inside StaticToken.token
+HANDLE_PREFIX = "#2"     # random handle; the digest is in RecoveryCodeDigest
 SEED_KEY_ID = re.compile(r"^[A-Za-z0-9]{1,8}$")
 PEPPER_ID = re.compile(r"^[a-z0-9]$")
-DIGEST_CHARS = 14
+LEGACY_DIGEST_CHARS = 14
 NONCE_BYTES = 12
 RECOVERY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o, 1/l/i
-RECOVERY_CODE_CHARS = 12
+RECOVERY_CODE_CHARS = 20
+MAX_CODE_INPUT = 64
 
 
 class SecretUnavailable(Exception):
-    """A sealed seed whose key is not in the keyring, or that fails to open."""
+    """An authenticator secret that cannot be read or written right now."""
+
+
+class SecretStorageUnavailable(SecretUnavailable):
+    """New secrets cannot be stored safely, so none is stored (R-26)."""
 
 
 class KeyringError(Exception):
@@ -82,15 +99,35 @@ class KeyringError(Exception):
 
 # --- keyrings -------------------------------------------------------------------
 
-def _read_keyring(path, id_pattern):
-    if not path:
-        return ()
+def _setting(kind):
+    return "MFA_SEED_KEYS_FILE" if kind == SEED else "MFA_CODE_PEPPERS_FILE"
+
+
+def _path(kind):
+    value = getattr(settings, _setting(kind), "") or ""
+    if not value:
+        return None
+    file = Path(value)
+    return file if file.is_absolute() else Path(settings.BASE_DIR) / file
+
+
+def configured(kind):
+    return _path(kind) is not None
+
+
+def plaintext_allowed():
+    """Explicit opt-in for local development only; never with DEBUG off."""
+    return bool(settings.DEBUG and getattr(settings, "MFA_ALLOW_PLAINTEXT", False))
+
+
+@lru_cache(maxsize=8)
+def _parse_keyring(path, kind, stamp):
+    """`stamp` (mtime, size, inode) makes a changed file a new cache entry."""
     file = Path(path)
-    if not file.is_absolute():
-        file = Path(settings.BASE_DIR) / file
+    id_pattern = SEED_KEY_ID if kind == SEED else PEPPER_ID
     try:
         lines = file.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise KeyringError(f"cannot read {file.name}: {type(exc).__name__}") from None
     keys = []
     seen = set()
@@ -109,39 +146,110 @@ def _read_keyring(path, id_pattern):
             raise KeyringError(f"{file.name} line {number}: key must be 32 bytes")
         seen.add(key_id)
         keys.append((key_id, raw))
+    if not keys:
+        raise KeyringError(f"{file.name} holds no keys")
     return tuple(keys)
 
 
-@lru_cache(maxsize=8)
-def _cached_keyring(path, kind):
-    return _read_keyring(path, SEED_KEY_ID if kind == "seed" else PEPPER_ID)
+def keyring(kind):
+    """((id, raw), ...) in file order; () when no file is configured. Raises
+    KeyringError when one is configured but unusable."""
+    file = _path(kind)
+    if file is None:
+        return ()
+    try:
+        info = file.stat()
+    except OSError as exc:
+        raise KeyringError(f"cannot read {file.name}: {type(exc).__name__}") from None
+    return _parse_keyring(str(file), kind, (info.st_mtime_ns, info.st_size, info.st_ino))
 
 
 def seed_keys():
-    return _cached_keyring(getattr(settings, "MFA_SEED_KEYS_FILE", "") or "", "seed")
+    return keyring(SEED)
 
 
 def code_peppers():
-    return _cached_keyring(getattr(settings, "MFA_CODE_PEPPERS_FILE", "") or "", "pepper")
+    return keyring(PEPPER)
 
 
 def reset_caches():
-    """For tests and `mfa_secrets` after writing a key file."""
-    _cached_keyring.cache_clear()
+    _parse_keyring.cache_clear()
 
 
-def _safe(callable_):
+def _readable(kind):
+    """{id: raw} for reading. An unusable keyring opens nothing."""
     try:
-        return callable_()
-    except KeyringError:
-        logger.error("MFA keyring unreadable; see `manage.py check`")
-        return ()
+        return dict(keyring(kind))
+    except KeyringError as exc:
+        logger.error("MFA %s keyring unusable (%s): reads fail closed", kind, exc)
+        return {}
+
+
+def fingerprint(raw):
+    """Identifies key bytes without revealing them, so a file holding the
+    right id with the wrong key is noticed."""
+    return hmac.new(raw, b"fh-mfa-key-fingerprint", hashlib.sha256).hexdigest()[:16]
+
+
+# --- the active (write) key ----------------------------------------------------------
+
+def active_key(kind):
+    """The (id, raw) to write with; None only in explicit local plaintext
+    mode. Raises SecretStorageUnavailable in every other case where a secret
+    could not be stored safely."""
+    from .models import MfaKey
+
+    try:
+        keys = keyring(kind)
+    except KeyringError as exc:
+        raise SecretStorageUnavailable(f"{kind} keyring unusable: {exc}") from None
+    if not keys:
+        if plaintext_allowed():
+            return None
+        raise SecretStorageUnavailable(f"{_setting(kind)} is not configured")
+
+    row = MfaKey.objects.filter(kind=kind, state=MfaKey.ACTIVE).first()
+    if row is None:
+        row = _register_first(kind, keys[0])
+    raw = dict(keys).get(row.key_id)
+    if raw is None:
+        raise SecretStorageUnavailable(
+            f"the active {kind} key {row.key_id!r} is not in this process's keyring")
+    if fingerprint(raw) != row.fingerprint:
+        raise SecretStorageUnavailable(
+            f"{kind} key {row.key_id!r} in the keyring is not the registered key of that id")
+    return row.key_id, raw
+
+
+def _register_first(kind, key):
+    """First use on this database: the file's first key becomes active."""
+    from .models import MfaKey
+
+    key_id, raw = key
+    rows = list(MfaKey.objects.filter(kind=kind))
+    if rows:
+        # Another process may have registered it since the caller looked.
+        active = next((row for row in rows if row.state == MfaKey.ACTIVE), None)
+        if active is None:
+            raise SecretStorageUnavailable(f"no {kind} key is active; run `manage.py mfa_secrets activate`")
+        return active
+    try:
+        with transaction.atomic():
+            return MfaKey.objects.create(
+                kind=kind, key_id=key_id, state=MfaKey.ACTIVE, fingerprint=fingerprint(raw))
+    except IntegrityError:  # another process registered it first
+        row = MfaKey.objects.filter(kind=kind, state=MfaKey.ACTIVE).first()
+        if row is None:
+            raise SecretStorageUnavailable(f"no {kind} key is active") from None
+        return row
 
 
 # --- TOTP seeds -------------------------------------------------------------------
 
-def _aad(user_id):
-    return f"fh-totp-v1|{user_id}".encode()
+def _aad(version, user_id, device_id):
+    if version == SEALED_V1:
+        return f"fh-totp-v1|{user_id}".encode()
+    return f"fh-totp-v2|{user_id}|{device_id}".encode()
 
 
 def _b64e(data):
@@ -153,45 +261,49 @@ def _b64d(text):
 
 
 def is_sealed(value):
-    return isinstance(value, str) and value.startswith(SEALED_PREFIX)
+    return isinstance(value, str) and value.startswith(SEALED_PREFIXES)
 
 
-def seal(hex_key, user_id, key=None):
-    """Seal a hex seed under the active key (or `key` = (id, raw))."""
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-    if key is None:
-        keys = seed_keys()
-        if not keys:
-            raise SecretUnavailable("no seed key configured")
-        key = keys[0]
-    key_id, raw = key
-    nonce = os.urandom(NONCE_BYTES)
-    sealed = AESGCM(raw).encrypt(nonce, unhexlify(hex_key.encode()), _aad(user_id))
-    value = f"{SEALED_PREFIX}{key_id}:{_b64e(nonce + sealed)}"
-    if len(value) > 80:
-        raise SecretUnavailable("sealed seed would not fit the key column")
-    return value
+def sealed_version(value):
+    return value[:5] if is_sealed(value) else None
 
 
 def sealed_key_id(value):
-    return value[len(SEALED_PREFIX):].split(":", 1)[0] if is_sealed(value) else None
+    return value[5:].split(":", 1)[0] if is_sealed(value) else None
 
 
-def unseal(value, user_id):
+def seal(hex_key, user_id, device_id, key, version=SEALED_V2):
+    """Seal a hex seed for one account and device under `key` (id, raw)."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not user_id or (version == SEALED_V2 and not device_id):
+        raise SecretStorageUnavailable("a seed is sealed for a saved account and device only")
+    key_id, raw = key
+    nonce = os.urandom(NONCE_BYTES)
+    sealed = AESGCM(raw).encrypt(nonce, unhexlify(hex_key.encode()), _aad(version, user_id, device_id))
+    value = f"{version}{key_id}:{_b64e(nonce + sealed)}"
+    if len(value) > 80:
+        raise SecretStorageUnavailable("sealed seed would not fit the key column")
+    return value
+
+
+def unseal(value, user_id, device_id=None):
     """Raw seed bytes from a sealed or plaintext (hex) value."""
     if not is_sealed(value):
-        return unhexlify(value.encode())
+        try:
+            return unhexlify((value or "").encode())
+        except (BinasciiError, ValueError):
+            raise SecretUnavailable("stored seed has an unknown format") from None
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    key_id, _, payload = value[len(SEALED_PREFIX):].partition(":")
-    raw = dict(_safe(seed_keys)).get(key_id)
+    version, (key_id, _, payload) = sealed_version(value), value[5:].partition(":")
+    raw = _readable(SEED).get(key_id)
     if raw is None:
         raise SecretUnavailable(f"seed key {key_id!r} is not in the keyring")
     try:
         blob = _b64d(payload)
-        return AESGCM(raw).decrypt(blob[:NONCE_BYTES], blob[NONCE_BYTES:], _aad(user_id))
+        return AESGCM(raw).decrypt(blob[:NONCE_BYTES], blob[NONCE_BYTES:], _aad(version, user_id, device_id))
     except (InvalidTag, ValueError):
         raise SecretUnavailable("sealed seed does not open with its key") from None
 
@@ -207,40 +319,109 @@ def new_recovery_code():
     return "-".join(raw[i:i + 4] for i in range(0, RECOVERY_CODE_CHARS, 4))
 
 
-def digest_code(code, pepper):
+def code_digest(code, user_id, device_id, raw):
+    """Full HMAC-SHA-256, bound to the account and its recovery device."""
+    message = f"fh-recovery-v2|{user_id}|{device_id}|{normalize_code(code)}".encode()
+    return hmac.new(raw, message, hashlib.sha256).hexdigest()
+
+
+def legacy_digest(code, pepper):
+    """The pre-RFR-1 stored form; only ever compared against, never written."""
     pepper_id, raw = pepper
     mac = hmac.new(raw, b"fh-recovery-v1|" + normalize_code(code).encode(), hashlib.sha256).digest()
-    return DIGEST_PREFIX + pepper_id + base64.b32encode(mac).decode("ascii").lower()[:DIGEST_CHARS]
+    return DIGEST_PREFIX + pepper_id + base64.b32encode(mac).decode("ascii").lower()[:LEGACY_DIGEST_CHARS]
 
 
-def is_digest(value):
+def is_legacy_digest(value):
     return isinstance(value, str) and value.startswith(DIGEST_PREFIX)
 
 
-def stored_form(code):
-    """What to store for a new code: a digest under the active pepper, or
-    the normalized plaintext when no pepper is configured (users.W010)."""
-    peppers = _safe(code_peppers)
-    return digest_code(code, peppers[0]) if peppers else normalize_code(code)
+def is_handle(value):
+    return isinstance(value, str) and value.startswith(HANDLE_PREFIX)
 
 
-def lookup_forms(code):
-    """Every stored form `code` could have: digests under each configured
-    pepper, plus the legacy plaintext (raw and normalized)."""
+# Key for digests written in explicit local plaintext mode (no pepper file).
+# Not a secret: it only keeps the storage format the same as in production.
+_UNPEPPERED = b"fh-recovery-unpeppered-development"
+
+
+def _new_handle():
+    return HANDLE_PREFIX + base64.b32encode(os.urandom(10)).decode("ascii").lower()[:14]
+
+
+def store_code(device, code, *, token=None):
+    """Store `code` for `device` (a saved StaticDevice) as a digest, or
+    convert the existing plaintext StaticToken `token` in place."""
+    from django_otp.plugins.otp_static.models import StaticToken
+
+    from .models import RecoveryCodeDigest
+
+    pepper = active_key(PEPPER)
+    pepper_id, raw = pepper if pepper is not None else ("", _UNPEPPERED)
+    with transaction.atomic():
+        if token is None:
+            token = StaticToken.objects.create(device=device, token=_new_handle())
+        else:
+            StaticToken.objects.filter(pk=token.pk).update(token=_new_handle())
+        RecoveryCodeDigest.objects.create(
+            token=token, pepper_id=pepper_id, digest=code_digest(code, device.user_id, device.pk, raw))
+    return token
+
+
+def find_code(device, code):
+    """The device's unused StaticToken that `code` belongs to, or None.
+
+    Every stored code of the device is compared, in constant time, whether
+    or not an earlier one matched. Only the code itself matches: a handle or
+    digest typed in as a code does not."""
     normalized = normalize_code(code)
-    forms = {digest_code(normalized, pepper) for pepper in _safe(code_peppers)}
-    if normalized and len(normalized) <= 16:
-        forms.add(normalized)
-    raw = (code or "").strip()
-    if raw and len(raw) <= 16:
-        forms.add(raw)
-    return forms
+    if not normalized or len(normalized) > MAX_CODE_INPUT:
+        return None
+    peppers = _readable(PEPPER)
+    match, unreadable = None, set()
+    for token in device.token_set.select_related("recovery_digest").order_by("pk"):
+        digest = getattr(token, "recovery_digest", None)
+        if digest is not None:
+            raw = peppers.get(digest.pepper_id) if digest.pepper_id else _UNPEPPERED
+            if raw is None:
+                unreadable.add(digest.pepper_id)
+                continue
+            expected, stored = code_digest(normalized, device.user_id, device.pk, raw), digest.digest
+        elif is_handle(token.token):
+            continue  # a handle without its digest matches nothing
+        elif is_legacy_digest(token.token):
+            pepper_id = token.token[1:2]
+            if pepper_id not in peppers:
+                unreadable.add(pepper_id)
+                continue
+            expected, stored = legacy_digest(normalized, (pepper_id, peppers[pepper_id])), token.token
+        else:
+            expected, stored = normalized, normalize_code(token.token)
+        if hmac.compare_digest(expected.encode(), stored.encode()):
+            match = token
+    if match is None and unreadable:
+        _emit_unreadable(device, ",".join(sorted(unreadable)))
+    return match
+
+
+def has_legacy_codes(user):
+    """Whether any unused code of `user` is in a pre-RFR-1 format."""
+    from django_otp.plugins.otp_static.models import StaticToken
+
+    return StaticToken.objects.filter(device__user=user, recovery_digest__isnull=True).exists()
 
 
 # --- django-otp integration ------------------------------------------------------
 
+def _emit_unreadable(device, key_ids):
+    from core.security_events import FAILED, emit
+
+    # "kid": field names containing "key" are dropped by emit().
+    emit("mfa.secret_unreadable", FAILED, actor=None, device_id=device.pk, kid=key_ids)
+
+
 def _bin_key(self):
-    return unseal(self.key, self.user_id)
+    return unseal(self.key, self.user_id, self.pk)
 
 
 def _make_totp_verify(original):
@@ -248,42 +429,56 @@ def _make_totp_verify(original):
         try:
             return original(self, token)
         except SecretUnavailable:
-            from core.security_events import FAILED, emit
-
-            # "kid": field names containing "key" are dropped by emit().
-            emit("mfa.secret_unreadable", FAILED, actor=None, device_id=self.pk,
-                 kid=sealed_key_id(self.key) or "")
+            _emit_unreadable(self, sealed_key_id(self.key) or "")
             return False
     verify_token.__wrapped__ = original
     return verify_token
 
 
 def _static_verify_token(self, token):
-    """django-otp's StaticDevice.verify_token, with the match found among the
-    code's possible stored forms (digest or legacy plaintext)."""
+    """django-otp's StaticDevice.verify_token, with the match found by
+    find_code(). The DELETE's row count decides, so a code is accepted once
+    even if two callers reach it without the device lock."""
     verify_allowed, _ = self.verify_is_allowed()
-    match = None
+    accepted = False
     if verify_allowed:
-        forms = lookup_forms(token)
-        match = self.token_set.filter(token__in=forms).first() if forms else None
+        match = find_code(self, token)
         if match is not None:
-            match.delete()
+            accepted = match.delete()[1].get("otp_static.StaticToken", 0) == 1
+        if accepted:
             self.throttle_reset(commit=False)
             self.set_last_used_timestamp(commit=False)
             self.save()
         else:
             self.throttle_increment()
-    return match is not None
+    return accepted
 
 
-def seal_on_save(sender, instance, raw=False, **kwargs):
-    """pre_save for TOTPDevice: seal a plaintext seed before it is written,
-    when a key is configured."""
-    if raw or is_sealed(instance.key) or not instance.user_id:
+def _allocate_pk(model, using):
+    """The next primary key from the table's own sequence. A sealed seed is
+    bound to its device row, so the key must exist before the INSERT."""
+    connection = connections[using]
+    if connection.vendor != "postgresql":
+        raise SecretStorageUnavailable("sealing a new device needs PostgreSQL")
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT nextval(pg_get_serial_sequence(%s, %s))",
+                       [connection.ops.quote_name(model._meta.db_table), model._meta.pk.column])
+        return cursor.fetchone()[0]
+
+
+def seal_on_save(sender, instance, raw=False, using=None, update_fields=None, **kwargs):
+    """pre_save for TOTPDevice: a plaintext seed is sealed before it is
+    written, or the save is refused (SecretStorageUnavailable)."""
+    if raw or not instance.user_id or is_sealed(instance.key):
         return
-    if not _safe(seed_keys):
+    if update_fields is not None and "key" not in update_fields:
         return
-    instance.key = seal(instance.key, instance.user_id)
+    key = active_key(SEED)
+    if key is None:
+        return
+    if instance.pk is None:
+        instance.pk = _allocate_pk(sender, using or router.db_for_write(sender, instance=instance))
+    instance.key = seal(instance.key, instance.user_id, instance.pk, key)
 
 
 _installed = False
@@ -304,3 +499,88 @@ def install():
     StaticDevice.verify_token = _static_verify_token
     pre_save.connect(seal_on_save, sender=TOTPDevice, dispatch_uid="fh_seal_totp_seed")
     _installed = True
+
+
+# --- inventory (status, preflight) --------------------------------------------------
+
+def inventory(open_seeds=False):
+    """What the stored secrets need: counts per format and key id, and the
+    problems found. Ids and counts only, never a value.
+
+    Returns {"seeds": {...}, "codes": {...}, "problems": [...], "warnings": [...]}.
+    """
+    from collections import Counter
+
+    from django_otp.plugins.otp_static.models import StaticToken
+    from django_otp.plugins.otp_totp.models import TOTPDevice
+
+    from .models import MfaKey
+
+    problems, warnings, rings = [], [], {}
+    for kind in (SEED, PEPPER):
+        try:
+            rings[kind] = dict(keyring(kind))
+        except KeyringError as exc:
+            rings[kind] = {}
+            problems.append(f"{_setting(kind)}: {exc}")
+        else:
+            if not rings[kind] and not plaintext_allowed():
+                problems.append(f"{_setting(kind)} is not configured")
+
+    seeds, used = Counter(), {SEED: Counter(), PEPPER: Counter()}
+    for pk, user_id, value in TOTPDevice.objects.values_list("pk", "user_id", "key").iterator():
+        if not is_sealed(value):
+            seeds["plaintext"] += 1
+            continue
+        key_id = sealed_key_id(value)
+        used[SEED][key_id] += 1
+        seeds[f"{sealed_version(value)[:-1]}:{key_id}"] += 1
+        if open_seeds and key_id in rings[SEED]:
+            try:
+                unseal(value, user_id, pk)
+            except SecretUnavailable:
+                seeds[f"unreadable:{key_id}"] += 1
+    codes = Counter()
+    for value, pepper_id in StaticToken.objects.values_list("token", "recovery_digest__pepper_id").iterator():
+        if pepper_id is not None:
+            codes[f"v2:{pepper_id or 'unpeppered'}"] += 1
+            if pepper_id:
+                used[PEPPER][pepper_id] += 1
+        elif is_legacy_digest(value):
+            codes[f"legacy:{value[1:2]}"] += 1
+            used[PEPPER][value[1:2]] += 1
+        else:
+            codes["orphan" if is_handle(value) else "plaintext"] += 1
+
+    registry = {(k.kind, k.key_id): k for k in MfaKey.objects.all()}
+    for kind, ring in rings.items():
+        for key_id, count in sorted(used[kind].items()):
+            if key_id not in ring:
+                problems.append(f"{kind} key {key_id!r} is needed by {count} record(s) but is not in the keyring")
+            row = registry.get((kind, key_id))
+            if row is not None and row.state == MfaKey.RETIRED:
+                problems.append(f"{kind} key {key_id!r} is retired but {count} record(s) still use it")
+        for (row_kind, key_id), row in sorted(registry.items()):
+            if row_kind != kind:
+                continue
+            if key_id in ring and fingerprint(ring[key_id]) != row.fingerprint:
+                problems.append(f"{kind} key {key_id!r} in the keyring is not the registered key of that id")
+            if row.state == MfaKey.ACTIVE and key_id not in ring and ring:
+                problems.append(f"the active {kind} key {key_id!r} is not in the keyring")
+    unreadable = sum(n for state, n in seeds.items() if state.startswith("unreadable:"))
+    if unreadable:
+        problems.append(f"{unreadable} sealed seed(s) do not open with their key")
+    if seeds["plaintext"]:
+        warnings.append(f"{seeds['plaintext']} TOTP seed(s) are stored in plaintext: run migrate --apply")
+    old = sum(n for state, n in seeds.items() if state.startswith("enc1:"))
+    if old:
+        warnings.append(f"{old} TOTP seed(s) are bound to the account only (enc1): run migrate --apply")
+    if codes["plaintext"]:
+        warnings.append(f"{codes['plaintext']} recovery code(s) are stored in plaintext: run migrate --apply")
+    legacy = sum(n for state, n in codes.items() if state.startswith("legacy:"))
+    if legacy:
+        warnings.append(f"{legacy} recovery code(s) use the older digest until used or regenerated")
+    if codes["v2:unpeppered"]:
+        warnings.append(f"{codes['v2:unpeppered']} recovery code(s) were stored without a pepper")
+    return {"seeds": dict(+seeds), "codes": dict(+codes), "used": {k: dict(v) for k, v in used.items()},
+            "problems": problems, "warnings": warnings}

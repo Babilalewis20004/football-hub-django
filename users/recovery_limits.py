@@ -36,6 +36,7 @@ OTP_VERIFY = "otp_verify"
 ENROLL_CODE = "enroll_code"
 ENROLL_MAIL = "enroll_mail"
 ADDRESS_VERIFY = "address_verify"
+REGISTER_SOURCE = "register_source"
 
 
 def now():
@@ -128,6 +129,7 @@ def prune(older_than=None):
     longest = max(
         getattr(settings, "PASSWORD_RESET_WINDOW_MINUTES", 15),
         getattr(settings, "MFA_ATTEMPT_WINDOW_MINUTES", 15),
+        getattr(settings, "REGISTER_WINDOW_MINUTES", 60),
     )
     floor = max(timedelta(days=1), timedelta(minutes=longest) + timedelta(hours=1))
     cutoff = now() - max(older_than or floor, floor)

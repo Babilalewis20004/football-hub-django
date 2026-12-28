@@ -197,6 +197,8 @@ erDiagram
     }
 ```
 
+Not drawn: the account-security tables. `MfaKey` stands alone; `RecoveryCodeDigest` is one-to-one with `otp_static.StaticToken`; `AccountSecurityEvent` has nullable links to `CustomUser` (see [relationships.md](relationships.md)).
+
 ## Supporting third-party tables (not application-defined, but part of the live schema)
 
 These are created by installed apps and are used by the application, but their models live outside this codebase:

@@ -35,8 +35,9 @@ from pydantic_ai.messages import (
     TextPartDelta,
 )
 from pydantic_ai.run import AgentRunResultEvent
+from pydantic_ai.usage import RunUsage
 
-from . import guardrails, ledger
+from . import billing, guardrails, ledger
 from .agent import TOOL_LABELS, AssistantDeps, agent, cited_sources, get_model, model_settings, usage_limits
 from .memory import History, build_history, estimate_tokens
 from .models import Conversation, Message, UsageEvent
@@ -112,6 +113,7 @@ def _save_reply(turn: Turn, *, estimated: bool = False, **fields) -> None:
         'model': fields.get('model') or settings.ASSISTANT_MODEL,
     }
     with transaction.atomic():
+        ledger.lock()  # before any row lock: see assistant.ledger
         Message.objects.filter(pk=turn.assistant_message_id).update(**fields)
         if turn.reservation_id is not None:
             ledger.settle(
@@ -138,18 +140,52 @@ def _turn_rates():
         return None
 
 
-def _estimate(turn: Turn, partial: str, requests: int, rates) -> tuple[int, int, object]:
-    """Usage for a turn whose provider never reported it (stopped, or
-    failed mid-stream). Every model request resends the whole context, so
-    the input estimate is multiplied by the requests seen."""
-    output_estimate = estimate_tokens(partial)
-    input_estimate = (
-        turn.history.token_estimate + estimate_tokens(turn.prompt) + SYSTEM_PROMPT_TOKEN_ESTIMATE
-    ) * max(1, requests)
-    cost = guardrails.turn_cost(input_estimate, output_estimate)
+def _price(input_tokens: int, output_tokens: int, rates):
+    cost = guardrails.turn_cost(input_tokens, output_tokens)
     if not cost and rates is not None:
-        cost = rates.cost(input_estimate, output_estimate)
-    return input_estimate, output_estimate, cost
+        cost = rates.cost(input_tokens, output_tokens)
+    return cost
+
+
+def _request_estimate(turn: Turn, done: RunUsage) -> int:
+    """Input tokens of one more request: the turn's context, or everything
+    the finished requests sent and received if that is more (each request
+    resends what came before)."""
+    context = turn.history.token_estimate + estimate_tokens(turn.prompt) + SYSTEM_PROMPT_TOKEN_ESTIMATE
+    return max(context, (done.input_tokens or 0) + (done.output_tokens or 0))
+
+
+def _failed_attempts(turn: Turn, done: RunUsage, attempts: int) -> tuple[int, int]:
+    """Conservative (input, output) for failed requests that may have been
+    billed: full context in, a full-length reply out, for each."""
+    return attempts * _request_estimate(turn, done), attempts * settings.ASSISTANT_MAX_OUTPUT_TOKENS
+
+
+def _unfinished_usage(turn: Turn, done: RunUsage, partial: str, rates, *, failure=None, failures=(),
+                      in_flight=True):
+    """Usage of a turn that did not finish: (input, output, cost, estimated).
+
+    ``done`` is what the provider reported for the requests that finished.
+    To it is added an estimate for what it did not report: the request that
+    was streaming ``partial`` when the reader stopped it, or failed requests
+    that may have been billed (assistant.billing). Zero only when nothing
+    was billed, or nothing was sent."""
+    extra_in = extra_out = 0
+    if failure is None:
+        if in_flight:
+            extra_in, extra_out = _request_estimate(turn, done), estimate_tokens(partial)
+    else:
+        # `failures` lists what each model of a fallback pair raised; the
+        # final exception repeats them, so only one of the two is counted.
+        attempts = billing.possibly_billed(failures or [failure])
+        if partial:
+            attempts = max(1, attempts)
+        extra_in, extra_out = _failed_attempts(turn, done, attempts)
+        if partial:
+            extra_out = max(extra_out, estimate_tokens(partial))
+    input_tokens = (done.input_tokens or 0) + extra_in
+    output_tokens = (done.output_tokens or 0) + extra_out
+    return input_tokens, output_tokens, _price(input_tokens, output_tokens, rates), bool(extra_in or extra_out)
 
 
 def _maybe_queue_summary(turn: Turn) -> None:
@@ -175,7 +211,12 @@ async def stream_turn(turn: Turn):
     )
     streamed: list[str] = []
     persisted = False
-    requests_seen = 1  # one model request, plus one per tool round-trip
+    run_usage = RunUsage()  # filled in as each model response completes
+    failures: list[Exception] = []  # primary-model errors behind a fallback
+    unreported: list[str] = []  # text of the response now streaming
+    responses_done = 0
+    failure = None
+    started_model = False
     rates = await sync_to_async(_turn_rates)()
 
     try:
@@ -184,22 +225,28 @@ async def stream_turn(turn: Turn):
         result = None
         status, error = Message.STATUS_COMPLETE, None
         try:
+            model = get_model(failures)
+            started_model = True
             async with agent.run_stream_events(
                 guardrails.redact_pii(turn.prompt),
                 message_history=turn.history.messages,
                 deps=deps,
-                model=get_model(),
+                model=model,
                 model_settings=model_settings(),
                 usage_limits=usage_limits(),
+                usage=run_usage,
+                timeout=settings.ASSISTANT_TURN_TIMEOUT_SECONDS,
             ) as events:
                 async for event in events:
                     text = None
+                    if run_usage.requests != responses_done:
+                        responses_done = run_usage.requests
+                        unreported.clear()
                     if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
                         text = event.part.content
                     elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
                         text = event.delta.content_delta
                     elif isinstance(event, FunctionToolCallEvent):
-                        requests_seen += 1
                         name = event.part.tool_name
                         yield sse('tool', {'name': name, 'label': TOOL_LABELS.get(name, 'Working…')})
                     elif isinstance(event, AgentRunResultEvent):
@@ -207,14 +254,17 @@ async def stream_turn(turn: Turn):
 
                     if text:
                         streamed.append(text)
+                        unreported.append(text)
                         # Whole text so far: a canary split across deltas is still caught.
                         if deps.canary in ''.join(streamed):
                             status = Message.STATUS_BLOCKED
                             break
                         yield sse('delta', {'text': text})
         except UsageLimitExceeded:
+            # Raised between requests: every response so far is in run_usage.
             status, error = Message.STATUS_ERROR, ('turn_limit', 'That question needed too much work. Try a narrower question.')
-        except Exception:
+        except Exception as exc:
+            failure = exc
             logger.exception('Assistant turn failed (conversation=%s)', turn.conversation_id)
             status, error = Message.STATUS_ERROR, ('unavailable', 'The assistant could not answer just now. Please try again.')
 
@@ -225,11 +275,19 @@ async def stream_turn(turn: Turn):
         responses = [m for m in result.new_messages() if isinstance(m, ModelResponse)] if result else []
         cost = guardrails.turn_cost(input_tokens, output_tokens, responses, rates)
         estimated = False
-        if usage is None and (streamed or requests_seen > 1):
-            # Failed or blocked after the provider had started answering:
-            # it bills for that, so charge an estimate rather than nothing.
-            input_tokens, output_tokens, cost = _estimate(turn, ''.join(streamed), requests_seen, rates)
-            estimated = True
+        if usage is None:
+            # Failed, over the turn limit, or blocked mid-reply.
+            input_tokens, output_tokens, cost, estimated = _unfinished_usage(
+                turn, run_usage, ''.join(unreported), rates, failure=failure, failures=failures,
+                in_flight=status == Message.STATUS_BLOCKED,
+            )
+        elif failures:
+            # The fallback model answered, but the primary may have been
+            # billed for the attempts that failed.
+            extra_in, extra_out = _failed_attempts(turn, RunUsage(), billing.possibly_billed(failures))
+            if extra_in or extra_out:
+                input_tokens, output_tokens = input_tokens + extra_in, output_tokens + extra_out
+                cost, estimated = cost + _price(extra_in, extra_out, rates), True
         model_name = (responses[-1].model_name if responses and responses[-1].model_name else settings.ASSISTANT_MODEL)
 
         if deps.handoff:
@@ -274,6 +332,7 @@ async def stream_turn(turn: Turn):
             cost_usd=cost,
             model=model_name,
             latency_ms=latency_ms,
+            estimated=estimated,
         )
         persisted = True
         await sync_to_async(Conversation.objects.filter(pk=turn.conversation_id).update)(updated_at=timezone.now())
@@ -290,7 +349,9 @@ async def stream_turn(turn: Turn):
         # estimate: exact usage is only known when a run finishes.
         if not persisted:
             partial = ''.join(streamed)
-            input_estimate, output_estimate, cost_estimate = _estimate(turn, partial, requests_seen, rates)
+            input_estimate, output_estimate, cost_estimate, estimated = _unfinished_usage(
+                turn, run_usage, ''.join(unreported), rates, in_flight=started_model,
+            )
             await asyncio.shield(sync_to_async(_save_reply)(
                 turn,
                 status=Message.STATUS_CANCELLED,
@@ -300,7 +361,7 @@ async def stream_turn(turn: Turn):
                 output_tokens=output_estimate,
                 cost_usd=cost_estimate,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                estimated=True,
+                estimated=estimated,
             ))
         raise
     finally:

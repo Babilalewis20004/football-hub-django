@@ -205,6 +205,9 @@ services:
   # the queue and the cache, not the Channels layer.
   worker:
     <<: *app-hardening
+    # On stop, RQ finishes the running job first (one provider request takes
+    # at most ASSISTANT_REQUEST_TIMEOUT_SECONDS).
+    stop_grace_period: 75s
     build:
       context: .
     # JSON-serialized jobs, run only through core.jobs.AllowlistedJob (an
@@ -212,8 +215,11 @@ services:
     # so retries and delayed jobs actually run (consolidated brief D). The
     # legacy pickle queue `default` has no worker: drain it with
     # `manage.py migrate_legacy_jobs` (docs, MIGRATION-AND-ROLLBACK-GUIDE).
+    # --worker-ttl 90: the worker waits for a job in 75 s blocking reads with
+    # an 85 s socket timeout. RQ derives both from it; its default of 420 s
+    # left a worker hanging for minutes on a dead Redis connection (R2-3).
     command: >-
-      python manage.py rqworker --with-scheduler
+      python manage.py rqworker --with-scheduler --worker-ttl 90
       --job-class core.jobs.AllowlistedJob
       --serializer rq.serializers.JSONSerializer
       fh_jobs

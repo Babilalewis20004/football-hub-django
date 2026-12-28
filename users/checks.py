@@ -104,32 +104,36 @@ def smtp_credentials_encrypted(app_configs, **kwargs):
 
 @register()
 def mfa_secret_keyrings(app_configs, **kwargs):
-    """RG-D (brief K): authenticator seeds sealed and recovery codes hashed
-    at rest need MFA_SEED_KEYS_FILE and MFA_CODE_PEPPERS_FILE. Without them
-    new secrets are stored as before (plaintext) - a warning, not an error,
-    so an existing deployment keeps starting until the keys are provisioned.
-    A configured key file that cannot be parsed is an error: sealed rows
-    would become unreadable."""
+    """Authenticator secrets need MFA_SEED_KEYS_FILE and MFA_CODE_PEPPERS_FILE
+    (R-26). Without them nothing can be stored, so it is an error, except in
+    explicit local plaintext mode (a warning). A configured file that cannot
+    be used is always an error. Whether the *stored records* match the keys
+    needs the database: `manage.py mfa_secrets preflight`."""
     from . import mfa_secrets
 
     problems = []
-    configured = {
-        "MFA_SEED_KEYS_FILE": mfa_secrets.seed_keys,
-        "MFA_CODE_PEPPERS_FILE": mfa_secrets.code_peppers,
-    }
-    for name, loader in configured.items():
-        if not getattr(settings, name, ""):
-            problems.append(Warning(
-                f"{name} is not set: authenticator secrets are stored without "
-                f"{'encryption' if 'SEED' in name else 'hashing'} (RG-D).",
-                hint="Provision the key files (docker-compose.secrets.yml), then run "
-                     "`manage.py mfa_secrets migrate --apply`.",
-                id="users.W010",
-            ))
-            continue
+    if getattr(settings, "MFA_ALLOW_PLAINTEXT", False) and not settings.DEBUG:
+        problems.append(Error(
+            "MFA_ALLOW_PLAINTEXT is set with DEBUG off. It is for local development only and is ignored.",
+            hint="Remove it and provision the key files (docker-compose.secrets.yml).", id="users.E013",
+        ))
+    for kind, name in ((mfa_secrets.SEED, "MFA_SEED_KEYS_FILE"), (mfa_secrets.PEPPER, "MFA_CODE_PEPPERS_FILE")):
         try:
-            if not loader():
-                problems.append(Error(f"{name} names a file with no keys.", id="users.E011"))
+            if mfa_secrets.keyring(kind):
+                continue
         except mfa_secrets.KeyringError as exc:
             problems.append(Error(f"{name}: {exc}", id="users.E011"))
+            continue
+        if mfa_secrets.plaintext_allowed():
+            problems.append(Warning(
+                f"{name} is not set: authenticator secrets are stored unprotected (local development mode).",
+                id="users.W010",
+            ))
+        else:
+            problems.append(Error(
+                f"{name} is not set, so no authenticator or recovery code can be stored.",
+                hint="Provision the key files (docker-compose.secrets.yml). For local development only, "
+                     "MFA_ALLOW_PLAINTEXT=True with DEBUG=True.",
+                id="users.E012",
+            ))
     return problems

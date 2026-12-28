@@ -29,7 +29,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django_otp import DEVICE_ID_SESSION_KEY
 from django_otp.oath import totp as raw_totp
-from django_otp.plugins.otp_static.models import StaticToken
+from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from . import grants, recovery_limits
@@ -336,7 +336,7 @@ class PasswordResetConfirmTests(TestCase):
         for response in (first, self.client.get(reverse("password_reset")),
                          self.client.get(reverse("password_reset_done")),
                          self.client.get(reverse("password_reset_complete"))):
-            self.assertEqual(response["Referrer-Policy"], "no-referrer")
+            self.assertEqual(response["Referrer-Policy"], "strict-origin")
             self.assertIn("no-store", response["Cache-Control"])
 
     def test_a_password_change_invalidates_an_outstanding_link(self):
@@ -480,14 +480,14 @@ class RecoveryAddressTests(TestCase):
         scanner = Client().get(path)
         self.assertRedirects(scanner, reverse("recovery_address_confirm"), fetch_redirect_response=False)
         self.assertNotIn(token, scanner["Location"])
-        self.assertEqual(scanner["Referrer-Policy"], "no-referrer")
+        self.assertEqual(scanner["Referrer-Policy"], "strict-origin")
         follow = Client().get(path, follow=True)
         self.assertNotIn(token, follow.redirect_chain[-1][0])  # login redirect: ?next= is the clean URL
         response = client.get(path)
         self.assertNotIn(token, response["Location"])
         page = client.get(reverse("recovery_address_confirm"))
         self.assertIn("no-store", page["Cache-Control"])
-        self.assertEqual(page["Referrer-Policy"], "no-referrer")
+        self.assertEqual(page["Referrer-Policy"], "strict-origin")
         self.assertFalse(RecoveryAddress.objects.exists())
 
     def test_mfa_verified_session_may_nominate_a_new_address_usable_at_once(self):
@@ -643,7 +643,7 @@ class RecoveryAddressApprovalTests(TestCase):
         client.get(path)
         page = client.get(reverse("recovery_address_approve"))
         self.assertContains(page, "next@example.test")
-        self.assertEqual(page["Referrer-Policy"], "no-referrer")
+        self.assertEqual(page["Referrer-Policy"], "strict-origin")
         self.assertFalse(AccountSecurityGrant.objects.filter(purpose="verify_email").exists())
 
     def test_approval_is_bound_to_the_account(self):
@@ -1057,10 +1057,17 @@ class FactorLifecycleTests(TestCase):
         self.assertNotEqual(other.get(reverse("profile")).status_code, 200)
 
     def test_replacement_by_recovery_code(self):
-        (recovery,) = list(self.codes())[:1]
+        # A code as shown to the user. This test used to send the value stored
+        # in the database, which was accepted as a code (RFR-1, ND-1).
+        recovery = generate_recovery_codes(self.reader)[0]
+        stored = sorted(self.codes())[0]
+        self.client.post(reverse("two_factor_replace"), {"password": self.pw, "code": stored})
+        self.assertFalse(AccountSecurityGrant.objects.filter(replaces_factor=True).exists())
+        StaticDevice.objects.filter(user=self.reader).update(throttling_failure_count=0)
+        TOTPDevice.objects.filter(user=self.reader).update(throttling_failure_count=0)
         self.client.post(reverse("two_factor_replace"), {"password": self.pw, "code": recovery})
         self.assertTrue(AccountSecurityGrant.objects.filter(replaces_factor=True).exists())
-        self.assertNotIn(recovery, self.codes())
+        self.assertEqual(len(self.codes()), 9)
 
     def test_regeneration_invalidates_the_old_batch(self):
         old = self.codes()

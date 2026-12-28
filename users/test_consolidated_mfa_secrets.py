@@ -17,6 +17,7 @@ from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from . import mfa_secrets as ms
+from .models import RecoveryCodeDigest
 from .twofactor import generate_recovery_codes, verify_user_code
 
 User = get_user_model()
@@ -60,7 +61,7 @@ class SealedSeedTests(KeyringMixin, TestCase):
     def test_new_seed_is_sealed_and_still_verifies(self):
         device = TOTPDevice.objects.create(user=self.user, name="app", confirmed=True)
         stored = TOTPDevice.objects.values_list("key", flat=True).get(pk=device.pk)
-        self.assertTrue(stored.startswith("enc1:k1:"))
+        self.assertTrue(stored.startswith("enc2:k1:"))
         self.assertLessEqual(len(stored), 80)
         device.refresh_from_db()
         self.assertEqual(len(device.bin_key), 20)
@@ -86,13 +87,13 @@ class SealedSeedTests(KeyringMixin, TestCase):
 
     def test_legacy_plaintext_seed_still_verifies_and_migrates(self):
         device = TOTPDevice.objects.create(user=self.user, name="app", confirmed=True)
-        plain = ms.unseal(device.key, self.user.pk).hex()
+        plain = ms.unseal(device.key, self.user.pk, device.pk).hex()
         TOTPDevice.objects.filter(pk=device.pk).update(key=plain)
         device.refresh_from_db()
         self.assertTrue(device.verify_token(_code(device)))
         # A successful verification saves the device, and the pre_save hook
         # seals a legacy seed on the way (lazy migration).
-        self.assertTrue(TOTPDevice.objects.get(pk=device.pk).key.startswith("enc1:k1:"))
+        self.assertTrue(TOTPDevice.objects.get(pk=device.pk).key.startswith("enc2:k1:"))
 
         # The migrate command covers devices nobody signs in with.
         TOTPDevice.objects.filter(pk=device.pk).update(key=plain)
@@ -102,7 +103,7 @@ class SealedSeedTests(KeyringMixin, TestCase):
         self.assertEqual(TOTPDevice.objects.get(pk=device.pk).key, plain)  # report only
         call_command("mfa_secrets", "migrate", "--seeds", "--apply", stdout=StringIO())
         device.refresh_from_db()
-        self.assertTrue(device.key.startswith("enc1:k1:"))
+        self.assertTrue(device.key.startswith("enc2:k1:"))
         self.assertEqual(device.bin_key.hex(), plain)
 
     def test_rotation_and_rollback(self):
@@ -110,9 +111,11 @@ class SealedSeedTests(KeyringMixin, TestCase):
         seed = device.bin_key
         old = open(self.seed_file, encoding="ascii").read()
         self.write(self.seed_file, _line("k2") + old)
+        call_command("mfa_secrets", "activate", "--kind", "seed", "--id", "k2", "--all-processes-restarted",
+                     stdout=StringIO())
         call_command("mfa_secrets", "rotate", "--apply", stdout=StringIO())
         device.refresh_from_db()
-        self.assertTrue(device.key.startswith("enc1:k2:"))
+        self.assertTrue(device.key.startswith("enc2:k2:"))
         self.write(self.seed_file, open(self.seed_file, encoding="ascii").readline())  # drop k1
         self.assertEqual(device.bin_key, seed)
 
@@ -141,7 +144,9 @@ class HashedRecoveryCodeTests(KeyringMixin, TestCase):
     def test_codes_are_stored_as_digests_and_verify_once(self):
         codes = generate_recovery_codes(self.user)
         stored = set(StaticToken.objects.values_list("token", flat=True))
-        self.assertTrue(all(t.startswith("$a") and len(t) == 16 for t in stored))
+        self.assertTrue(all(ms.is_handle(t) and len(t) == 16 for t in stored))
+        digests = RecoveryCodeDigest.objects.filter(token__device__user=self.user)
+        self.assertEqual({(d.pepper_id, len(d.digest)) for d in digests}, {("a", 64)})
         self.assertFalse(stored & {ms.normalize_code(c) for c in codes})
 
         device, _ = verify_user_code(self.user, codes[0].upper().replace("-", " "))
@@ -149,15 +154,15 @@ class HashedRecoveryCodeTests(KeyringMixin, TestCase):
         device, _ = verify_user_code(self.user, codes[0])
         self.assertIsNone(device)
 
-    def test_new_codes_have_twelve_characters(self):
+    def test_new_codes_have_twenty_characters(self):
         code = generate_recovery_codes(self.user)[0]
-        self.assertEqual(len(ms.normalize_code(code)), 12)
+        self.assertEqual(len(ms.normalize_code(code)), 20)
 
     def test_legacy_plaintext_codes_verify_and_migrate(self):
         static = StaticDevice.objects.create(user=self.user, name="recovery", confirmed=True)
         StaticToken.objects.create(device=static, token="legacy23")
         call_command("mfa_secrets", "migrate", "--codes", "--apply", stdout=StringIO())
-        self.assertTrue(StaticToken.objects.get(device=static).token.startswith("$a"))
+        self.assertTrue(ms.is_handle(StaticToken.objects.get(device=static).token))
         self.assertTrue(static.verify_token("legacy23"))
 
     def test_old_pepper_keeps_codes_valid_after_a_new_one_is_added(self):
@@ -173,13 +178,26 @@ class NoKeyringTests(TestCase):
         ms.reset_caches()
         self.addCleanup(ms.reset_caches)
 
-    @override_settings(MFA_SEED_KEYS_FILE="", MFA_CODE_PEPPERS_FILE="")
-    def test_without_keys_storage_is_unchanged_and_check_warns(self):
+    @override_settings(MFA_SEED_KEYS_FILE="", MFA_CODE_PEPPERS_FILE="", DEBUG=True, MFA_ALLOW_PLAINTEXT=True)
+    def test_explicit_development_mode_stores_plaintext_and_warns(self):
         user = User.objects.create_user("plain-user", password="Synthetic-Pass-1!")
         device = TOTPDevice.objects.create(user=user, name="app", confirmed=True)
-        self.assertFalse(device.key.startswith("enc1:"))
+        self.assertFalse(ms.is_sealed(device.key))
         ids = [m.id for m in run_checks()]
         self.assertIn("users.W010", ids)
+        self.assertNotIn("users.E012", ids)
+
+    @override_settings(MFA_SEED_KEYS_FILE="", MFA_CODE_PEPPERS_FILE="")
+    def test_without_keys_nothing_is_stored_and_check_fails(self):
+        user = User.objects.create_user("plain-user", password="Synthetic-Pass-1!")
+        for overrides in ({"DEBUG": False, "MFA_ALLOW_PLAINTEXT": False},
+                          {"DEBUG": True, "MFA_ALLOW_PLAINTEXT": False},
+                          {"DEBUG": False, "MFA_ALLOW_PLAINTEXT": True}):
+            with self.subTest(**overrides), override_settings(**overrides):
+                with self.assertRaises(ms.SecretStorageUnavailable):
+                    TOTPDevice.objects.create(user=user, name="app", confirmed=True)
+                self.assertIn("users.E012", [m.id for m in run_checks()])
+        self.assertFalse(TOTPDevice.objects.exists())
 
     def test_malformed_keyring_is_an_error(self):
         directory = tempfile.mkdtemp()

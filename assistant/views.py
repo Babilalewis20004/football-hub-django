@@ -15,7 +15,7 @@ from django.http import Http404, HttpResponse, JsonResponse, StreamingHttpRespon
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
 
-from chat.services import create_handoff, open_handoff
+from chat.services import HandoffLimitReached, create_handoff, open_handoff
 from core.security_events import DENIED, SUCCESS, emit
 
 from . import guardrails
@@ -188,18 +188,20 @@ async def request_handoff(request, user, conversation_id):
         return JsonResponse(_handoff_json(existing), status=200)
 
     # Each handoff pings every support agent: it shares the question
-    # limits, and has its own daily cap (database-counted, so it does not
-    # fail open with the cache).
+    # limits, and has its own daily cap, counted in the database under a
+    # per-account lock (chat.services.create_handoff).
     await sync_to_async(guardrails.enforce_rate_limit)(user.id)
-    if await sync_to_async(guardrails.handoffs_today)(user.id) >= settings.ASSISTANT_HANDOFFS_PER_DAY:
+    try:
+        session, created = await sync_to_async(create_handoff)(
+            conversation, reason=reason, daily_limit=settings.ASSISTANT_HANDOFFS_PER_DAY)
+    except HandoffLimitReached as exc:
         await sync_to_async(emit)('assistant.handoff_refused', DENIED, user_id=user.id)
         raise GuardrailError(
             'handoff_limit',
             "You have reached today's limit for contacting the team from the assistant. Try again tomorrow.",
             429,
             retry_after=guardrails.seconds_to_midnight(),
-        )
-    session, created = await sync_to_async(create_handoff)(conversation, reason=reason)
+        ) from exc
     if created:
         await sync_to_async(emit)('assistant.handoff', SUCCESS, user_id=user.id, chat_id=session.id)
     return JsonResponse(_handoff_json(session), status=201 if created else 200)

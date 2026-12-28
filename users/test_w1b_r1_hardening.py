@@ -210,7 +210,7 @@ class LinkExchangeTests(TestCase):
                 self.assertNotIn(t, location)
                 if clean:
                     self.assertEqual(location, reverse(clean))
-                self.assertEqual(response["Referrer-Policy"], "no-referrer")
+                self.assertEqual(response["Referrer-Policy"], "strict-origin")
                 self.assertEqual(response["Cache-Control"], NO_STORE)
 
     def test_signed_out(self):
@@ -238,4 +238,4 @@ class LinkExchangeTests(TestCase):
             with self.subTest(page=name):
                 response = client.get(reverse(name))
                 self.assertEqual(response["Cache-Control"], NO_STORE, name)
-                self.assertEqual(response["Referrer-Policy"], "no-referrer", name)
+                self.assertEqual(response["Referrer-Policy"], "strict-origin", name)

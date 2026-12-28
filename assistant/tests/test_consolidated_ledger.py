@@ -166,8 +166,8 @@ class AdmissionTests(TestCase):
 
         self.assertEqual(ledger.reconcile_expired(), 1)
         self.assertEqual(ledger.reconcile_expired(), 0)
-        # A late settle from the process that held it adds nothing.
-        self.assertIsNone(ledger.settle(reservation.pk, input_tokens=5, output_tokens=5, cost_usd=1))
+        # A late settle within what was charged adds nothing.
+        self.assertIsNone(ledger.settle(reservation.pk, input_tokens=5, output_tokens=5, cost_usd=Decimal('0.01')))
 
         event = UsageEvent.objects.get()
         self.assertEqual(
@@ -264,6 +264,10 @@ class TurnLedgerTests(TestCase):
             events = await read_stream(await self.ask(conversation, 'hi'))
 
         self.assertEqual(events[-1][0], 'error')
+        # An unknown failure may have been billed: charged, as an estimate.
+        event = await UsageEvent.objects.aget()
+        self.assertEqual((event.outcome, event.estimated), (UsageEvent.OUTCOME_ERROR, True))
+        self.assertGreater(event.cost_usd, 0)
         self.assertFalse(await UsageReservation.objects.filter(state=UsageReservation.STATE_ACTIVE).aexists())
 
     @override_settings(ASSISTANT_INPUT_PRICE_PER_MTOK=0.0, ASSISTANT_OUTPUT_PRICE_PER_MTOK=0.0)

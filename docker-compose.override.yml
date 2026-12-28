@@ -8,10 +8,16 @@
 # collectstatic (DEBUG=True serves STATICFILES_DIRS directly), no Nginx
 # (the app port is published straight to the host).
 
+# Without MFA key files, authenticator secrets may be stored unprotected here.
+# Honoured only with DEBUG=True (users.checks); never set in production.
+x-dev-mfa: &dev-mfa
+  MFA_ALLOW_PLAINTEXT: ${MFA_ALLOW_PLAINTEXT:-True}
+
 services:
   web:
     command: python manage.py runserver 0.0.0.0:8000
     environment:
+      <<: *dev-mfa
       DJANGO_COLLECTSTATIC: "0"
     volumes:
       # Whole project mounted read/write, matching how the app already
@@ -41,6 +47,8 @@ services:
   worker:
     # Run jobs against the live-edited source, matching `web` above.
     # (rqworker does not autoreload: restart the worker after code edits.)
+    environment:
+      <<: *dev-mfa
     volumes:
       - .:/app
       - ./.git:/app/.git:ro
@@ -51,6 +59,8 @@ services:
 
   migrate:
     # Apply migrations from the live-edited source, like `web`.
+    environment:
+      <<: *dev-mfa
     volumes:
       - .:/app
       - ./.git:/app/.git:ro

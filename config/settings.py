@@ -44,6 +44,15 @@ SECRET_KEY = secret("SECRET_KEY")
 
 DEBUG = config("DEBUG", default=False, cast=bool)
 
+# Declares that this is a real deployment: configuration that is merely
+# warned about elsewhere (no HTTPS, insecure cookies, no HSTS, DEBUG) then
+# stops startup (core.checks, `manage.py preflight`). docker-compose.tls.yml
+# sets it.
+PRODUCTION = config("PRODUCTION", default=False, cast=bool)
+
+# `manage.py test`: temporary MFA key files (pytest: conftest.py).
+TEST_RUNNER = "config.test_runner.KeyringRunner"
+
 # Previous keys, still accepted when verifying signatures, so a rotation
 # doesn't sign everyone out at once. Comma-separated; empty by default.
 # Remove an old key once sessions and reset links signed with it have expired.
@@ -390,6 +399,10 @@ ASSISTANT_ALLOW_ZERO_PRICE = config('ASSISTANT_ALLOW_ZERO_PRICE', default=False,
 # at its full reserved amount (a crashed worker never frees budget early).
 ASSISTANT_MAX_CONCURRENT_TURNS = config('ASSISTANT_MAX_CONCURRENT_TURNS', default=20, cast=int)
 ASSISTANT_RESERVATION_TTL_SECONDS = config('ASSISTANT_RESERVATION_TTL_SECONDS', default=300, cast=int)
+# Longest a whole turn, and one request to the model provider, may take.
+# Both must stay below the reservation time above (assistant.E006).
+ASSISTANT_TURN_TIMEOUT_SECONDS = config('ASSISTANT_TURN_TIMEOUT_SECONDS', default=110, cast=float)
+ASSISTANT_REQUEST_TIMEOUT_SECONDS = config('ASSISTANT_REQUEST_TIMEOUT_SECONDS', default=60, cast=float)
 
 # Handoffs to human support a reader may request per day (each one
 # notifies every support agent). The model can only *offer* a handoff;
@@ -713,10 +726,21 @@ MFA_ENROLLMENT_CODE_MAX_FAILURES = config("MFA_ENROLLMENT_CODE_MAX_FAILURES", de
 MFA_ATTEMPT_WINDOW_MINUTES = config("MFA_ATTEMPT_WINDOW_MINUTES", default=15, cast=int)
 
 # Authenticator secrets at rest (RG-D, consolidated brief K; users.mfa_secrets).
-# Files of `<id>:<base64 32 bytes>` lines, first line active. Unset: new
-# secrets are stored as before and the system check warns (users.W010).
+# Files of `<id>:<base64 32 bytes>` lines. Which key is written with is
+# recorded in the database (docs/security/mfa-key-management.md). Unset or
+# unusable: no authenticator or recovery code can be stored (users.E011/E012).
 MFA_SEED_KEYS_FILE = config("MFA_SEED_KEYS_FILE", default="")
 MFA_CODE_PEPPERS_FILE = config("MFA_CODE_PEPPERS_FILE", default="")
+# Local development without key files: store them unprotected. Honoured only
+# with DEBUG=True; an error otherwise (users.E013).
+MFA_ALLOW_PLAINTEXT = config("MFA_ALLOW_PLAINTEXT", default=False, cast=bool)
+
+# New accounts per client network (an IPv4 address or IPv6 /64), counted in
+# the database (IR-07).
+REGISTER_MAX_PER_SOURCE = config("REGISTER_MAX_PER_SOURCE", default=20, cast=int)
+REGISTER_WINDOW_MINUTES = config("REGISTER_WINDOW_MINUTES", default=60, cast=int)
+# Searches per client address and minute (core.ratelimit).
+SEARCH_RATE_LIMIT_PER_MINUTE = config("SEARCH_RATE_LIMIT_PER_MINUTE", default=120, cast=int)
 
 # Privileged admin actions need an MFA proof this recent (users.fresh_mfa).
 ADMIN_FRESH_MFA_MINUTES = config("ADMIN_FRESH_MFA_MINUTES", default=15, cast=int)
@@ -806,6 +830,11 @@ SESSION_INACTIVITY_TIMEOUT = config("SESSION_INACTIVITY_TIMEOUT", default=300, c
 # the policy (logout elsewhere, timeout, 2FA, role or account change) when
 # the immediate revocation event is missed. See users.session_policy.
 WEBSOCKET_REVALIDATE_SECONDS = config("WEBSOCKET_REVALIDATE_SECONDS", default=30, cast=int)
+# Open sockets per account, across all processes; and, while Redis cannot be
+# asked, per account and in total in each process (chat.socket_slots).
+WEBSOCKET_MAX_PER_USER = config("WEBSOCKET_MAX_PER_USER", default=10, cast=int)
+WEBSOCKET_DEGRADED_MAX_PER_USER = config("WEBSOCKET_DEGRADED_MAX_PER_USER", default=3, cast=int)
+WEBSOCKET_DEGRADED_MAX_TOTAL = config("WEBSOCKET_DEGRADED_MAX_TOTAL", default=200, cast=int)
 
 # Backstop at the storage layer: even without the middleware, the session
 # store itself will not honour a session older than this many seconds

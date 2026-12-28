@@ -198,6 +198,14 @@ What's different from dev:
 - All services restart automatically (`restart: unless-stopped`) unless
   you stop them explicitly.
 
+`web` and `worker` run `python manage.py preflight` before they start. It
+exits with status 2, and the container does not start, if a check fails, a
+migration is missing, or the MFA key files are missing or wrong. Create the
+secret and key files first with `docker/init_local_secrets.py` (see
+[MFA key management](security/mfa-key-management.md)). `docker-compose.tls.yml`
+sets `PRODUCTION=True`, which also turns `DEBUG`, missing HSTS, insecure
+cookies and a missing HTTPS origin into startup errors.
+
 Set `DEBUG=False` and a strong, unique `SECRET_KEY` in `.env` before running
 this. See "Before enabling HTTPS" below before setting
 `SECURE_SSL_REDIRECT=True`.

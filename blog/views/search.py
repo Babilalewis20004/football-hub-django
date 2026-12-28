@@ -1,3 +1,5 @@
+from django.conf import settings
+from django.http import HttpResponse
 from django.shortcuts import render
 from django.db.models import Q
 from django.core.paginator import Paginator
@@ -6,6 +8,9 @@ import logging
 logger = logging.getLogger("blog")
 
 from blog.models import Post
+from core import ratelimit
+from core.security_events import DENIED, emit
+from users.security import get_client_ip
 
 
 # Bounded input (TM-07): longer queries are cut, not rejected, so a pasted
@@ -16,6 +21,13 @@ SEARCH_QUERY_MAX_CHARS = 100
 def search_posts(request):
     query = request.GET.get("q", "").strip()[:SEARCH_QUERY_MAX_CHARS]
     results = Post.objects.none()
+
+    if query and ratelimit.exceeded("search", get_client_ip(request),
+                                    limit=settings.SEARCH_RATE_LIMIT_PER_MINUTE, window=60):
+        emit("request.rate_limited", DENIED, request=request, scope="search")
+        response = HttpResponse("Too many searches. Please wait a minute.", status=429, content_type="text/plain")
+        response["Retry-After"] = "60"
+        return response
 
     if query:
         results = Post.objects.filter(

@@ -43,7 +43,7 @@ from .twofactor import (
     verify_user_code,
     RECOVERY_DEVICE_NAME,
 )
-from . import audit, grants, recovery_limits
+from . import audit, grants, mfa_secrets, recovery_limits, superusers
 from .headers import mark_recovery_response, recovery_page
 from .recovery_address import (
     ROUTE_APPROVE,
@@ -125,6 +125,17 @@ def _maybe_captcha_form(username):
 def register(request):
     if request.method == "POST":
         form = RegisterForm(request.POST)
+
+        # Counted in the database, so it holds during a Redis outage (IR-07).
+        if not recovery_limits.allow(
+            recovery_limits.REGISTER_SOURCE, recovery_limits.source_value(get_client_ip(request)),
+            settings.REGISTER_MAX_PER_SOURCE, settings.REGISTER_WINDOW_MINUTES,
+        ):
+            from core.security_events import DENIED, emit
+
+            emit("request.rate_limited", DENIED, request=request, scope="register")
+            messages.error(request, "Too many registrations from your network. Please try again later.")
+            return render(request, 'users/register.html', {'form': RegisterForm()}, status=429)
 
         if form.is_valid():
             user = form.save()
@@ -304,6 +315,7 @@ def profile(request):
             'two_factor_enabled': user_has_2fa_enabled(request.user),
             'two_factor_required': user_requires_2fa(request.user),
             'recovery_codes_remaining': recovery_codes_remaining(request.user),
+            'recovery_codes_legacy': mfa_secrets.has_legacy_codes(request.user),
             **_recovery_address_context(request.user),
         }
     )
@@ -346,11 +358,21 @@ def delete_account(request):
             }
         )
 
-    user_id = user.pk
-    logout(request)
-    user.delete()
-    from core.security_events import SUCCESS, emit
+    from core.security_events import DENIED, SUCCESS, emit
 
+    user_id, ip = user.pk, get_client_ip(request)
+    try:
+        with transaction.atomic():
+            superusers.ensure_another_remains(user)
+            audit.record("account_deleted", audit.SUCCESS, actor=user, target=user, ip=ip)
+            logout(request)
+            user.delete()
+    except superusers.LastSuperuser as exc:
+        emit("admin.last_superuser_refused", DENIED, request=request, target=user)
+        return render(
+            request, 'users/profile.html',
+            {'form': ProfileUpdateForm(instance=user), 'delete_error': str(exc)},
+        )
     emit("account.delete", SUCCESS, actor=None, ip=None, deleted_user_id=user_id)
     logger.info("Account deleted: %s", user_id)
 

@@ -61,3 +61,29 @@ def check_job_queue(app_configs, **kwargs):
             "code when the worker loads it (W0-R2, brief D).", id="core.E011",
         )]
     return []
+
+
+@register(Tags.security, deploy=True)
+def check_production_posture(app_configs, **kwargs):
+    """With PRODUCTION=True an insecure setting is an error, so `manage.py
+    preflight` keeps the site from starting with it (RFR-1 workstream F)."""
+    if not getattr(settings, "PRODUCTION", False):
+        if settings.DEBUG:
+            return []
+        return [Warning(
+            "DEBUG is off but PRODUCTION is not set, so insecure transport settings are only warned about.",
+            hint="Set PRODUCTION=True on the real deployment (docker-compose.tls.yml does).", id="core.W020",
+        )]
+    from users.recovery_address import email_origin
+
+    rules = (
+        (settings.DEBUG, "DEBUG is on", "core.E020"),
+        (not settings.SECURE_SSL_REDIRECT, "SECURE_SSL_REDIRECT is off", "core.E021"),
+        (not settings.SESSION_COOKIE_SECURE, "SESSION_COOKIE_SECURE is off", "core.E022"),
+        (not settings.CSRF_COOKIE_SECURE, "CSRF_COOKIE_SECURE is off", "core.E023"),
+        (settings.SECURE_HSTS_SECONDS <= 0, "SECURE_HSTS_SECONDS is 0", "core.E024"),
+        (not getattr(settings, "SECURE_PROXY_SSL_HEADER", None), "TRUST_X_FORWARDED_PROTO is off", "core.E025"),
+        ((email_origin() or ("",))[0] != "https", "ACCOUNT_EMAIL_ORIGIN is not an https:// origin",
+         "core.E026"),
+    )
+    return [Error(f"PRODUCTION=True but {what}.", id=check_id) for broken, what, check_id in rules if broken]

@@ -51,6 +51,12 @@ Update Profile
     <p class="text-body-secondary">
         {{ recovery_codes_remaining }} unused recovery code{{ recovery_codes_remaining|pluralize }} remaining.
     </p>
+    {% if recovery_codes_legacy %}
+    <p class="text-body-secondary">
+        Your recovery codes use an older, shorter format. They still work once each.
+        Regenerate them to get stronger ones.
+    </p>
+    {% endif %}
 
     <button type="button" class="btn btn-outline-secondary"
             data-bs-toggle="modal" data-bs-target="#regenerateCodesModal">

@@ -69,6 +69,17 @@ if [ "${DJANGO_COLLECTSTATIC:-1}" = "1" ]; then
     python manage.py collectstatic --noinput
 fi
 
+# Before anything serves requests or runs jobs: configuration, migrations and
+# MFA keys must fit together (core/management/commands/preflight.py). Other
+# commands (management commands, tests) run without it, so a problem can be
+# inspected and fixed from the same image.
+case "${*:-serve}" in
+    serve|*rqworker*|*runserver*|*daphne*)
+        echo "entrypoint: preflight..."
+        python manage.py preflight
+        ;;
+esac
+
 if [ "$#" -eq 0 ]; then
     # No command supplied (the normal production path): serve HTTP and
     # WebSocket traffic through Daphne. Honours $PORT for container

@@ -56,6 +56,9 @@ EVENTS = frozenset({
     "upload.rejected", "request.rate_limited",
     # MFA secrets (K)
     "mfa.secret_unreadable", "mfa.secrets_migrate", "mfa.secrets_rotate",
+    "mfa.storage_unavailable", "mfa.key_state",
+    # availability of the limits themselves, last superuser, budget (RFR-1)
+    "limit.degraded", "admin.last_superuser_refused", "assistant.usage_adjusted",
 })
 
 _SENSITIVE_KEY = re.compile(r"pass|token|code|otp|secret|cookie|session|key|seed|pepper", re.IGNORECASE)

@@ -14,10 +14,12 @@ SESSION_INACTIVITY_TIMEOUT has passed since that timestamp, it logs the
 user out itself and surfaces a message, so the login page can explain
 what happened instead of a silent redirect.
 """
+import logging
 from urllib.parse import quote
 
 from django.contrib import messages
 from django.contrib.auth import logout
+from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.urls import Resolver404, resolve, reverse
 
@@ -27,7 +29,10 @@ from .session_policy import (  # noqa: F401  (re-exported for callers and tests)
     idle_expired,
     now_ts,
 )
+from .mfa_secrets import SecretUnavailable
 from .twofactor import two_factor_gate
+
+security_logger = logging.getLogger("security")
 
 SESSION_TIMEOUT_MESSAGE = "Your session expired due to inactivity. Please log in again."
 
@@ -96,6 +101,22 @@ class TwoFactorEnforcementMiddleware:
                 return self._redirect_to(request, "two_factor_verify")
 
         return self.get_response(request)
+
+    def process_exception(self, request, exception):
+        """R-26: an authenticator secret that cannot be stored or read safely
+        ends the request with a 503. Nothing was saved: the views change
+        factors inside transactions, which this exception rolled back."""
+        if not isinstance(exception, SecretUnavailable):
+            return None
+        from core.security_events import FAILED, emit
+
+        security_logger.error("Authenticator secret storage unavailable: %s", exception)
+        emit("mfa.storage_unavailable", FAILED, request=request)
+        return HttpResponse(
+            "Two-factor authentication changes are temporarily unavailable. Nothing was changed. "
+            "Please try again later.",
+            status=503, content_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-store"},
+        )
 
     def _is_exempt(self, request):
         if request.path.startswith(self.EXEMPT_PATH_PREFIXES):

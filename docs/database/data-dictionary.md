@@ -24,6 +24,28 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `reason` | CharField | `""` | Machine-readable failure/success reason code (see [schema.md](schema.md) for the full list) |
 | `timestamp` | DateTimeField | now | When the attempt was recorded |
 
+## `users.MfaKey`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `kind` / `key_id` | CharField | — | Which key: `seed` or `pepper`, and its id in the key file |
+| `state` | CharField | — | `active` (written with), `readable`, or `retired` |
+| `fingerprint` | CharField | — | Short hash that identifies the key without revealing it |
+
+## `users.RecoveryCodeDigest`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `token` | OneToOne(StaticToken) | — | The unused recovery code |
+| `pepper_id` / `digest` | CharField | — | Keyed digest bound to the account and device; the code is not recoverable from it |
+
+## `users.AccountSecurityEvent`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `actor` / `target` | FK(CustomUser) | `None` | Nulled when the account is deleted |
+| `actor_uid` / `target_uid` | BigIntegerField | trigger | The same ids as plain numbers; never cleared |
+
 ## `blog.Category`
 
 | Field | Type | Default | Description |
@@ -159,6 +181,8 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `model` | CharField | `""` | |
 | `input_tokens` / `output_tokens` | PositiveIntegerField | `0` | Summed for the per-user daily token budget |
 | `cost_usd` | DecimalField | `0` | Summed for the site-wide monthly spend cap |
+| `adjusts_reservation` | UUIDField | `None` | The reservation whose charge this row corrects; at most one per reservation |
+| `user_uid` | BigIntegerField | trigger | Account id as a plain number; kept after account deletion |
 | `created_at` | DateTimeField | now | |
 
 ## `pages.Feedback`

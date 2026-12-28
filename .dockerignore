@@ -44,6 +44,8 @@ Thumbs.db
 # Docs / non-runtime project files (not needed inside the image)
 docs/
 *.md
+# Security assessment reports describe weaknesses: never ship them.
+*.pdf
 
 # Claude Code project metadata
 .claude/

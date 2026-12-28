@@ -260,9 +260,61 @@ class AccountSecurityEvent(models.Model):
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     reason = models.CharField(max_length=200, blank=True)
     detail = models.JSONField(default=dict, blank=True)
+    # The account ids as they were when the event was written. A database
+    # trigger sets them (core migration 0003); unlike the foreign keys they
+    # survive account deletion and can never be cleared by the application
+    # role (IR-06). Pseudonymous: an id alone names nobody once the account
+    # is gone.
+    actor_uid = models.BigIntegerField(null=True, blank=True, editable=False)
+    target_uid = models.BigIntegerField(null=True, blank=True, editable=False)
 
     class Meta:
         ordering = ["-occurred_at"]
 
     def __str__(self):
         return f"{self.action} {self.outcome} @ {self.occurred_at:%Y-%m-%d %H:%M}"
+
+
+class MfaKey(models.Model):
+    """State of an authenticator-secret key (users.mfa_secrets). Holds the
+    key's id and a fingerprint, never the key: that lives in the key files.
+
+    One key per kind is active (written with); others are readable, or
+    retired, in which case a trigger refuses any write under them (R-25)."""
+
+    ACTIVE = "active"
+    READABLE = "readable"
+    RETIRED = "retired"
+    STATE_CHOICES = [(ACTIVE, "Active"), (READABLE, "Readable"), (RETIRED, "Retired")]
+
+    kind = models.CharField(max_length=8, choices=[("seed", "TOTP seed key"), ("pepper", "Recovery-code pepper")])
+    key_id = models.CharField(max_length=8)
+    state = models.CharField(max_length=8, choices=STATE_CHOICES)
+    fingerprint = models.CharField(max_length=16)
+    changed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["kind", "key_id"], name="users_mfakey_kind_id"),
+            models.UniqueConstraint(fields=["kind"], condition=models.Q(state="active"),
+                                    name="users_mfakey_one_active"),
+        ]
+
+    def __str__(self):
+        return f"{self.kind} key {self.key_id} ({self.state})"
+
+
+class RecoveryCodeDigest(models.Model):
+    """Digest of one unused recovery code (R-27): HMAC-SHA-256 over the
+    account, the recovery device and the code. Deleted with its StaticToken
+    when the code is used or replaced. `pepper_id` is empty only for codes
+    stored in explicit local development mode."""
+
+    token = models.OneToOneField(
+        "otp_static.StaticToken", on_delete=models.CASCADE, primary_key=True, related_name="recovery_digest",
+    )
+    pepper_id = models.CharField(max_length=8, blank=True, db_index=True)
+    digest = models.CharField(max_length=64)
+
+    def __str__(self):
+        return f"recovery code {self.pk}"

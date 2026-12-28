@@ -28,7 +28,9 @@ constant* means a module constant.
 | WebSocket message (Daphne) | 64 KiB message and frame | `WEBSOCKET_MAX_MESSAGE_BYTES` (docker/entrypoint.sh) |
 | WebSocket chat message | 4000 chars; binary or oversized frames close the socket | *code constant* `CHAT_MESSAGE_MAX_CHARS` |
 | WebSocket frame rate | 20 per 10 s, then the socket closes | *code constant* `MESSAGE_RATE_LIMIT` |
-| WebSockets per user | 10 (close code 4429 beyond) | `WEBSOCKET_MAX_PER_USER` |
+| WebSockets per user | 10 (close code 4429 beyond); without Redis 3 per user and 200 in total per process | `WEBSOCKET_MAX_PER_USER`, `WEBSOCKET_DEGRADED_MAX_PER_USER`, `WEBSOCKET_DEGRADED_MAX_TOTAL` |
+| Registration (per client network, database-counted) | 20 / hour | `REGISTER_MAX_PER_SOURCE`, `REGISTER_WINDOW_MINUTES` |
+| Search (per IP) | 120 / minute | `SEARCH_RATE_LIMIT_PER_MINUTE` |
 | Socket revalidation (role, MFA or chat access revoked) | 30 s | `WEBSOCKET_REVALIDATE_SECONDS` |
 | Chat history per request | 500 messages | *code constant* `CHAT_HISTORY_LIMIT` |
 | Support inbox | 200 chats | *code constant* |
@@ -47,9 +49,11 @@ constant* means a module constant.
   *generated* from default.conf (`python docker/nginx/build_tls_conf.py`; a
   test fails if it is stale). Put the certificate and key in `./.tls/`
   (`fullchain.pem`, `privkey.pem`). The directory is git- and docker-ignored.
-  Then set `TRUST_X_FORWARDED_PROTO=True`, `SECURE_SSL_REDIRECT=True`,
-  `SESSION_COOKIE_SECURE=True`, `CSRF_COOKIE_SECURE=True` and
-  `SECURE_HSTS_SECONDS`. Use `SECURE_HSTS_INCLUDE_SUBDOMAINS` and
+  That file also sets `PRODUCTION=True`, `TRUST_X_FORWARDED_PROTO=True`,
+  `SECURE_SSL_REDIRECT=True`, `SESSION_COOKIE_SECURE=True` and
+  `CSRF_COOKIE_SECURE=True`. You set `SECURE_HSTS_SECONDS` and an `https://`
+  `ACCOUNT_EMAIL_ORIGIN`. With `PRODUCTION=True` the containers refuse to
+  start if one of these is wrong (`core.E020` to `core.E026`). Use `SECURE_HSTS_INCLUDE_SUBDOMAINS` and
   `SECURE_HSTS_PRELOAD` only after confirming every subdomain serves HTTPS.
 * CSP is report-only until `CSP_ENFORCE=True`. Enforce it after a clean
   report period.
@@ -60,8 +64,8 @@ constant* means a module constant.
 | Secret | Source | Rotation |
 |---|---|---|
 | Django `SECRET_KEY` | `SECRET_KEY_FILE` (docker-compose.secrets.yml) or env | add the old key to `SECRET_KEY_FALLBACKS`, deploy, remove after the session lifetime |
-| MFA seed keyring | `MFA_SEED_KEYS_FILE`, lines `id:base64(32 bytes)`, first line active | `manage.py mfa_secrets generate-key --kind seed --id kN --output <file>` (appends; never printed); move the new line first; `mfa_secrets rotate --apply`; keep old lines until `mfa_secrets status` shows none use them |
-| Recovery-code pepper | `MFA_CODE_PEPPERS_FILE`, lines `x:base64` | new pepper first; existing digests stay valid while their pepper line remains |
+| MFA seed keys | `MFA_SEED_KEYS_FILE` | [mfa-key-management.md](mfa-key-management.md), section 3 |
+| Recovery-code peppers | `MFA_CODE_PEPPERS_FILE` | same |
 | PostgreSQL, Redis | `.secrets/*` via compose secrets | see docs/docker.md "Credentials" |
 
 Upgrade path for MFA secrets, in order:
@@ -71,10 +75,9 @@ Upgrade path for MFA secrets, in order:
 3. Run `mfa_secrets migrate --apply`. It seals TOTP seeds and hashes
    recovery codes. Reads accept both forms, so this can run online.
 
-To roll back, run `mfa_secrets unseal --apply` before removing the keys.
-Losing the seed keyring makes sealed seeds unreadable: those users must
-re-enrol, and the `mfa.secret_unreadable` event is logged. **Back the key
-files up separately from database dumps.**
+Production cannot start without the key files. Rotation, offline custody, how
+long to keep old keys, and recovery after losing one are described in
+[mfa-key-management.md](mfa-key-management.md).
 
 ## 4. Assistant spend controls (TM-17)
 
@@ -86,15 +89,31 @@ against:
 * the user's `ASSISTANT_DAILY_TOKEN_BUDGET`;
 * `ASSISTANT_MAX_CONCURRENT_TURNS`.
 
-Each admitted call reserves its worst case, `ASSISTANT_TURN_TOKEN_LIMIT` at
-the dearest configured rate. The call then settles exactly one `UsageEvent`
+Each admitted call reserves its worst case at the dearest configured rate:
+twice `ASSISTANT_TURN_TOKEN_LIMIT` plus one full reply (the limit is checked
+after each response, so the last request can overshoot it), and that again
+for a fallback model. The call then settles exactly one `UsageEvent`
 with one of these outcomes:
 
 * complete;
-* cancelled or error, recorded as an *estimate* when the provider reported
-  nothing;
+* cancelled or error: what the provider reported for finished requests, plus
+  an *estimate* for what it did not report;
 * blocked;
-* expired.
+* expired;
+* adjusted: usage reported after an estimate, above it.
+
+A failed call is recorded at zero only when it certainly cost nothing: the
+provider was never reached, or it refused the request with a 4xx status
+before starting. Timeouts, dropped connections, 5xx answers and unknown
+errors may have been billed, so they are charged the full context and a
+full-length reply. To correct an estimate from the provider's usage report:
+`manage.py assistant_reconcile --reservation <id> --input-tokens N
+--output-tokens N --cost-usd X --apply`. Only a higher figure adds anything,
+once; a lower one is ignored.
+
+**This budget is kept by the application, not by the provider.** It limits
+what this site starts, at the prices it knows. Also set a spending limit in
+the provider's console.
 
 A reservation whose process died is charged in full once
 `ASSISTANT_RESERVATION_TTL_SECONDS` has passed. Settlement runs at the next
@@ -124,11 +143,15 @@ from cron.
 
 * `AccountSecurityEvent` (account security) and `UsageEvent` (spend) are
   **append-only for the application role**. A PostgreSQL trigger (core
-  migration 0002) refuses UPDATE (other than nulling the user link when an
-  account is deleted), DELETE and TRUNCATE from any role that is not a
-  member of the table owner (`football_hub_migrator`).
+  migration 0002) refuses UPDATE, DELETE and TRUNCATE from any role that is
+  not a member of the table owner (`football_hub_migrator`). The user link
+  may be cleared only in a transaction that deletes the account (migration
+  0003).
+* After a deletion the record keeps the numeric account id (`actor_uid`,
+  `target_uid`, `user_uid`), so entries by one account stay linked. Audit
+  records also keep the user name label until they are pruned.
 * This is *not* immutability against a privileged database operator. The
-  owner or a superuser can drop the trigger. Ship the `security` log stream
+  owner or a superuser can edit rows and drop the triggers. Ship the `security` log stream
   off-host (JSON lines, one event per line, with event IDs and request IDs)
   if you need tamper evidence beyond the database.
 * Only active superusers can view audit records in the admin, and nobody
@@ -139,9 +162,8 @@ from cron.
   month's usage. It must run as the owner role:
   `docker compose run --rm migrate python manage.py prune_audit_records --apply`.
 * The same command removes delivered or skipped outbox events, and settled
-  usage reservations, after 30 days. Expired sessions:
-  `manage.py clearsessions`. Login and MFA throttle rows: `manage.py
-  login_throttle` (see its `--help`). Run all three daily from cron.
+  usage reservations, after 30 days. Section 10 schedules it together with
+  every other periodic task.
 * Log files: rotated by size (`LOG_MAX_BYTES`, `LOG_BACKUP_COUNT`) in a
   0750 directory. Control characters are escaped. Credential-like field
   names are dropped from security events, and chat or assistant text is
@@ -165,19 +187,40 @@ from cron.
 
 ## 7. Backups, restore drill, RTO/RPO
 
-* `docker/backup/backup.sh [DIR]` writes, with owner-only permissions:
-  * a `pg_dump` custom-format dump;
-  * a tarball of `/app/media`;
+* `BACKUP_RECIPIENT_CERT=<certificate> docker/backup/backup.sh [DIR]` writes,
+  with owner-only permissions:
+  * a `pg_dump` custom-format dump, encrypted;
+  * a tarball of `/app/media`, encrypted;
+  * the ids of the MFA keys the dump needs;
   * a `SHA256SUMS` file.
 
-  It is read-only for the stack. `backups/` is git- and docker-ignored.
-  Encrypt the output and copy it off-host.
-* `docker/backup/restore_drill.sh DIR STAMP`:
-  1. verifies the checksums;
-  2. restores into a *new* scratch database `<db>_restore_drill`;
-  3. checks the migration table, key row counts and the append-only
-     triggers;
-  4. prints the elapsed time and drops the scratch database.
+  Encryption is CMS with AES-256-GCM to a certificate, so the server holds
+  nothing that can decrypt its backups. Without a certificate the script
+  refuses to run. It is read-only for the stack. `backups/` is git- and
+  docker-ignored. Copy the output off-host, and `SHA256SUMS` to a second
+  place: checksums show damage, not replacement by someone who can write to
+  the store.
+* Make the key pair once, on a trusted machine that is not the server
+  (OpenSSL 3; it asks for a passphrase):
+
+  ```sh
+  openssl req -x509 -newkey rsa:4096 -sha256 -days 1825 \
+    -subj "/CN=Football Hub backups" -keyout backup-key.pem -out backup-cert.pem
+  ```
+
+  Copy only `backup-cert.pem` to the server. Keep `backup-key.pem` offline,
+  in two places: without it no backup can be read.
+* `docker/backup/verify_backup.sh [DIR] [MAX_AGE_HOURS]` checks, without the
+  private key, that the newest backup is recent, undamaged and encrypted.
+* `docker/backup/restore_drill.sh DIR STAMP`, with `BACKUP_PRIVATE_KEY` and
+  `BACKUP_RECIPIENT_CERT` set:
+  1. verifies the checksums and the encryption;
+  2. restores into a *new* scratch database `<db>_restore_drill`, without
+     writing the decrypted dump to a file;
+  3. checks the migration table, key row counts and the protective triggers;
+  4. lists the MFA key ids the backup needs and, with `MFA_SEED_KEYS_FILE`
+     and `MFA_CODE_PEPPERS_FILE` set, fails if one is missing;
+  5. prints the elapsed time and drops the scratch database.
 
   It refuses to touch an existing database.
 * **Targets** (owner to confirm):
@@ -190,24 +233,45 @@ from cron.
   2. Restore into a fresh database with the roles created by
      `docker/postgres/initdb`.
   3. Point `DB_NAME` at it.
-  4. Run `migrate`, then `setup_roles --check`, then
-     `mfa_secrets status`.
+  4. Run `migrate`, then `setup_roles --check`, then `preflight`.
   5. Start the services.
 
-  The MFA key files must be restored from their separate backup.
+  The MFA key files must be restored from offline custody
+  ([mfa-key-management.md](mfa-key-management.md), section 5).
 
 ## 8. Failure behaviour
 
 | Dependency down | Behaviour |
 |---|---|
-| Redis (cache) | Login, MFA and recovery limits are database-counted and keep working. Low-value form limits fail open, with a log entry. Sessions are database-backed. |
+| Redis (cache) | See the table of limits below. Sessions are database-backed. |
 | Redis (channels) | Chat sockets drop. Pages keep working. |
 | Redis (RQ) | Enqueue failures are logged. Publishing still commits: the outbox retries Telegram, and `assistant_reconcile` / `reindex_posts` repair the index. |
-| Model provider | The turn ends with an `error` event. The reservation is settled (estimated if text had streamed). |
+| Redis connection lost while the worker waits | The worker notices within 85 s (`--worker-ttl 90`) and reconnects. |
+| Model provider | The turn ends with an `error` event, at the latest after `ASSISTANT_TURN_TIMEOUT_SECONDS`. The reservation is settled as described in section 4. |
 | Price unknown | Turns, summaries and embeddings are refused (fail closed). |
-| MFA keyring missing or unreadable | Affected TOTP verifications fail closed and `mfa.secret_unreadable` is logged. The check `users.E011` reports an unparsable file. |
+| MFA keyring missing or unreadable | Startup stops. If it happens while running, affected verifications fail closed, new secrets are refused with 503, and `mfa.secret_unreadable` or `mfa.storage_unavailable` is logged. |
+| A migration failed or was skipped | `migrate` exits with an error and web and worker do not start. Started any other way, `preflight` refuses. |
 | PostgreSQL slow | 30 s statement timeout. Connection health checks are on. |
 | Telegram | Outbox retries with backoff (30 s to 1 h), then marks the event failed (`outbox.failed`). |
+
+What each limit does when Redis is down:
+
+| Limit | Kept in | Without Redis |
+|---|---|---|
+| Login, registration, password reset, MFA codes, step-up, enrollment, recovery address | PostgreSQL | unchanged |
+| Comments, support handoffs per day | PostgreSQL | unchanged |
+| Assistant budgets and concurrent turns | PostgreSQL | unchanged |
+| Assistant questions per minute and day, one reply at a time | Redis | **closed**: the assistant answers 503 |
+| Newsletter, feedback, search | Redis | each web process counts by itself, same limit |
+| WebSockets per account | Redis | each web process counts by itself, lower limit, plus a total per process |
+| WebSocket messages per connection | process memory | unchanged |
+| nginx rate and connection limits | nginx memory | unchanged |
+
+No limit is switched off by a Redis outage. **Deliberately accepted:** with N
+web processes the two per-process fallbacks allow up to N times their limit,
+and a socket that was open before the outage stays open. Neither affects who
+may sign in, read a chat or spend money. Every fallback logs `limit.degraded`
+at most once a minute per process: alert on it.
 
 ## 9. Supply chain
 
@@ -236,3 +300,80 @@ from cron.
   * secret-scanning push protection;
   * Dependabot alerts;
   * the default workflow permission set to read.
+
+## 10. Scheduled maintenance
+
+Nothing in the repository installs a schedule. One command runs every periodic
+task; tasks are independent, safe to repeat, and safe beside the live site.
+Without `--apply` it only lists them.
+
+| When | Command | Does |
+|---|---|---|
+| every 10 min | `run_maintenance --task reservations --task outbox --apply` | settles crashed assistant calls, delivers due events |
+| daily | `run_maintenance --apply` | the same, plus login, recovery and MFA counters, ended enrollment grants, expired sessions, MFA key check |
+| weekly | `run_maintenance --role owner --apply` | audit and usage retention (needs the owner role) |
+| daily | `docker/backup/backup.sh`, then `verify_backup.sh` | backup and its check |
+| quarterly | `restore_drill.sh` | proves a restore |
+
+It exits 1 if a task failed, so the scheduler can alert.
+
+cron (`C` is the full `docker compose -f … -f …` command of the deployment):
+
+```cron
+*/10 * * * *  cd /srv/football-hub && $C exec -T web python manage.py run_maintenance --task reservations --task outbox --apply
+15 3 * * *    cd /srv/football-hub && $C exec -T web python manage.py run_maintenance --apply
+45 3 * * 0    cd /srv/football-hub && $C run --rm -T migrate python manage.py run_maintenance --role owner --apply
+0 2 * * *     cd /srv/football-hub && BACKUP_RECIPIENT_CERT=/etc/football-hub/backup-cert.pem COMPOSE="$C" docker/backup/backup.sh /var/backups/football-hub && docker/backup/verify_backup.sh /var/backups/football-hub
+```
+
+systemd, for the daily run (the others are alike):
+
+```ini
+# /etc/systemd/system/football-hub-maintenance.service
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/football-hub
+ExecStart=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.secrets.yml -f docker-compose.tls.yml exec -T web python manage.py run_maintenance --apply
+
+# /etc/systemd/system/football-hub-maintenance.timer
+[Timer]
+OnCalendar=*-*-* 03:15:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+## 11. Upgrading to and back from the RFR-1 release
+
+**Upgrade.** Take a backup, provision the MFA key files if there are none
+(section 3), then deploy as usual: `migrate` runs first and web and worker
+start only if it succeeds. Existing codes and authenticators keep working.
+Afterwards run `mfa_secrets migrate --apply`. Do not run the previous release
+beside this one: it cannot check recovery codes issued by this one.
+
+The migrations are `users.0008`, `assistant.0005` and `core.0003`. They add
+tables, columns and triggers, and copy account ids into the audit and usage
+rows.
+
+**Failed migration.** Each one is a single transaction, so it is applied
+completely or not at all. Web and worker do not start. Fix the cause and run
+`migrate` again, or start the previous image.
+
+**Roll back**, in this order:
+
+1. Stop web and worker.
+2. With the new image, as the owner role:
+   `mfa_secrets downgrade --apply`, `migrate core 0002`,
+   `migrate assistant 0004`, `migrate users 0007`.
+   Run `downgrade` first: without it the last step refuses, and by then
+   `core.0003` is already reversed. Run `migrate` to put it back.
+3. Start the previous image with the same key files.
+
+Lost by rolling back: recovery codes generated on this release (users
+generate new ones), the pseudonymous account ids on ledger rows, and the key
+registry. Usage adjustments stay as ordinary usage rows.
+
+**The last superuser.** The database refuses to demote, deactivate or delete
+the last active superuser, whatever the client. If the owner really has to,
+in one transaction as the schema owner:
+`SET LOCAL fh.allow_no_superuser = 'on';`.

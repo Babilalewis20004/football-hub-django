@@ -16,6 +16,10 @@ from pydantic_ai.embeddings import Embedder, EmbeddingModel, EmbeddingSettings
 # per-request input limits for ~400-token chunks.
 BATCH_SIZE = 64
 
+# The provider SDK retries a failed embedding request twice by itself, and
+# PydanticAI has no per-request switch for it (it has one for chat models).
+EMBEDDING_ATTEMPTS = 3
+
 
 class EmbeddingNotConfigured(ImproperlyConfigured):
     pass
@@ -45,27 +49,31 @@ class PostEmbedder:
         self._embedder = Embedder(model, settings=EmbeddingSettings(dimensions=dimensions))
 
     def _metered(self, texts: Sequence[str], call):
-        from . import ledger
+        from . import billing, ledger
         from .memory import estimate_tokens
         from .models import UsageEvent
 
         estimate = sum(estimate_tokens(t) for t in texts)
+        # A token is at least one byte, so this cannot be too low for any
+        # language; the ~4-characters estimate can.
+        most = max(estimate, sum(len(t.encode()) for t in texts))
         try:
             reservation = ledger.admit(
                 user_id=self.usage_user_id, kind=UsageEvent.KIND_EMBEDDING,
-                models=[self.model_name], reserve_tokens=estimate,
+                models=[self.model_name], reserve_tokens=most, cost_tokens=most * EMBEDDING_ATTEMPTS,
             )
         except (ledger.Unpriced, ledger.AdmissionRefused) as exc:
             raise EmbeddingRefused(type(exc).__name__) from exc
         rates = ledger.rates_for(self.model_name, UsageEvent.KIND_EMBEDDING)
         try:
             result = call()
-        except BaseException:
-            ledger.settle(reservation.pk, input_tokens=estimate, output_tokens=0,
-                          cost_usd=rates.cost(estimate, 0), outcome=UsageEvent.OUTCOME_ERROR, estimated=True)
+        except BaseException as exc:
+            tokens = 0 if billing.confirmed_unbilled(exc) else most * EMBEDDING_ATTEMPTS
+            ledger.settle(reservation.pk, input_tokens=tokens, output_tokens=0,
+                          cost_usd=rates.cost(tokens, 0), outcome=UsageEvent.OUTCOME_ERROR, estimated=True)
             raise
         reported = getattr(getattr(result, 'usage', None), 'input_tokens', 0) or 0
-        tokens = reported or estimate
+        tokens = reported or most
         try:
             cost = Decimal(str(result.cost().total_price))
         except Exception:  # noqa: BLE001 - not in the price table: configured rate

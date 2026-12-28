@@ -6,8 +6,6 @@ from collections import deque
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
-from django.conf import settings
-from django.core.cache import cache
 
 from users.session_policy import (
     revalidate_interval,
@@ -25,6 +23,7 @@ from .permissions import (
     socket_session_user,
 )
 from .services import SUPPORT_GROUP, get_unread_count
+from .socket_slots import SocketSlot
 
 logger = logging.getLogger('chat')
 security_logger = logging.getLogger('security')
@@ -41,19 +40,10 @@ MESSAGE_RATE_WINDOW_SECONDS = 10
 # DEPLOYMENT-SECURITY-GUIDE).
 MAX_FRAME_CHARS = CHAT_MESSAGE_MAX_CHARS * 2 + 256
 
-# Concurrent sockets per account across all workers (cache counter).
-# Fails open if the cache is unreachable: chat keeps working and the
-# per-connection limits still apply.
-SOCKET_SLOT_TTL_SECONDS = 3600
-
 # Application close codes (4000-4999 are free for application use).
 CLOSE_UNAUTHORISED = 4403
 CLOSE_POLICY = 4408
 CLOSE_QUOTA = 4429
-
-
-def max_sockets_per_user():
-    return int(getattr(settings, "WEBSOCKET_MAX_PER_USER", 10))
 
 # Longest a consumer that is shutting down waits for its cancelled
 # background re-check to finish. The task only sleeps or awaits a session
@@ -91,7 +81,7 @@ class AuthorisedSocketMixin:
     _revoked = False
     _auth_groups = ()
     _revalidation_task = None
-    _slot_user_pk = None
+    _slot = None
     _joined_groups = None
 
     async def __call__(self, scope, receive, send):
@@ -127,49 +117,24 @@ class AuthorisedSocketMixin:
             except Exception:  # noqa: BLE001 - best effort on the way out
                 logger.warning('Could not leave channel group on socket exit')
 
-    def _slot_key(self, user_pk):
-        return f'ws:conn:{user_pk}'
-
-    async def _acquire_socket_slot(self, user):
-        """At most WEBSOCKET_MAX_PER_USER concurrent sockets per account."""
-        key = self._slot_key(user.pk)
-        try:
-            await cache.aadd(key, 0, timeout=SOCKET_SLOT_TTL_SECONDS)
-            count = await cache.aincr(key)
-        except Exception:  # noqa: BLE001 - see SOCKET_SLOT_TTL_SECONDS
-            logger.warning('Socket quota cache unavailable; not enforcing the per-account limit')
+    async def _accept_within_quota(self, user):
+        """Take one of the account's socket slots (chat.socket_slots), or
+        close the socket."""
+        slot = SocketSlot(user.pk)
+        if await slot.acquire():
+            self._slot = slot
             return True
-        if count > max_sockets_per_user():
-            # Give the increment back now: a refused socket holds no slot, so
-            # the count never depends on its disconnect event arriving
-            # (consolidated Phase 3 F-13).
-            try:
-                await cache.adecr(key)
-            except Exception:  # noqa: BLE001 - expired or unreachable: nothing held
-                pass
-            security_logger.warning('Socket refused: per-account limit reached (user %s)', user.pk)
-            return False
-        self._slot_user_pk = user.pk
-        return True
+        await self._close_over_quota(user.pk)
+        return False
+
+    async def _close_over_quota(self, user_pk):
+        security_logger.warning('Socket refused: per-account limit reached (user %s)', user_pk)
+        await self.close(code=CLOSE_QUOTA)
 
     async def _release_socket_slot(self):
-        user_pk, self._slot_user_pk = self._slot_user_pk, None
-        if user_pk is None:
-            return
-        key = self._slot_key(user_pk)
-        try:
-            if await cache.adecr(key) < 0:
-                await cache.aset(key, 0, timeout=SOCKET_SLOT_TTL_SECONDS)
-        except ValueError:
-            pass  # expired: nothing to release
-        except Exception:  # noqa: BLE001
-            logger.warning('Socket quota cache unavailable on release')
-
-    async def _accept_within_quota(self, user):
-        if not await self._acquire_socket_slot(user):
-            await self.close(code=CLOSE_QUOTA)
-            return False
-        return True
+        slot, self._slot = self._slot, None
+        if slot is not None:
+            await slot.release()
 
     def _session_key(self):
         session = self.scope.get('session')
@@ -237,6 +202,11 @@ class AuthorisedSocketMixin:
                     return
                 if await self._current_user() is None:
                     await self._close_unauthorised()
+                    return
+                if self._slot is not None and not await self._slot.renew():
+                    user_pk = self._slot.user_pk
+                    self._revoked = True  # forward nothing more
+                    await self._close_over_quota(user_pk)
                     return
         except asyncio.CancelledError:
             raise

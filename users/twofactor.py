@@ -285,13 +285,13 @@ def generate_recovery_codes(user):
             user=user, name=RECOVERY_DEVICE_NAME, confirmed=True
         )
 
-        # 12 characters from an unambiguous alphabet (~59 bits), shown in
-        # groups of four; stored as a peppered digest when a pepper is
-        # configured (users.mfa_secrets, brief K), else in plain form.
+        # 20 characters from an unambiguous alphabet (~99 bits), shown in
+        # groups of four; only an account-bound digest is stored. If it
+        # cannot be stored safely this raises and the old batch stays valid.
         codes = []
         for _ in range(RECOVERY_CODE_COUNT):
             code = mfa_secrets.new_recovery_code()
-            StaticToken.objects.create(device=device, token=mfa_secrets.stored_form(code))
+            mfa_secrets.store_code(device, code)
             codes.append(code)
 
     return codes

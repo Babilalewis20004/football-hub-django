@@ -14,6 +14,24 @@ Every paid model call goes through here:
 3. ``reconcile_expired`` (also run by ``admit`` and by
    ``manage.py assistant_reconcile``) settles reservations whose process
    died at their full reserved amount, so a crash never frees budget.
+4. ``reconcile_usage`` records usage the provider reported after an estimate
+   (or an expired reservation) had been charged: the part above it, once.
+
+Every one of them, and ``record_unreserved``, holds the same advisory lock
+until its transaction commits (IR-02). Admission reads settled usage and
+reservations in separate statements; without the lock a settlement
+committing between them could be counted in neither, and a call admitted
+over the cap. Lock order everywhere: advisory lock, reservation row, usage
+event. Callers that also write other rows in the same transaction take
+``lock()`` first.
+
+Periods are UTC days and months. A call's spend belongs to the period in
+which it is settled; until then its reservation counts against whichever
+period is current, so a call running over midnight is never uncounted.
+
+This is an application-side budget: it bounds what this site starts, from
+the prices it knows. It is not a cap enforced by the provider. Set a spend
+limit in the provider's own console as well.
 
 A model with no price -- none configured and none in PydanticAI's
 genai-prices table -- is refused unless ASSISTANT_ALLOW_ZERO_PRICE is set,
@@ -25,7 +43,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import timedelta
-from decimal import Decimal
+from decimal import ROUND_UP, Decimal
 from functools import lru_cache
 
 from django.conf import settings
@@ -171,7 +189,8 @@ def reserved_month_cost() -> Decimal:
     return _active().aggregate(s=Sum('reserved_usd'))['s'] or Decimal(0)
 
 
-def _lock():
+def lock():
+    """Serialise with every other ledger write until this transaction ends."""
     if connection.vendor == 'postgresql':
         with connection.cursor() as cursor:
             cursor.execute('SELECT pg_advisory_xact_lock(%s)', [ADMISSION_LOCK_KEY])
@@ -192,19 +211,22 @@ def admit(
     kind: str,
     models,
     reserve_tokens: int,
+    cost_tokens: int | None = None,
     daily_headroom: int | None = None,
     concurrency: bool = False,
 ) -> UsageReservation:
     """Reserve worst-case spend for one call, or raise AdmissionRefused /
-    Unpriced. ``daily_headroom`` (tokens) enables the per-user daily
-    allowance check; ``concurrency`` applies ASSISTANT_MAX_CONCURRENT_TURNS."""
+    Unpriced. ``reserve_tokens`` counts against the user's daily allowance;
+    the money held is for ``cost_tokens`` (default: the same) at the dearest
+    rate. ``daily_headroom`` (tokens) enables the per-user daily allowance
+    check; ``concurrency`` applies ASSISTANT_MAX_CONCURRENT_TURNS."""
     models = list(models)
     rates = worst_rates(models, kind)  # Unpriced before any lock is taken
-    reserved_usd = (rates.worst * reserve_tokens).quantize(Decimal('0.000001'))
+    reserved_usd = (rates.worst * (cost_tokens or reserve_tokens)).quantize(Decimal('0.000001'), ROUND_UP)
     budget = Decimal(str(settings.ASSISTANT_MONTHLY_BUDGET_USD))
 
     with transaction.atomic():
-        _lock()
+        lock()
         _reconcile_expired_locked()
 
         if settled_month_cost() + reserved_month_cost() + reserved_usd > budget:
@@ -241,11 +263,17 @@ def settle(
     estimated: bool = False,
 ) -> UsageEvent | None:
     """Finalize a reservation. Returns the new UsageEvent, or None when
-    nothing new was written: already settled/expired (idempotent), or the
-    call used nothing at all."""
+    nothing new was written: already settled (idempotent), or the call used
+    nothing at all. If the reservation expired meanwhile, its full amount is
+    already charged; reported usage above that is added (reconcile_usage)."""
     with transaction.atomic():
+        lock()
         reservation = UsageReservation.objects.select_for_update().filter(pk=reservation_id).first()
-        if reservation is None or reservation.state != UsageReservation.STATE_ACTIVE:
+        if reservation is None:
+            return None
+        if reservation.state == UsageReservation.STATE_EXPIRED and not estimated:
+            return _adjust_locked(reservation.pk, input_tokens, output_tokens, cost_usd, model)
+        if reservation.state != UsageReservation.STATE_ACTIVE:
             return None
         reservation.state = UsageReservation.STATE_SETTLED
         reservation.settled_at = timezone.now()
@@ -264,6 +292,47 @@ def settle(
             outcome=outcome,
             estimated=estimated,
         )
+
+
+def _adjust_locked(reservation_id, input_tokens, output_tokens, cost_usd, model='') -> UsageEvent | None:
+    base = UsageEvent.objects.filter(reservation_id=reservation_id).first()
+    if base is not None and not base.estimated:
+        return None  # already the provider's own figures
+    if UsageEvent.objects.filter(adjusts_reservation=reservation_id).exists():
+        return None
+    source = base or UsageReservation.objects.filter(pk=reservation_id).first()
+    if source is None:
+        return None
+    # Compared as totals: an expired reservation is recorded as input only.
+    charged = base.input_tokens + base.output_tokens if base else 0
+    extra = max(0, int(input_tokens) + int(output_tokens) - charged)
+    extra_output = min(extra, int(output_tokens))
+    extra_input = extra - extra_output
+    extra_cost = max(Decimal(0), Decimal(str(cost_usd)) - (base.cost_usd if base else 0))
+    if not (extra_input or extra_output or extra_cost):
+        return None  # the estimate covered it; it is kept, never credited back
+    event = UsageEvent.objects.create(
+        user_id=source.user_id, kind=source.kind, model=(model or source.model)[:200],
+        input_tokens=extra_input, output_tokens=extra_output, cost_usd=extra_cost,
+        adjusts_reservation=reservation_id, outcome=UsageEvent.OUTCOME_ADJUSTED, estimated=False,
+    )
+    emit('assistant.usage_adjusted', SUCCESS, reservation=str(reservation_id))
+    return event
+
+
+def reconcile_usage(reservation_id, *, input_tokens: int, output_tokens: int, cost_usd,
+                    model: str = '') -> UsageEvent | None:
+    """Record usage the provider reported for a call that was charged an
+    estimate. Adds the difference when the real figures are higher, at most
+    once; returns the adjustment or None. A lower figure changes nothing: the
+    ledger is append-only and errs towards having spent more."""
+    with transaction.atomic():
+        lock()
+        reservation = UsageReservation.objects.select_for_update().filter(pk=reservation_id).first()
+        if reservation is not None and reservation.state == UsageReservation.STATE_ACTIVE:
+            return settle(reservation_id, input_tokens=input_tokens, output_tokens=output_tokens,
+                          cost_usd=cost_usd, model=model)
+        return _adjust_locked(reservation_id, input_tokens, output_tokens, cost_usd, model)
 
 
 def _reconcile_expired_locked(now=None, limit: int = 500) -> int:
@@ -294,6 +363,7 @@ def _reconcile_expired_locked(now=None, limit: int = 500) -> int:
 
 def reconcile_expired(now=None, limit: int = 500) -> int:
     with transaction.atomic():
+        lock()
         return _reconcile_expired_locked(now, limit)
 
 
@@ -303,8 +373,10 @@ def record_unreserved(user_id, kind: str, *, input_tokens: int, output_tokens: i
     turn's article search). Never skipped silently except for zero usage."""
     if not (input_tokens or output_tokens or cost_usd):
         return None
-    return UsageEvent.objects.create(
-        user_id=user_id, kind=kind, model=(model or '')[:200],
-        input_tokens=max(0, int(input_tokens)), output_tokens=max(0, int(output_tokens)),
-        cost_usd=Decimal(str(cost_usd)), outcome=outcome, estimated=estimated,
-    )
+    with transaction.atomic():
+        lock()
+        return UsageEvent.objects.create(
+            user_id=user_id, kind=kind, model=(model or '')[:200],
+            input_tokens=max(0, int(input_tokens)), output_tokens=max(0, int(output_tokens)),
+            cost_usd=Decimal(str(cost_usd)), outcome=outcome, estimated=estimated,
+        )

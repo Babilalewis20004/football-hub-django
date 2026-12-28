@@ -140,7 +140,30 @@ def redact_pii(text: str) -> str:
 # Rate limit and stream lock (cache)
 # --------------------------------------------------------------------------
 
+def cache_unavailable(exc) -> GuardrailError:
+    """The assistant's request limits and stream lock live in the cache. If
+    it is down they cannot be checked, so the request is refused cleanly
+    (fail closed, IR-07) instead of ending in a server error."""
+    logger.error('Assistant refused a request: cache unavailable (%s)', type(exc).__name__)
+    return GuardrailError(
+        'unavailable', 'The assistant is taking a break for now. Please try again later.', 503, retry_after=60,
+    )
+
+
+def _cache_errors():
+    from redis.exceptions import RedisError
+
+    return (RedisError, OSError)
+
+
 def enforce_rate_limit(user_id: int, now: float | None = None) -> None:
+    try:
+        _count_request(user_id, now)
+    except _cache_errors() as exc:
+        raise cache_unavailable(exc) from exc
+
+
+def _count_request(user_id: int, now: float | None = None) -> None:
     now = time.time() if now is None else now
     windows = (
         ('minute', 60, settings.ASSISTANT_RATE_LIMIT_PER_MINUTE),
@@ -171,11 +194,18 @@ def _lock_key(user_id: int) -> str:
 
 
 async def aacquire_stream_lock(user_id: int) -> bool:
-    return await cache.aadd(_lock_key(user_id), 1, timeout=STREAM_LOCK_SECONDS)
+    try:
+        return await cache.aadd(_lock_key(user_id), 1, timeout=STREAM_LOCK_SECONDS)
+    except _cache_errors() as exc:
+        raise cache_unavailable(exc) from exc
 
 
 async def arelease_stream_lock(user_id: int) -> None:
-    await cache.adelete(_lock_key(user_id))
+    try:
+        await cache.adelete(_lock_key(user_id))
+    except _cache_errors():
+        # Runs while a turn ends; it must not hide the turn's own result.
+        logger.warning('Could not release an assistant stream lock; it expires in %ss', STREAM_LOCK_SECONDS)
 
 
 def rejection_key(day, code: str) -> str:
@@ -212,11 +242,10 @@ def record_usage(user_id, kind: str, *, input_tokens: int, output_tokens: int, c
     """Add spend to the ledger the budgets are computed from. Nothing is
     written for a call that used nothing (e.g. it failed before any model
     request)."""
-    if not (input_tokens or output_tokens or cost_usd):
-        return
-    UsageEvent.objects.create(
-        user_id=user_id, kind=kind, model=model or '',
-        input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost_usd,
+    from . import ledger
+
+    ledger.record_unreserved(
+        user_id, kind, input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost_usd, model=model,
     )
 
 
@@ -247,8 +276,11 @@ def monthly_spend() -> Decimal:
         total = UsageEvent.objects.filter(created_at__gte=month_start).aggregate(s=Sum('cost_usd'))['s']
         return total or Decimal('0')
 
-    # Cached briefly: the cap may overshoot by at most a minute of traffic.
-    return cache.get_or_set(key, compute, timeout=60)
+    # Cached briefly: this is only the cheap pre-check; ledger.admit decides.
+    try:
+        return cache.get_or_set(key, compute, timeout=60)
+    except _cache_errors():
+        return compute()
 
 
 def enforce_monthly_budget() -> None:
@@ -296,6 +328,17 @@ def _refusal(code: str, retry_after: int | None) -> GuardrailError:
     return GuardrailError(code, message, status, retry_after=retry_after)
 
 
+def turn_cost_tokens() -> int:
+    """Tokens a turn could be billed for at worst. The turn limit is checked
+    after each response, so the last request may still run: it resends at
+    most what came before (up to the limit again) and adds one reply. With a
+    fallback model, both models may be billed for the same requests."""
+    from . import ledger
+
+    once = 2 * settings.ASSISTANT_TURN_TOKEN_LIMIT + settings.ASSISTANT_MAX_OUTPUT_TOKENS
+    return once * max(1, len(ledger.turn_models()))
+
+
 def admit_turn(user_id: int):
     """Reserve one turn's worst-case spend (assistant.ledger). Returns the
     reservation id; raises GuardrailError when refused."""
@@ -307,6 +350,7 @@ def admit_turn(user_id: int):
             kind=UsageEvent.KIND_TURN,
             models=ledger.turn_models(),
             reserve_tokens=settings.ASSISTANT_TURN_TOKEN_LIMIT,
+            cost_tokens=turn_cost_tokens(),
             daily_headroom=settings.ASSISTANT_MAX_OUTPUT_TOKENS,
             concurrency=True,
         )

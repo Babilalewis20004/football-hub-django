@@ -231,6 +231,7 @@ class UsageEvent(models.Model):
     OUTCOME_ERROR = 'error'
     OUTCOME_BLOCKED = 'blocked'
     OUTCOME_EXPIRED = 'expired'
+    OUTCOME_ADJUSTED = 'adjusted'
     OUTCOME_CHOICES = [
         ('', 'Unrecorded (before reservations)'),
         (OUTCOME_COMPLETE, 'Complete'),
@@ -238,6 +239,7 @@ class UsageEvent(models.Model):
         (OUTCOME_ERROR, 'Error'),
         (OUTCOME_BLOCKED, 'Blocked by output guardrail'),
         (OUTCOME_EXPIRED, 'Reservation expired (charged at the reserved amount)'),
+        (OUTCOME_ADJUSTED, 'Usage reported after an estimate, above it'),
     ]
 
     user = models.ForeignKey(
@@ -256,10 +258,17 @@ class UsageEvent(models.Model):
     # reconcile racing a late settle) cannot double-charge. Not a foreign
     # key, so pruning old reservations never touches the ledger.
     reservation_id = models.UUIDField(null=True, blank=True, unique=True)
+    # Set instead on an adjustment: usage the provider reported after this
+    # reservation had been charged an estimate. Holds only the part above
+    # the estimate; unique, so there is at most one per reservation.
+    adjusts_reservation = models.UUIDField(null=True, blank=True, unique=True)
     outcome = models.CharField(max_length=10, choices=OUTCOME_CHOICES, blank=True, default='')
     # True when the provider did not report usage (cancelled stream,
     # expired reservation) and the tokens/cost are an estimate.
     estimated = models.BooleanField(default=False)
+    # The account id, set by a database trigger and kept when the account is
+    # deleted and `user` becomes NULL (core migration 0003, IR-06).
+    user_uid = models.BigIntegerField(null=True, blank=True, editable=False)
     # A default rather than auto_now_add, so the backfill migration can set it.
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 

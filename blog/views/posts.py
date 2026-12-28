@@ -35,8 +35,8 @@ def _editor_media(request, form):
     import map, so an enforced script-src never needs 'unsafe-inline'."""
     from js_asset import Media
 
-    nonce = getattr(request, "csp_nonce", "")
-    return Media.from_media(form.media, nonce=str(nonce) if nonce else "")
+    # str() first: the lazy nonce is falsy until something reads it.
+    return Media.from_media(form.media, nonce=str(getattr(request, "csp_nonce", "")))
 
 
 def _form_page(request, form, title, post=None):

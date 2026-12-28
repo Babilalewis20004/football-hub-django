@@ -20,7 +20,7 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from core.security_events import DENIED, SUCCESS, emit
 
-from . import audit, fresh_mfa, grants
+from . import audit, fresh_mfa, grants, superusers
 from .forms import LockoutAwareAdminAuthenticationForm
 from .headers import mark_recovery_response
 from .models import AccountSecurityEvent, CustomUser, LoginAttempt
@@ -86,10 +86,6 @@ def is_privileged_account(user):
     return bool(user.is_superuser or user.is_staff or user.role == "admin")
 
 
-def other_active_superusers(user):
-    return CustomUser.objects.filter(is_superuser=True, is_active=True).exclude(pk=user.pk).exists()
-
-
 class _PrivilegeGuardMixin:
     """Mixed into the admin's user forms by CustomUserAdmin.get_form, which
     sets `_request`. Refuses privilege changes without a fresh MFA proof and
@@ -124,8 +120,15 @@ class _PrivilegeGuardMixin:
                 ("is_superuser" in cleaned and not cleaned["is_superuser"])
                 or ("is_active" in cleaned and not cleaned["is_active"])
             )
-            if loses and not other_active_superusers(instance):
-                raise forms.ValidationError("This is the last active superuser; it cannot be demoted or deactivated.")
+            if loses:
+                # Checked under a lock held until the admin's transaction
+                # ends, so two superusers demoted at once cannot both pass
+                # (IR-05). The database trigger enforces the same rule.
+                try:
+                    superusers.ensure_another_remains(instance)
+                except superusers.LastSuperuser as exc:
+                    emit("admin.last_superuser_refused", DENIED, request=request, target=instance)
+                    raise forms.ValidationError(str(exc)) from None
         return cleaned
 
 
@@ -197,7 +200,7 @@ class CustomUserAdmin(UserAdmin):
             return False
         if is_privileged_account(obj) and not request.user.is_superuser:
             return False
-        if obj.is_superuser and obj.is_active and not other_active_superusers(obj):
+        if obj.is_superuser and obj.is_active and not superusers.others_exist(obj):
             return False
         return True
 
@@ -242,6 +245,12 @@ class CustomUserAdmin(UserAdmin):
                  privilege_fields="user_permissions")
 
     def delete_model(self, request, obj):
+        # Inside delete_view's transaction; see _PrivilegeGuardMixin.clean.
+        try:
+            superusers.ensure_another_remains(obj)
+        except superusers.LastSuperuser:
+            emit("admin.last_superuser_refused", DENIED, request=request, target=obj)
+            raise PermissionDenied from None
         audit.record("admin_user_delete", audit.SUCCESS, actor=request.user, target=obj, ip=get_client_ip(request))
         emit("admin.user_delete", SUCCESS, request=request, target=obj)
         super().delete_model(request, obj)

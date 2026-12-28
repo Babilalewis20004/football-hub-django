@@ -17,6 +17,7 @@ from asgiref.sync import sync_to_async  # noqa: E402
 from django.conf import settings  # noqa: E402
 from django.urls import reverse  # noqa: E402
 from pydantic_ai import Agent, RunContext  # noqa: E402
+from pydantic_ai.exceptions import ModelAPIError  # noqa: E402
 from pydantic_ai.models.fallback import FallbackModel  # noqa: E402
 from pydantic_ai.usage import UsageLimits  # noqa: E402
 
@@ -236,17 +237,30 @@ async def request_human_handoff(ctx: RunContext[AssistantDeps], reason: str) -> 
     )
 
 
-def get_model():
-    """The configured model, wrapped with the fallback model if one is set."""
+def get_model(failures: list | None = None):
+    """The configured model, wrapped with the fallback model if one is set.
+    A primary-model error that led to the fallback is appended to
+    ``failures``: it may have been billed although the turn succeeded."""
     if settings.ASSISTANT_MODEL == LOADTEST_MODEL and settings.ASSISTANT_ALLOW_LOADTEST_MODEL:
         return loadtest_model()
     if settings.ASSISTANT_FALLBACK_MODEL:
-        return FallbackModel(settings.ASSISTANT_MODEL, settings.ASSISTANT_FALLBACK_MODEL)
+        def fall_back(exc: Exception) -> bool:
+            if failures is not None:
+                failures.append(exc)
+            return isinstance(exc, ModelAPIError)
+
+        return FallbackModel(settings.ASSISTANT_MODEL, settings.ASSISTANT_FALLBACK_MODEL, fallback_on=fall_back)
     return settings.ASSISTANT_MODEL
 
 
 def model_settings() -> dict:
-    return {'max_tokens': settings.ASSISTANT_MAX_OUTPUT_TOKENS}
+    return {
+        'max_tokens': settings.ASSISTANT_MAX_OUTPUT_TOKENS,
+        # One attempt per request: the provider SDKs' own silent retries
+        # (two by default) could each be billed without the ledger knowing.
+        'max_retries': 0,
+        'request_timeout': settings.ASSISTANT_REQUEST_TIMEOUT_SECONDS,
+    }
 
 
 def usage_limits() -> UsageLimits:

@@ -31,7 +31,8 @@ EDITOR_EXTENSIONS = {
     "BulletList": True, "OrderedList": True, "ListItem": True,
     "Blockquote": True, "HorizontalRule": True, "HardBreak": True,
     "Link": {"protocols": ["https", "http", "mailto"], "enableTarget": False},
-    "Table": True,
+    # Table needs its parts: without them the editor fails to start.
+    "Table": True, "TableRow": True, "TableCell": True, "TableHeader": True,
     "History": True,
 }
 

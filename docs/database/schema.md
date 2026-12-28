@@ -2,7 +2,7 @@
 
 Engine: **PostgreSQL** only (`config/settings.py` → `DATABASES.default.ENGINE = 'django.db.backends.postgresql'`, config supplied via `DB_NAME`/`DB_USER`/`DB_PASSWORD`/`DB_HOST`/`DB_PORT` env vars, read with `python-decouple`). SQLite is not used anywhere — `db.sqlite3` is gitignored defensively but no code path creates or reads one; tests run against the same `postgresql` engine defined in settings.
 
-All tables below are current as of migrations: `blog` 0001–0015, `users` 0001–0005, `chat` 0001–0003, `pages` 0001–0002, `assistant` 0001–0003.
+All tables below are current as of migrations: `blog` 0001–0017, `users` 0001–0008, `chat` 0001–0003, `pages` 0001–0002, `assistant` 0001–0005, `core` 0001–0003. The account-recovery tables of `users.0007` (`RecoveryAddress`, `AccountSecurityGrant`) and `core.OutboxEvent` are documented on their model classes.
 
 ## `users` app
 
@@ -47,6 +47,30 @@ Migration `0006_loginthrottle`. Failed-login counters for one account name or on
 | `lockouts` | PositiveIntegerField | default `0` | Recent lockouts, for the capped escalation |
 | `last_locked_at` | DateTimeField | null | |
 | `updated_at` | DateTimeField | auto_now, db_index | Used by `manage.py login_throttle prune` |
+
+### `AccountSecurityEvent` (table: `users_accountsecurityevent`)
+
+Append-only audit record of account-security changes (`users.audit`). `actor_id` / `target_id` are `SET_NULL` foreign keys. `actor_uid` / `target_uid` (BigInteger, null; migration `core.0003`) hold the same ids as plain numbers: a trigger sets them on insert, no update can change them, and they remain when an account is deleted. Never holds a password, code, token or key.
+
+### `MfaKey` (table: `users_mfakey`)
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `kind` | CharField(8) | choices: `seed`, `pepper`; unique with `key_id` | |
+| `key_id` | CharField(8) | | Matches the id in the key file |
+| `state` | CharField(8) | choices: `active`, `readable`, `retired`; one `active` per kind (`users_mfakey_one_active`) | A trigger refuses writes under any key that is not usable |
+| `fingerprint` | CharField(16) | | Detects a different key under the same id. The key itself is never stored |
+| `changed_at` | DateTimeField | auto_now | |
+
+### `RecoveryCodeDigest` (table: `users_recoverycodedigest`)
+
+| Field | Type | Constraints | Notes |
+|---|---|---|---|
+| `token_id` | OneToOne → `otp_static.StaticToken` | PK, on_delete=CASCADE | Goes when the code is used or replaced |
+| `pepper_id` | CharField(8) | db_index | Empty only in explicit local development mode |
+| `digest` | CharField(64) | | HMAC-SHA-256 over account, device and code |
+
+See [MFA key management](../security/mfa-key-management.md).
 
 ## `blog` app
 
@@ -213,6 +237,10 @@ Migration `0003_usageevent`, which also backfills one row per existing assistant
 | `model` | CharField(200) | blank | |
 | `input_tokens` / `output_tokens` | PositiveIntegerField | default 0 | |
 | `cost_usd` | DecimalField(12, 6) | default 0 | |
+| `reservation_id` | UUIDField | unique, null | The budget reservation this row settled |
+| `adjusts_reservation` | UUIDField | unique, null | Set on the one correcting row written when an earlier charge turned out wrong |
+| `outcome` / `estimated` | CharField(10) / BooleanField | | `estimated` = the provider's usage was not known, so the reserved amount was charged |
+| `user_uid` | BigIntegerField | null | Account id as a plain number, set by trigger; survives account deletion |
 | `created_at` | DateTimeField | default `timezone.now`, db_index | Index `assistant_usage_user_time` on (`user`, `created_at`) |
 
 The append-only spend ledger that the per-user daily token budget and the site-wide monthly spend cap are computed from (`assistant.guardrails`). Deliberately **not** linked to `Conversation` and holding no text: readers can delete their conversations (which cascades to `Message`), and a ledger stored there would let them reset their own budget. Rows outlive account deletion so the month's spend stays accurate.
@@ -247,10 +275,11 @@ The append-only spend ledger that the per-user daily token budget and the site-w
 
 | App | Migrations |
 |---|---|
-| `blog` | `0001_initial` → `0002_post_views_bookmark` → `0003_comment_parent` → `0004_post_seo_description_post_seo_title` → `0005_post_likes` → `0006_post_excerpt_alter_post_category_and_more` → `0007_alter_category_options_alter_bookmark_post_and_more` → `0008_alter_bookmark_unique_together_and_more` → `0009_post_bookmarks` → `0010_alter_post_options_and_more` → `0011_alter_post_options_post_blog_post_views_9a8dee_idx_and_more` → `0012_alter_post_options` → `0013_post_is_approved_post_status_alter_post_is_published` → `0014_notification` → `0015_post_editor_feedback_post_published_at_and_more` |
-| `users` | `0001_initial` → `0002_customuser_role` → `0003_loginattempt` → `0004_alter_customuser_avatar` → `0005_alter_customuser_role` |
+| `blog` | `0001_initial` → `0002_post_views_bookmark` → `0003_comment_parent` → `0004_post_seo_description_post_seo_title` → `0005_post_likes` → `0006_post_excerpt_alter_post_category_and_more` → `0007_alter_category_options_alter_bookmark_post_and_more` → `0008_alter_bookmark_unique_together_and_more` → `0009_post_bookmarks` → `0010_alter_post_options_and_more` → `0011_alter_post_options_post_blog_post_views_9a8dee_idx_and_more` → `0012_alter_post_options` → `0013_post_is_approved_post_status_alter_post_is_published` → `0014_notification` → `0015_post_editor_feedback_post_published_at_and_more` → `0016_post_revision_binding` → `0017_backfill_approved_revision` |
+| `users` | `0001_initial` → `0002_customuser_role` → `0003_loginattempt` → `0004_alter_customuser_avatar` → `0005_alter_customuser_role` → `0006_loginthrottle` → `0007_w1b_account_recovery` → `0008_rfr1_mfa_keys_and_superuser_guard` |
 | `chat` | `0001_initial` → `0002_assistant_handoff` → `0003_retire_legacy_widget` |
-| `assistant` | `0001_initial` → `0002_conversations` → `0003_usageevent` |
+| `assistant` | `0001_initial` → `0002_conversations` → `0003_usageevent` → `0004_usage_reservations_chunk_revision` → `0005_usage_attribution_and_adjustments` |
 | `pages` | `0001_initial` → `0002_subscriber` |
+| `core` | `0001_initial` → `0002_append_only_ledgers` → `0003_audit_attribution` |
 
 This confirms the editorial workflow (`status`, `editor_feedback`, `published_at`, `telegram_announced_at`), 2FA/lockout audit trail, and Telegram integration were all added incrementally after the apps' initial creation — see `git log` for exact dates if needed (not duplicated here per the "don't restate git history" guidance).

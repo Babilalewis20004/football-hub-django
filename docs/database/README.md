@@ -13,7 +13,7 @@ Football Hub persists data in a single **PostgreSQL** database via the Django OR
 
 | Django app | Models |
 |---|---|
-| `users` | `CustomUser` (custom `AUTH_USER_MODEL`), `LoginAttempt` |
+| `users` | `CustomUser` (custom `AUTH_USER_MODEL`), `LoginAttempt`, `LoginThrottle`, `RecoveryAddress`, `AccountSecurityGrant`, `AccountSecurityEvent`, `MfaKey`, `RecoveryCodeDigest` |
 | `blog` | `Category`, `Post`, `Comment`, `Bookmark`, `Notification` |
 | `chat` | `ChatSession`, `ChatMessage` |
 | `pages` | `Feedback`, `Subscriber` |

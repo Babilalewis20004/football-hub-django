@@ -22,6 +22,8 @@
 | `Conversation.user` | `CustomUser` | CASCADE | `assistant_conversations` | No | Account deletion removes the reader's assistant history |
 | `Message.conversation` | `Conversation` | CASCADE | `messages` | No | Readers can delete their own conversations, and with them every message |
 | `UsageEvent.user` | `CustomUser` | **SET_NULL** | (none: `+`) | Yes | Spend survives conversation and account deletion, so budgets can't be reset by deleting data |
+| `RecoveryCodeDigest.token` | `otp_static.StaticToken` | CASCADE | `recovery_digest` | No | A used or replaced code takes its digest with it |
+| `AccountSecurityEvent.actor` / `.target` | `CustomUser` | **SET_NULL** | (none: `+`) | Yes | `actor_uid` / `target_uid` keep the ids as plain numbers |
 | `LoginAttempt.username` | *(none — plain string)* | n/a | n/a | n/a | Deliberately not a FK; see [schema.md](schema.md) |
 
 ## Many-to-many relationships
