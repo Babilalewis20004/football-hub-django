@@ -185,8 +185,16 @@ class AsgiStackTests(R1SocketTestCase):
     """Through config.asgi.application: origin validation, cookie session
     middleware and object authorization are all still in force."""
 
+    def setUp(self):
+        super().setUp()
+        # config.asgi read ALLOWED_HOSTS when it was first imported, before the
+        # test runner added "testserver": use a host the origin check allows.
+        allowed = application.application_mapping["websocket"].allowed_origins
+        self.host = next(h for h in allowed if h != "*" and not h.startswith("."))
+        self.same_origin = f"http://{self.host}"
+
     async def handshake(self, path, *, origin, session_key=None):
-        headers = [(b"host", b"testserver"), (b"origin", origin.encode())]
+        headers = [(b"host", self.host.encode()), (b"origin", origin.encode())]
         if session_key:
             headers.append((b"cookie", f"{settings.SESSION_COOKIE_NAME}={session_key}".encode()))
         communicator = WebsocketCommunicator(application, path, headers=headers)
@@ -201,15 +209,15 @@ class AsgiStackTests(R1SocketTestCase):
 
     async def test_same_origin_owner_is_accepted(self):
         session = await sync_to_async(logged_in_session)(self.visitor)
-        self.assertTrue(await self.handshake(self.room, origin="http://testserver", session_key=session.session_key))
+        self.assertTrue(await self.handshake(self.room, origin=self.same_origin, session_key=session.session_key))
 
     async def test_wrong_owner_and_anonymous_are_refused(self):
         stranger = await sync_to_async(User.objects.create_user)(username="r1-stranger", password="Synthetic-R1-s!")
         session = await sync_to_async(logged_in_session)(stranger)
-        self.assertFalse(await self.handshake(self.room, origin="http://testserver", session_key=session.session_key))
-        self.assertFalse(await self.handshake("/ws/chat/support/", origin="http://testserver", session_key=session.session_key))
-        self.assertFalse(await self.handshake(self.room, origin="http://testserver"))
+        self.assertFalse(await self.handshake(self.room, origin=self.same_origin, session_key=session.session_key))
+        self.assertFalse(await self.handshake("/ws/chat/support/", origin=self.same_origin, session_key=session.session_key))
+        self.assertFalse(await self.handshake(self.room, origin=self.same_origin))
 
     async def test_pending_mfa_staff_are_refused(self):
         session = await sync_to_async(logged_in_session)(self.agent)
-        self.assertFalse(await self.handshake("/ws/chat/support/", origin="http://testserver", session_key=session.session_key))
+        self.assertFalse(await self.handshake("/ws/chat/support/", origin=self.same_origin, session_key=session.session_key))
