@@ -141,6 +141,9 @@ services:
       DB_PASSWORD_FILE: /run/secrets/postgres_migrator_password
       DJANGO_MIGRATE: "1"
       DJANGO_COLLECTSTATIC: "0"
+      # Schema changes may legitimately run longer than the application's
+      # per-statement cap (DB_STATEMENT_TIMEOUT_MS, config/settings.py).
+      DB_STATEMENT_TIMEOUT_MS: "0"
       # Migrations need no Redis.
       REDIS_URL: ""
     secrets:

@@ -1,0 +1,21 @@
+# HTTPS on this host (consolidated brief J). Combine with the production
+# files:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#                  -f docker-compose.tls.yml up -d
+#
+# Expects ./.tls/fullchain.pem and ./.tls/privkey.pem (a real certificate
+# for the site's host name; never commit them - .tls/ is git-ignored), and
+# in .env: TRUST_X_FORWARDED_PROTO=True, SECURE_SSL_REDIRECT=True,
+# SESSION_COOKIE_SECURE=True, CSRF_COOKIE_SECURE=True, SECURE_HSTS_SECONDS
+# (start small, e.g. 300, then 31536000). See DEPLOYMENT-SECURITY-GUIDE.
+
+services:
+  nginx:
+    volumes:
+      - ./docker/nginx/tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./.tls:/etc/nginx/tls:ro
+      - media_data:/app/media:ro
+    ports: !override
+      - "${NGINX_HTTP_BIND:-127.0.0.1}:80:80"
+      - "${NGINX_HTTPS_BIND:-127.0.0.1}:443:443"

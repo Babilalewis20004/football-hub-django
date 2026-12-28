@@ -37,7 +37,10 @@ def secret(name, default=None):
     return config(name, default=default)
 
 
-SECRET_KEY = config("SECRET_KEY")
+# SECRET_KEY, or (recommended in Docker) the file SECRET_KEY_FILE points to,
+# a Compose secret under /run/secrets (consolidated brief J): the key then
+# never appears in the container's environment or `docker inspect`.
+SECRET_KEY = secret("SECRET_KEY")
 
 DEBUG = config("DEBUG", default=False, cast=bool)
 
@@ -48,7 +51,7 @@ DEBUG = config("DEBUG", default=False, cast=bool)
 # '#', a character Django-generated keys can contain.
 SECRET_KEY_FALLBACKS = [
     key.strip()
-    for key in config("SECRET_KEY_FALLBACKS", default="").split(",")
+    for key in secret("SECRET_KEY_FALLBACKS", default="").replace("\n", ",").split(",")
     if key.strip()
 ]
 
@@ -57,10 +60,18 @@ SECRET_KEY_FALLBACKS = [
 validate_secret_key(SECRET_KEY, DEBUG)
 validate_secret_key_fallbacks(SECRET_KEY_FALLBACKS, DEBUG)
 
-ALLOWED_HOSTS = config(
-    "ALLOWED_HOSTS",
-    default="127.0.0.1,localhost"
-).split(",")
+ALLOWED_HOSTS = [
+    host.strip() for host in config("ALLOWED_HOSTS", default="127.0.0.1,localhost").split(",") if host.strip()
+]
+
+# Origins (scheme://host[:port]) trusted for unsafe requests besides the
+# request's own host - needed only when the site is reached through another
+# origin (e.g. a TLS proxy that rewrites Host). Comma-separated; empty by
+# default. core.checks rejects wildcards and plain-HTTP origins when HTTPS
+# is enforced.
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in config("CSRF_TRUSTED_ORIGINS", default="").split(",") if origin.strip()
+]
 
 # django_prose_editor.W004 asks for sanitize=True on ProseEditorField. Post
 # content is sanitized instead by blog.sanitize.clean_html (an explicit nh3
@@ -422,6 +433,22 @@ DATABASES = {
 
         'PORT':
         config('DB_PORT'),
+
+        # Re-check a pooled connection before use instead of failing the
+        # first request after a database restart.
+        'CONN_HEALTH_CHECKS': True,
+
+        'OPTIONS': {
+            # "require" or stricter once the database is reached over a
+            # network you do not control (consolidated brief J); libpq's
+            # "prefer" by default, so the local Compose stack is unchanged.
+            'sslmode': config('DB_SSLMODE', default='prefer'),
+            'connect_timeout': config('DB_CONNECT_TIMEOUT', default=10, cast=int),
+            # Server-side cap per statement for the application role
+            # (milliseconds; 0 = none). The entrypoint runs migrations with
+            # 0, so long schema changes are not cut off.
+            'options': f"-c statement_timeout={config('DB_STATEMENT_TIMEOUT_MS', default=30000, cast=int)}",
+        },
     }
 }
 
@@ -810,6 +837,19 @@ SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=False, cast=bool)
 SESSION_COOKIE_SECURE = config("SESSION_COOKIE_SECURE", default=False, cast=bool)
 CSRF_COOKIE_SECURE = config("CSRF_COOKIE_SECURE", default=False, cast=bool)
 SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=0, cast=int)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = config("SECURE_HSTS_INCLUDE_SUBDOMAINS", default=False, cast=bool)
+SECURE_HSTS_PRELOAD = config("SECURE_HSTS_PRELOAD", default=False, cast=bool)
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SAMESITE = "Lax"
+
+# Behind the bundled nginx (or another proxy that *overwrites*
+# X-Forwarded-Proto), set TRUST_X_FORWARDED_PROTO=True so Django sees HTTPS
+# requests as secure (secure cookies, SECURE_SSL_REDIRECT, CSRF referer
+# checks). Never enable it when clients can reach Daphne directly: the
+# header would then be client-controlled. X-Forwarded-Host is never trusted.
+if config("TRUST_X_FORWARDED_PROTO", default=False, cast=bool):
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+USE_X_FORWARDED_HOST = False
 
 # Permissions-Policy (PT-03): features this site never uses are disabled
 # for it and anything it embeds (core.headers.SecurityHeadersMiddleware).
@@ -828,7 +868,7 @@ PERMISSIONS_POLICY = (
 # reserved legacy django-csp<4.0 setting name and trips its migration check.)
 CSP_VIOLATION_REPORT_PATH = config("CSP_VIOLATION_REPORT_PATH", default="/csp-report/")
 
-CONTENT_SECURITY_POLICY_REPORT_ONLY = {
+_CSP_POLICY = {
     "DIRECTIVES": {
         "default-src": [SELF],
 
@@ -871,5 +911,13 @@ CONTENT_SECURITY_POLICY_REPORT_ONLY = {
         "report-uri": [CSP_VIOLATION_REPORT_PATH],
     },
 }
+
+# CSP_ENFORCE=True sends the same policy as an enforced
+# Content-Security-Policy (PT-03); by default it stays Report-Only, as
+# before, until reports from real traffic are reviewed (CSP_NOTES.md).
+if config("CSP_ENFORCE", default=False, cast=bool):
+    CONTENT_SECURITY_POLICY = _CSP_POLICY
+else:
+    CONTENT_SECURITY_POLICY_REPORT_ONLY = _CSP_POLICY
 
 

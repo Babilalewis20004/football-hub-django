@@ -327,7 +327,9 @@ class TM11RedisAuthenticationTests(SimpleTestCase):
             with self.subTest(user=user):
                 self.assertNotIn('+@pubsub', users[user])
                 self.assertFalse([r for r in users[user] if r.startswith('&')])
-        self.assertEqual([r for r in users['fh_rq'] if r.startswith('&')], ['&rq:*'])
+        # Consolidated brief J narrowed fh_rq from '&rq:*' to RQ's pubsub
+        # channels only; this is a tightening of the W0 rule, not a relaxation.
+        self.assertEqual([r for r in users['fh_rq'] if r.startswith('&')], ['&rq:pubsub:*'])
         self.assertNotIn('allchannels', users['fh_rq'])
 
     def test_application_users_get_no_admin_or_server_scripting_commands(self):
@@ -426,8 +428,12 @@ class TM11RedisClientCredentialTests(SimpleTestCase):
         self.assertEqual(out['channels_user'], 'fh_channels')
         self.assertTrue(out['channels_pw_ok'])
         self.assertEqual(out['channels_address'], 'redis://redis:6379/0')
+        # The socket timeouts were added deliberately (W1-A R2-3: a stalled
+        # Redis must not hang workers); the credential fields are unchanged.
         self.assertEqual(out['rq'], {'HOST': 'redis', 'PORT': 6379, 'DB': 2, 'USERNAME': 'fh_rq',
-                                     'PASSWORD': True, 'SSL': False, 'DEFAULT_TIMEOUT': 300})
+                                     'PASSWORD': True, 'SSL': False, 'DEFAULT_TIMEOUT': 300,
+                                     'REDIS_CLIENT_KWARGS': {'socket_timeout': 5.0,
+                                                             'socket_connect_timeout': 5.0}})
 
     def test_credentials_never_go_into_a_url(self):
         out = self.run_probe(
@@ -443,7 +449,10 @@ class TM11RedisClientCredentialTests(SimpleTestCase):
         out = self.run_probe(REDIS_URL='redis://localhost:6379/0')
         self.assertIsNone(out['cache_user'])
         self.assertIsNone(out['channels_user'])
-        self.assertEqual(out['rq'], {'URL': 'redis://localhost:6379/2', 'DEFAULT_TIMEOUT': 300})
+        # Query string: the deliberate W1-A R2-3 socket timeouts; still no credentials.
+        self.assertEqual(out['rq'], {'URL': 'redis://localhost:6379/2'
+                                            '?socket_timeout=5.0&socket_connect_timeout=5.0',
+                                     'DEFAULT_TIMEOUT': 300})
 
     def test_debug_pages_mask_redis_passwords(self):
         cleanse = SafeExceptionReporterFilter().cleanse_setting

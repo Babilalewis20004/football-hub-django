@@ -20,6 +20,7 @@ when it initialises an empty data directory, so replacing a file later does
 not change a password in an existing database (see docs/docker.md).
 """
 import argparse
+import base64
 import os
 import secrets
 import sys
@@ -36,6 +37,16 @@ NAMES = (
     'redis_rq_password',            # ACL user fh_rq; web and worker
     'redis_ops_password',           # ACL user fh_ops; redis healthcheck only
 )
+
+# Used only with docker-compose.secrets.yml (consolidated brief J/K). Created
+# alongside the others, never overwritten; `--check` reports them separately
+# because a deployment without that override does not need them.
+OPTIONAL_NAMES = {
+    'django_secret_key': lambda: secrets.token_urlsafe(50),
+    # users.mfa_secrets keyrings: "<id>:<base64 of 32 bytes>", first line active.
+    'mfa_seed_keys': lambda: 'k1:' + base64.b64encode(secrets.token_bytes(32)).decode('ascii') + '\n',
+    'mfa_code_peppers': lambda: 'a:' + base64.b64encode(secrets.token_bytes(32)).decode('ascii') + '\n',
+}
 
 
 def main():
@@ -64,6 +75,19 @@ def main():
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         with os.fdopen(fd, 'w', encoding='ascii', newline='') as fh:
             fh.write(secrets.token_urlsafe(32))
+        print(f'{name}: created')
+
+    for name, make in OPTIONAL_NAMES.items():
+        path = SECRETS_DIR / name
+        if path.exists() and path.stat().st_size > 0:
+            print(f'{name}: present (docker-compose.secrets.yml)')
+            continue
+        if args.check:
+            print(f'{name}: missing (only needed with docker-compose.secrets.yml)')
+            continue
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, 'w', encoding='ascii', newline='') as fh:
+            fh.write(make())
         print(f'{name}: created')
 
     if missing:
