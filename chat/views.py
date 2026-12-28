@@ -2,24 +2,32 @@ import logging
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
-from django.http import HttpResponseForbidden, JsonResponse
+from django.http import Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from .models import CHAT_MESSAGE_MAX_CHARS, ChatSession
-from .permissions import is_support_agent, support_agent_required
+from core.security_events import DENIED, SUCCESS, emit
+
+from .permissions import can_access_session, support_agent_required, visible_sessions
 from .services import SUPPORT_GROUP, get_unread_count, notify_support, release_handoff
 
 logger = logging.getLogger('chat')
 
 
+# Longest history the JSON endpoint returns (newest kept). Bounded so one
+# request cannot pull an arbitrarily long chat (consolidated brief C).
+CHAT_HISTORY_LIMIT = 500
+
+
 def _can_access_session(request, session):
-    """Support staff, or the logged-in visitor the chat belongs to. Chats
-    are only opened by an assistant handoff (chat.services.create_handoff),
-    so every visitor has an account."""
-    user = request.user
-    return is_support_agent(user) or (user.is_authenticated and session.visitor_id == user.id)
+    """The visitor the chat belongs to, the agent it is assigned to (or any
+    agent while it is unassigned) and supervisors - chat.permissions."""
+    allowed = can_access_session(request.user, session)
+    if not allowed:
+        emit("chat.access_denied", DENIED, request=request, chat_id=session.pk)
+    return allowed
 
 
 # ---------------------------------------------------------
@@ -43,7 +51,7 @@ def chat_messages(request, session_id):
                 'is_staff_message': message.is_staff_message,
                 'timestamp': message.created_at.isoformat(),
             }
-            for message in session.messages.all()
+            for message in reversed(list(session.messages.order_by('-created_at', '-id')[:CHAT_HISTORY_LIMIT]))
         ],
     })
 
@@ -59,7 +67,8 @@ def close_chat(request, session_id):
     session.save(update_fields=['status', 'updated_at'])
     release_handoff(session)
 
-    logger.info('Chat session #%s closed by %s', session.id, request.user)
+    logger.info('Chat session #%s closed by user %s', session.id, request.user.pk)
+    emit("chat.close", SUCCESS, request=request, chat_id=session.id)
 
     channel_layer = get_channel_layer()
     if channel_layer is not None:
@@ -77,7 +86,7 @@ def close_chat(request, session_id):
         )
         async_to_sync(channel_layer.group_send)(
             SUPPORT_GROUP,
-            {'type': 'session.closed', 'session_id': session.id},
+            {'type': 'session.closed', 'session_id': session.id, 'agent_id': session.agent_id},
         )
 
     notify_support({'type': 'unread.count', 'count': get_unread_count()})
@@ -91,12 +100,13 @@ def close_chat(request, session_id):
 
 @support_agent_required
 def support_inbox(request):
-    sessions = (
+    sessions = visible_sessions(
+        request.user,
         ChatSession.objects
         .filter(status='open')
         .select_related('agent', 'visitor', 'conversation')
-        .prefetch_related('messages')
-    )
+        .prefetch_related('messages'),
+    )[:200]
 
     return render(
         request,
@@ -111,6 +121,9 @@ def support_inbox(request):
 @support_agent_required
 def support_chat_room(request, session_id):
     session = get_object_or_404(ChatSession, pk=session_id)
+    if not _can_access_session(request, session):
+        # Assigned to another agent: indistinguishable from a missing chat.
+        raise Http404("No chat matches the given query.")
     # Not `messages`: that name belongs to django.contrib.messages, which
     # base.html renders as alert banners.
     chat_messages = session.messages.all()

@@ -8,6 +8,7 @@ urlpatterns = [
 
     path('2fa/setup/', views.two_factor_setup, name='two_factor_setup'),
     path('2fa/verify/', views.two_factor_verify, name='two_factor_verify'),
+    path('2fa/reauth/', views.two_factor_reauth, name='two_factor_reauth'),
     path('2fa/disable/', views.two_factor_disable, name='two_factor_disable'),
     path(
         '2fa/recovery-codes/regenerate/',

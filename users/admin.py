@@ -1,4 +1,5 @@
 # Register your models here.
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin
 from django.core.exceptions import PermissionDenied
@@ -17,7 +18,9 @@ import django_otp.plugins.otp_totp.admin as otp_totp_admin
 from django_otp.plugins.otp_static.models import StaticDevice
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
-from . import audit, grants
+from core.security_events import DENIED, SUCCESS, emit
+
+from . import audit, fresh_mfa, grants
 from .forms import LockoutAwareAdminAuthenticationForm
 from .headers import mark_recovery_response
 from .models import AccountSecurityEvent, CustomUser, LoginAttempt
@@ -72,6 +75,60 @@ def _drop_groups_field(fieldsets):
     return tuple(rebuilt)
 
 
+# Fields that change what an account may do. Only superusers edit them, and
+# only with a fresh MFA proof (users.fresh_mfa); every change is audited.
+PRIVILEGE_FIELDS = ("is_active", "is_staff", "is_superuser", "role", "user_permissions")
+SUPERUSER_ONLY_FIELDS = ("is_staff", "is_superuser", "user_permissions")
+
+
+def is_privileged_account(user):
+    """Accounts only a superuser may change, deactivate or delete."""
+    return bool(user.is_superuser or user.is_staff or user.role == "admin")
+
+
+def other_active_superusers(user):
+    return CustomUser.objects.filter(is_superuser=True, is_active=True).exclude(pk=user.pk).exists()
+
+
+class _PrivilegeGuardMixin:
+    """Mixed into the admin's user forms by CustomUserAdmin.get_form, which
+    sets `_request`. Refuses privilege changes without a fresh MFA proof and
+    any change that would leave no active superuser."""
+
+    _request = None
+
+    def privilege_changes(self):
+        return [name for name in PRIVILEGE_FIELDS if name in self.changed_data]
+
+    def clean(self):
+        cleaned = super().clean()
+        request = self._request
+        if (request is not None and not request.user.is_superuser
+                and "role" in self.changed_data and cleaned.get("role") == "admin"):
+            # Server-side backstop for the restricted choice list above:
+            # only a superuser assigns the Admin role.
+            emit("admin.role_escalation_refused", DENIED, request=request, target=self.instance)
+            raise forms.ValidationError("Only a superuser can assign the Admin role.")
+        changes = self.privilege_changes()
+        if changes and request is not None and not fresh_mfa.is_fresh(request):
+            emit("admin.fresh_mfa_required", DENIED, request=request, target=self.instance,
+                 action="privilege_change")
+            raise forms.ValidationError(format_html(
+                'Changing roles, staff status, superuser status, permissions or the active flag '
+                'needs a fresh authenticator check. <a href="{}">Confirm it\'s you</a>, then submit again.',
+                fresh_mfa.reauth_url(request.get_full_path()),
+            ))
+        instance = self.instance
+        if instance.pk and instance.is_superuser and instance.is_active:
+            loses = (
+                ("is_superuser" in cleaned and not cleaned["is_superuser"])
+                or ("is_active" in cleaned and not cleaned["is_active"])
+            )
+            if loses and not other_active_superusers(instance):
+                raise forms.ValidationError("This is the last active superuser; it cannot be demoted or deactivated.")
+        return cleaned
+
+
 @admin.register(CustomUser)
 class CustomUserAdmin(UserAdmin):
     list_display = (
@@ -99,10 +156,96 @@ class CustomUserAdmin(UserAdmin):
         existing path for creating/promoting Admins in this project.
         """
         form = super().get_form(request, obj, **kwargs)
+        # Subclass first: ModelFormMetaclass rebuilds base_fields for the new
+        # class from the model, so a restriction applied to the parent's
+        # fields would be lost (consolidated Phase 3 F-12).
+        form = type(form.__name__, (_PrivilegeGuardMixin, form), {"_request": request})
         role_field = form.base_fields.get("role")
         if role_field is not None and not request.user.is_superuser:
             role_field.choices = NON_ADMIN_ROLE_CHOICES
         return form
+
+    # --- object-level authority (consolidated brief A) ------------------------
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = tuple(super().get_readonly_fields(request, obj))
+        if obj is not None and request.user.is_superuser:
+            readonly += ("mfa_controls",)
+        if not request.user.is_superuser:
+            # The stock Permissions fieldset would let any account holding
+            # users.change_customuser make itself (or anyone) staff or
+            # superuser, or grant itself arbitrary permissions.
+            readonly += SUPERUSER_ONLY_FIELDS
+        return readonly
+
+    def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
+        if obj is None or request.user.is_superuser:
+            return True
+        # A non-superuser may edit ordinary accounts and their own (with the
+        # privilege fields read-only), never another privileged account -
+        # which would include setting its password.
+        return obj.pk == request.user.pk or not is_privileged_account(obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
+        if obj is None:
+            return True
+        if obj.pk == request.user.pk:
+            return False
+        if is_privileged_account(obj) and not request.user.is_superuser:
+            return False
+        if obj.is_superuser and obj.is_active and not other_active_superusers(obj):
+            return False
+        return True
+
+    def get_actions(self, request):
+        # Django's bulk delete checks only the model permission, not each
+        # selected account; deletion is one account at a time.
+        actions = super().get_actions(request)
+        actions.pop("delete_selected", None)
+        return actions
+
+    def _require_fresh(self, request, action):
+        if fresh_mfa.is_fresh(request):
+            return None
+        emit("admin.fresh_mfa_required", DENIED, request=request, action=action)
+        self.message_user(request, "Confirm it's you before this action.", messages.WARNING)
+        return redirect(fresh_mfa.reauth_url(request.get_full_path()))
+
+    def add_view(self, request, form_url="", extra_context=None):
+        return self._require_fresh(request, "user_add") or super().add_view(request, form_url, extra_context)
+
+    def delete_view(self, request, object_id, extra_context=None):
+        return self._require_fresh(request, "user_delete") or super().delete_view(request, object_id, extra_context)
+
+    def user_change_password(self, request, id, form_url=""):
+        return self._require_fresh(request, "password_change") or super().user_change_password(request, id, form_url)
+
+    def save_model(self, request, obj, form, change):
+        changes = form.privilege_changes() if hasattr(form, "privilege_changes") else []
+        super().save_model(request, obj, form, change)
+        if changes:
+            audit.record("admin_privilege_change", audit.SUCCESS, actor=request.user, target=obj,
+                         ip=get_client_ip(request), fields_changed=",".join(changes))
+        emit("admin.user_change", SUCCESS, request=request, target=obj,
+             created=not change, privilege_fields=",".join(changes))
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        if "user_permissions" in getattr(form, "changed_data", ()):
+            # The m2m is written after save_model; the socket re-check from
+            # users.signals covers it, this records who did it.
+            emit("admin.user_change", SUCCESS, request=request, target=form.instance,
+                 privilege_fields="user_permissions")
+
+    def delete_model(self, request, obj):
+        audit.record("admin_user_delete", audit.SUCCESS, actor=request.user, target=obj, ip=get_client_ip(request))
+        emit("admin.user_delete", SUCCESS, request=request, target=obj)
+        super().delete_model(request, obj)
+
 
     @admin.display(boolean=True, description="2FA enabled")
     def has_2fa_enabled(self, obj):
@@ -139,12 +282,6 @@ class CustomUserAdmin(UserAdmin):
         if obj is not None and request.user.is_superuser:
             fieldsets = tuple(fieldsets) + (("Two-factor authentication", {"fields": ("mfa_controls",)}),)
         return fieldsets
-
-    def get_readonly_fields(self, request, obj=None):
-        readonly = tuple(super().get_readonly_fields(request, obj))
-        if obj is not None and request.user.is_superuser:
-            readonly += ("mfa_controls",)
-        return readonly
 
     @admin.display(description="MFA")
     def mfa_controls(self, obj):
@@ -282,3 +419,64 @@ class AccountSecurityEventAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+# --- Groups (consolidated brief A) ---------------------------------------------------
+#
+# Group membership is how roles carry permissions (blog.roles). The stock
+# GroupAdmin lets anyone with auth.change_group add any permission to any
+# group - including the groups every editor or author belongs to. Groups are
+# superuser-only here; the five role groups are read-only (their permissions
+# come from blog.roles through `manage.py setup_roles`), and changes to other
+# groups need a fresh MFA proof and are audited.
+
+from django.contrib.auth.admin import GroupAdmin as _StockGroupAdmin  # noqa: E402
+from django.contrib.auth.models import Group  # noqa: E402
+
+from blog.roles import ROLE_GROUP_NAMES  # noqa: E402
+
+
+class SecuredGroupAdmin(_StockGroupAdmin):
+    def _superuser(self, request):
+        return request.user.is_active and request.user.is_superuser
+
+    def has_module_permission(self, request):
+        return self._superuser(request)
+
+    def has_view_permission(self, request, obj=None):
+        return self._superuser(request)
+
+    def has_add_permission(self, request):
+        return self._superuser(request)
+
+    def has_change_permission(self, request, obj=None):
+        return self._superuser(request) and (obj is None or obj.name not in ROLE_GROUP_NAMES)
+
+    def has_delete_permission(self, request, obj=None):
+        return self._superuser(request) and (obj is None or obj.name not in ROLE_GROUP_NAMES)
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        actions.pop("delete_selected", None)  # would bypass the role-group rule
+        return actions
+
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        if request.method == "POST" and not fresh_mfa.is_fresh(request):
+            emit("admin.fresh_mfa_required", DENIED, request=request, action="group_change")
+            self.message_user(request, "Confirm it's you before changing groups.", messages.WARNING)
+            return redirect(fresh_mfa.reauth_url(request.get_full_path()))
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
+    def delete_view(self, request, object_id, extra_context=None):
+        if not fresh_mfa.is_fresh(request):
+            return redirect(fresh_mfa.reauth_url(request.get_full_path()))
+        return super().delete_view(request, object_id, extra_context)
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        emit("admin.group_change", SUCCESS, request=request, group_id=obj.pk, created=not change)
+
+
+if admin.site.is_registered(Group):
+    admin.site.unregister(Group)
+admin.site.register(Group, SecuredGroupAdmin)

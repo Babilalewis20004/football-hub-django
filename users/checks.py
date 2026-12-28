@@ -100,3 +100,36 @@ def smtp_credentials_encrypted(app_configs, **kwargs):
             )
         ]
     return []
+
+
+@register()
+def mfa_secret_keyrings(app_configs, **kwargs):
+    """RG-D (brief K): authenticator seeds sealed and recovery codes hashed
+    at rest need MFA_SEED_KEYS_FILE and MFA_CODE_PEPPERS_FILE. Without them
+    new secrets are stored as before (plaintext) - a warning, not an error,
+    so an existing deployment keeps starting until the keys are provisioned.
+    A configured key file that cannot be parsed is an error: sealed rows
+    would become unreadable."""
+    from . import mfa_secrets
+
+    problems = []
+    configured = {
+        "MFA_SEED_KEYS_FILE": mfa_secrets.seed_keys,
+        "MFA_CODE_PEPPERS_FILE": mfa_secrets.code_peppers,
+    }
+    for name, loader in configured.items():
+        if not getattr(settings, name, ""):
+            problems.append(Warning(
+                f"{name} is not set: authenticator secrets are stored without "
+                f"{'encryption' if 'SEED' in name else 'hashing'} (RG-D).",
+                hint="Provision the key files (docker-compose.secrets.yml), then run "
+                     "`manage.py mfa_secrets migrate --apply`.",
+                id="users.W010",
+            ))
+            continue
+        try:
+            if not loader():
+                problems.append(Error(f"{name} names a file with no keys.", id="users.E011"))
+        except mfa_secrets.KeyringError as exc:
+            problems.append(Error(f"{name}: {exc}", id="users.E011"))
+    return problems

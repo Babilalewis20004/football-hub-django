@@ -4,6 +4,8 @@ verification, recovery codes, the mandatory-for-privileged-roles gate
 (users.twofactor / users.middleware.TwoFactorEnforcementMiddleware), and
 the related admin/profile management surfaces.
 """
+import time
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
@@ -13,7 +15,7 @@ from django_otp.oath import totp as raw_totp
 from django_otp.plugins.otp_static.models import StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
-from . import grants
+from . import fresh_mfa, grants
 from .tests import _solved_captcha
 from .twofactor import generate_recovery_codes, user_has_2fa_enabled
 
@@ -36,6 +38,10 @@ def _mark_session_verified(client, device):
     """
     session = client.session
     session[DEVICE_ID_SESSION_KEY] = device.persistent_id
+    # A real verification also stamps the time (users.fresh_mfa); the
+    # simulated one does the same, so privileged admin actions in tests see
+    # a just-verified session, as they would right after a real sign-in.
+    session[fresh_mfa.SESSION_KEY] = int(time.time())
     session.save()
 
 

@@ -7,6 +7,8 @@ from django.core.exceptions import ValidationError
 
 from captcha.fields import CaptchaField
 
+from core.media import clean_image_field
+
 from .models import CustomUser
 from . import throttle
 from .security import (
@@ -79,6 +81,11 @@ class ProfileUpdateForm(forms.ModelForm):
             'bio',
             'favorite_team'
         )
+
+    def clean_avatar(self):
+        # Re-encoded, metadata stripped, size/format/dimension-checked and
+        # stored under a random name (core.media, TM-22).
+        return clean_image_field(self.cleaned_data.get("avatar"), prefix="avatar")
 
 
 class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):

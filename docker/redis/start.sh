@@ -15,7 +15,7 @@
 # to its consumer's key prefix instead:
 #   fh_channels  Django Channels layer   asgi*    (channels_redis default prefix)
 #   fh_cache     Django cache            fh:*     (CACHES KEY_PREFIX)
-#   fh_rq        django-rq job queue     rq:*     (and rq:* pub/sub channels)
+#   fh_rq        django-rq job queue     rq:*     (pub/sub only on rq:pubsub:*)
 #   fh_ops       healthcheck/operator    key names and metadata only, no values
 # None of them gets @dangerous commands (FLUSH*, CONFIG, KEYS, DEBUG, ...),
 # server-wide FUNCTION or SCRIPT FLUSH/KILL, or ACL changes.
@@ -46,9 +46,11 @@ base='-@all +@connection -@dangerous'
 no_server_scripting='-function -script|flush -script|kill'
 
 exec docker-entrypoint.sh redis-server - <<EOF
+# fh_rq's pub/sub is limited to RQ's worker-command channels (rq:pubsub:<worker>,
+# rq.command.PUBSUB_CHANNEL_TEMPLATE) - consolidated brief J; it was rq:*.
 user default off resetkeys resetchannels -@all
 user fh_channels on #${channels_hash} resetkeys ~asgi* resetchannels ${base} +@read +@write +@scripting +@transaction -@dangerous ${no_server_scripting}
 user fh_cache on #${cache_hash} resetkeys ~fh:* resetchannels ${base} +@read +@write -@dangerous ${no_server_scripting}
-user fh_rq on #${rq_hash} resetkeys ~rq:* resetchannels &rq:* ${base} +@read +@write +@scripting +@transaction +@pubsub -@dangerous ${no_server_scripting} +info
+user fh_rq on #${rq_hash} resetkeys ~rq:* resetchannels &rq:pubsub:* ${base} +@read +@write +@scripting +@transaction +@pubsub -@dangerous ${no_server_scripting} +info
 user fh_ops on #${ops_hash} resetkeys ~* resetchannels -@all +ping +hello +select +info +dbsize +scan +type +ttl +llen +zcard +scard +hlen +bgsave +lastsave +acl|whoami +acl|log +client|setinfo
 EOF

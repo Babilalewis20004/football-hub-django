@@ -6,6 +6,8 @@ from collections import deque
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+from django.conf import settings
+from django.core.cache import cache
 
 from users.session_policy import (
     revalidate_interval,
@@ -15,7 +17,13 @@ from users.session_policy import (
 )
 
 from .models import CHAT_MESSAGE_MAX_CHARS, ChatSession, ChatMessage
-from .permissions import is_support_agent, socket_session_user
+from .permissions import (
+    can_access_session,
+    claim_session,
+    is_support_agent,
+    may_receive_event,
+    socket_session_user,
+)
 from .services import SUPPORT_GROUP, get_unread_count
 
 logger = logging.getLogger('chat')
@@ -26,9 +34,26 @@ security_logger = logging.getLogger('security')
 MESSAGE_RATE_LIMIT = 20
 MESSAGE_RATE_WINDOW_SECONDS = 10
 
+# Largest inbound text frame read at all (consolidated brief C): a JSON
+# envelope around the longest allowed message, with room for escaping.
+# Anything larger is a policy violation and closes the socket before it is
+# parsed. nginx and Daphne bound the frame earlier still (see
+# DEPLOYMENT-SECURITY-GUIDE).
+MAX_FRAME_CHARS = CHAT_MESSAGE_MAX_CHARS * 2 + 256
+
+# Concurrent sockets per account across all workers (cache counter).
+# Fails open if the cache is unreachable: chat keeps working and the
+# per-connection limits still apply.
+SOCKET_SLOT_TTL_SECONDS = 3600
+
 # Application close codes (4000-4999 are free for application use).
 CLOSE_UNAUTHORISED = 4403
 CLOSE_POLICY = 4408
+CLOSE_QUOTA = 4429
+
+
+def max_sockets_per_user():
+    return int(getattr(settings, "WEBSOCKET_MAX_PER_USER", 10))
 
 # Longest a consumer that is shutting down waits for its cancelled
 # background re-check to finish. The task only sleeps or awaits a session
@@ -66,6 +91,8 @@ class AuthorisedSocketMixin:
     _revoked = False
     _auth_groups = ()
     _revalidation_task = None
+    _slot_user_pk = None
+    _joined_groups = None
 
     async def __call__(self, scope, receive, send):
         try:
@@ -74,6 +101,75 @@ class AuthorisedSocketMixin:
             # The consumer's own exception or cancellation still propagates:
             # this neither raises nor swallows anything.
             await self._end_revalidation()
+            # An abnormal exit (lost channel layer, crash) never reaches
+            # disconnect(): leave the groups and free the slot here, best
+            # effort, so stale memberships do not keep receiving fan-out
+            # until channels_redis's group expiry (consolidated brief J).
+            await self._leave_all_groups()
+            await self._release_socket_slot()
+
+    async def _join(self, group):
+        if self._joined_groups is None:
+            self._joined_groups = set()
+        await self.channel_layer.group_add(group, self.channel_name)
+        self._joined_groups.add(group)
+
+    async def _leave(self, group):
+        if self._joined_groups is not None:
+            self._joined_groups.discard(group)
+        await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def _leave_all_groups(self):
+        groups, self._joined_groups = (self._joined_groups or set()), set()
+        for group in groups:
+            try:
+                await self.channel_layer.group_discard(group, self.channel_name)
+            except Exception:  # noqa: BLE001 - best effort on the way out
+                logger.warning('Could not leave channel group on socket exit')
+
+    def _slot_key(self, user_pk):
+        return f'ws:conn:{user_pk}'
+
+    async def _acquire_socket_slot(self, user):
+        """At most WEBSOCKET_MAX_PER_USER concurrent sockets per account."""
+        key = self._slot_key(user.pk)
+        try:
+            await cache.aadd(key, 0, timeout=SOCKET_SLOT_TTL_SECONDS)
+            count = await cache.aincr(key)
+        except Exception:  # noqa: BLE001 - see SOCKET_SLOT_TTL_SECONDS
+            logger.warning('Socket quota cache unavailable; not enforcing the per-account limit')
+            return True
+        if count > max_sockets_per_user():
+            # Give the increment back now: a refused socket holds no slot, so
+            # the count never depends on its disconnect event arriving
+            # (consolidated Phase 3 F-13).
+            try:
+                await cache.adecr(key)
+            except Exception:  # noqa: BLE001 - expired or unreachable: nothing held
+                pass
+            security_logger.warning('Socket refused: per-account limit reached (user %s)', user.pk)
+            return False
+        self._slot_user_pk = user.pk
+        return True
+
+    async def _release_socket_slot(self):
+        user_pk, self._slot_user_pk = self._slot_user_pk, None
+        if user_pk is None:
+            return
+        key = self._slot_key(user_pk)
+        try:
+            if await cache.adecr(key) < 0:
+                await cache.aset(key, 0, timeout=SOCKET_SLOT_TTL_SECONDS)
+        except ValueError:
+            pass  # expired: nothing to release
+        except Exception:  # noqa: BLE001
+            logger.warning('Socket quota cache unavailable on release')
+
+    async def _accept_within_quota(self, user):
+        if not await self._acquire_socket_slot(user):
+            await self.close(code=CLOSE_QUOTA)
+            return False
+        return True
 
     def _session_key(self):
         session = self.scope.get('session')
@@ -103,7 +199,7 @@ class AuthorisedSocketMixin:
         """Call once the socket is accepted."""
         self._auth_groups = (session_group(self._session_key()), user_group(user.pk))
         for group in self._auth_groups:
-            await self.channel_layer.group_add(group, self.channel_name)
+            await self._join(group)
         self._revalidation_task = asyncio.create_task(self._revalidate_periodically())
 
     async def _stop_session_watch(self):
@@ -112,7 +208,8 @@ class AuthorisedSocketMixin:
         await self._end_revalidation()
         groups, self._auth_groups = self._auth_groups, ()
         for group in groups:
-            await self.channel_layer.group_discard(group, self.channel_name)
+            await self._leave(group)
+        await self._release_socket_slot()
 
     async def _end_revalidation(self):
         """Cancel the background re-check and wait for it to end, for at most
@@ -179,38 +276,73 @@ class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
         self.room_group_name = f'chat_{self.session_id}'
         self._recent_messages = deque()
 
-        session = await self._get_session(self.session_id)
-        if session is None:
+        self._chat = await self._get_session(self.session_id)
+        if self._chat is None:
             await self.close()
             return
-        self.visitor_id = session.visitor_id
 
         user = await self._current_user()
         if user is None:
             await self.close()
             return
 
-        if is_support_agent(user) and session.agent_id is None:
-            await self._assign_agent(session, user)
+        if is_support_agent(user) and self._chat.agent_id is None and self._chat.visitor_id != user.pk:
+            # Joining an unassigned chat claims it, atomically: of two agents
+            # opening it at once one gets it and the other is re-checked
+            # against the new assignment (and refused unless a supervisor).
+            await database_sync_to_async(claim_session)(self._chat.pk, user)
+            if await self._current_user() is None:
+                await self.close(code=CLOSE_UNAUTHORISED)
+                return
 
-        await self.channel_layer.group_add(self.room_group_name, self.channel_name)
+        if not await self._accept_within_quota(user):
+            return
+        await self._join(self.room_group_name)
         await self.accept()
         await self._start_session_watch(user)
 
+    async def _current_user(self):
+        # The chat row is re-read with every check, so a reassignment or a
+        # deleted chat takes effect on the next check (deny by default).
+        chat = await self._get_session(self.session_id)
+        if chat is None:
+            return None
+        self._chat = chat
+        return await super()._current_user()
+
     def may_use(self, user):
-        return is_support_agent(user) or self.visitor_id == user.id
+        return can_access_session(user, self._chat)
 
     async def disconnect(self, close_code):
         await self._stop_session_watch()
         if hasattr(self, 'room_group_name'):
-            await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
+            await self._leave(self.room_group_name)
+
+    async def _policy_close(self, reason):
+        security_logger.warning(
+            'Chat socket closed for policy violation (%s; session #%s, user %s)',
+            reason, self.session_id, getattr(self.user, 'pk', None),
+        )
+        await self.close(code=CLOSE_POLICY)
 
     async def receive(self, text_data=None, bytes_data=None):
-        if self._revoked or text_data is None:
+        if self._revoked:
+            return
+        # Every frame counts toward the flood limit, valid or not, so a
+        # client cannot spin the server with malformed input.
+        if self._flooding():
+            await self._policy_close('flood')
+            return
+        if text_data is None:
+            # The protocol is JSON text; binary frames have no meaning here.
+            await self._policy_close('binary frame')
+            return
+        if len(text_data) > MAX_FRAME_CHARS:
+            await self._policy_close('oversized frame')
             return
         try:
             data = json.loads(text_data)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -222,12 +354,8 @@ class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
         if not body:
             return
 
-        if len(body) > CHAT_MESSAGE_MAX_CHARS or self._flooding():
-            security_logger.warning(
-                'Chat socket closed for policy violation (session #%s, user %s)',
-                self.session_id, getattr(self.user, 'pk', None),
-            )
-            await self.close(code=CLOSE_POLICY)
+        if len(body) > CHAT_MESSAGE_MAX_CHARS:
+            await self._policy_close('message too long')
             return
 
         # e.g. logged out, timed out or demoted since the socket opened
@@ -252,6 +380,7 @@ class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
 
         payload = {
             'session_id': int(self.session_id),
+            'agent_id': self._chat.agent_id,
             'message': message.body,
             'sender_name': message.sender_name,
             'is_staff_message': message.is_staff_message,
@@ -293,11 +422,6 @@ class ChatConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
         return ChatSession.objects.filter(pk=session_id).first()
 
     @database_sync_to_async
-    def _assign_agent(self, session, user):
-        session.agent = user
-        session.save(update_fields=['agent'])
-
-    @database_sync_to_async
     def _save_message(self, session_id, sender, sender_name, is_staff_message, body):
         try:
             session = ChatSession.objects.get(pk=session_id, status='open')
@@ -323,8 +447,10 @@ class SupportInboxConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
         if await self._current_user() is None:
             await self.close()
             return
+        if not await self._accept_within_quota(self.user):
+            return
 
-        await self.channel_layer.group_add(SUPPORT_GROUP, self.channel_name)
+        await self._join(SUPPORT_GROUP)
         await self.accept()
         await self._start_session_watch(self.user)
 
@@ -336,11 +462,26 @@ class SupportInboxConsumer(AuthorisedSocketMixin, AsyncWebsocketConsumer):
 
     async def disconnect(self, close_code):
         await self._stop_session_watch()
-        await self.channel_layer.group_discard(SUPPORT_GROUP, self.channel_name)
+        await self._leave(SUPPORT_GROUP)
+
+    async def receive(self, text_data=None, bytes_data=None):
+        # The inbox is receive-only; any inbound frame is ignored, and a
+        # stream of them is a flood like any other.
+        if not hasattr(self, '_recent_frames'):
+            self._recent_frames = deque()
+        now = time.monotonic()
+        while self._recent_frames and now - self._recent_frames[0] > MESSAGE_RATE_WINDOW_SECONDS:
+            self._recent_frames.popleft()
+        self._recent_frames.append(now)
+        if len(self._recent_frames) > MESSAGE_RATE_LIMIT:
+            await self.close(code=CLOSE_POLICY)
 
     async def _forward(self, event):
         if not await self._still_authorised():
             await self._close_unauthorised()
+            return
+        # Only chats this agent may see (chat.permissions.may_receive_event).
+        if 'session_id' in event and not may_receive_event(self.user, event):
             return
         await self.send(text_data=json.dumps(event))
 

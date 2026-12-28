@@ -23,7 +23,7 @@ from django_otp.models import Device
 from django_otp.plugins.otp_totp.models import TOTPDevice
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 
-from . import recovery_limits
+from . import mfa_secrets, recovery_limits
 
 TWO_FACTOR_REQUIRED_ROLES = {"admin", "editor", "author"}
 
@@ -285,11 +285,14 @@ def generate_recovery_codes(user):
             user=user, name=RECOVERY_DEVICE_NAME, confirmed=True
         )
 
+        # 12 characters from an unambiguous alphabet (~59 bits), shown in
+        # groups of four; stored as a peppered digest when a pepper is
+        # configured (users.mfa_secrets, brief K), else in plain form.
         codes = []
         for _ in range(RECOVERY_CODE_COUNT):
-            token = StaticToken.random_token()
-            StaticToken.objects.create(device=device, token=token)
-            codes.append(token)
+            code = mfa_secrets.new_recovery_code()
+            StaticToken.objects.create(device=device, token=mfa_secrets.stored_form(code))
+            codes.append(code)
 
     return codes
 

@@ -74,6 +74,7 @@ def create_handoff(conversation, *, reason=''):
             notify_support({
                 'type': 'handoff.requested',
                 'session_id': session.id,
+                'agent_id': None,
                 'visitor_name': session.visitor_name,
                 'reason': reason,
                 'created_at': session.created_at.isoformat(),

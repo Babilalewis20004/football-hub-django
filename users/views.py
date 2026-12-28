@@ -16,7 +16,7 @@ from django.views.decorators.http import require_POST
 
 from .models import RecoveryAddress
 from .forms import RegisterForm, ProfileUpdateForm, LoginCaptchaForm, TwoFactorCodeForm
-from . import throttle
+from . import fresh_mfa, throttle
 from .security import (
     audit_name,
     get_client_ip,
@@ -329,10 +329,30 @@ def delete_account(request):
             }
         )
 
-    username = user.username
+    if user.posts.exists():
+        # Post.author is PROTECT (OI-1): deleting the account must not take
+        # the articles with it. An editor reassigns or removes them first.
+        from core.security_events import DENIED, emit
+
+        emit("account.delete_refused", DENIED, request=request, reason="has_posts")
+        form = ProfileUpdateForm(instance=user)
+        return render(
+            request,
+            'users/profile.html',
+            {
+                'form': form,
+                'delete_error': "Your account still has posts. Ask an editor to reassign or remove "
+                                "them before deleting your account.",
+            }
+        )
+
+    user_id = user.pk
     logout(request)
     user.delete()
-    logger.info(f"Account deleted: {username}")
+    from core.security_events import SUCCESS, emit
+
+    emit("account.delete", SUCCESS, actor=None, ip=None, deleted_user_id=user_id)
+    logger.info("Account deleted: %s", user_id)
 
     messages.success(request, "Your account has been permanently deleted.")
     return redirect('home')
@@ -472,6 +492,7 @@ def _activate(request, user, grant, code):
 
     otp_login(request, device)
     rotate_session(request)
+    fresh_mfa.mark_fresh(request)
     logger.info("2FA enabled: %s", user.username)
     return codes
 
@@ -589,6 +610,7 @@ def two_factor_verify(request):
             if device is not None:
                 otp_login(request, device)
                 rotate_session(request)
+                fresh_mfa.mark_fresh(request)
                 if isinstance(device, StaticDevice):
                     remaining = recovery_codes_remaining(user)
                     security_logger.warning(
@@ -649,6 +671,7 @@ def two_factor_disable(request):
         audit.record("mfa_disabled", audit.SUCCESS, actor=user, target=user, ip=get_client_ip(request),
                      devices_removed=removed, grants_revoked=revoked, sessions_ended=ended)
     request.session.pop(DEVICE_ID_SESSION_KEY, None)
+    request.session.pop(fresh_mfa.SESSION_KEY, None)
     rotate_session(request)
     logger.info("2FA disabled: %s", user.username)
     messages.success(request, "Two-factor authentication has been disabled.")
@@ -879,3 +902,30 @@ def recovery_address_confirm(request):
             f"{timezone.localtime(address.usable_after):%Y-%m-%d %H:%M}.",
         )
     return redirect("profile")
+
+
+@login_required
+@recovery_page
+def two_factor_reauth(request):
+    """Re-prove the password and a current authenticator code before a
+    sensitive administrative action (users.fresh_mfa). Only for sessions
+    that are already OTP-verified; it never replaces sign-in verification."""
+    user = request.user
+    next_url = safe_next_url(request, request.POST.get("next") or request.GET.get("next")) or reverse("profile")
+    if not user_has_2fa_enabled(user) or not user.is_verified():
+        return redirect("two_factor_verify")
+
+    error = None
+    if request.method == "POST":
+        ok, error = check_step_up(user, request.POST.get("password"), request.POST.get("code"))
+        if ok:
+            fresh_mfa.mark_fresh(request)
+            audit.record("mfa_reauth", audit.SUCCESS, actor=user, target=user, ip=get_client_ip(request))
+            return redirect(next_url)
+        audit.record("mfa_reauth", audit.DENIED, actor=user, target=user, ip=get_client_ip(request),
+                     reason_code="step_up_failed")
+
+    return render(request, "users/two_factor_reauth.html", {
+        "next": next_url, "error": error,
+        "window_minutes": fresh_mfa.window_seconds() // 60,
+    })

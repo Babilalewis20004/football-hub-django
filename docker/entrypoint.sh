@@ -76,7 +76,13 @@ if [ "$#" -eq 0 ]; then
     # config.daphne_server is the `daphne` command with an access log that
     # masks one-time account-recovery tokens in request paths (W1-B-R1).
     echo "entrypoint: starting Daphne on port ${PORT:-8000}..."
-    exec python -m config.daphne_server -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
+    # WebSocket messages and frames are capped before the consumer sees them
+    # (consolidated brief C; chat.consumers.MAX_FRAME_CHARS is the
+    # application-level limit inside this).
+    exec python -m config.daphne_server -b 0.0.0.0 -p "${PORT:-8000}" \
+        --websocket-max-message-size "${WEBSOCKET_MAX_MESSAGE_BYTES:-65536}" \
+        --websocket-max-frame-size "${WEBSOCKET_MAX_MESSAGE_BYTES:-65536}" \
+        config.asgi:application
 fi
 
 exec "$@"

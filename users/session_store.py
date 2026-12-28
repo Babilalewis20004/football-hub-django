@@ -40,3 +40,13 @@ class SessionStore(db.SessionStore):
                 if mine is not None and stored is not None and stored > mine:
                     self._session[LAST_ACTIVITY_SESSION_KEY] = stored
             return super().save(must_create=False)
+
+    async def asave(self, must_create=False):
+        """Django's async save writes the row directly (db.SessionStore.asave
+        does not call save()), which would skip the activity merge above.
+        Nothing in the deployed entry points calls it today (R-W1B-14), so
+        this only closes the path for any future async caller: every async
+        save, including acreate()/acycle_key(), goes through save()."""
+        from asgiref.sync import sync_to_async
+
+        return await sync_to_async(self.save, thread_sensitive=True)(must_create=must_create)

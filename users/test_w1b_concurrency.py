@@ -22,7 +22,7 @@ from django_otp.oath import totp as raw_totp
 from django_otp.plugins.otp_static.models import StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
-from . import grants
+from . import grants, mfa_secrets
 from .models import AccountSecurityGrant, RecoveryAddress
 from .test_w1b_defects import rendezvous, run_in_threads
 from .twofactor import generate_recovery_codes
@@ -112,7 +112,10 @@ class ParallelFactorChangeTests(TransactionTestCase):
             response = client.post(reverse("two_factor_regenerate_codes"), {"password": self.pw, "code": code})
             if response.status_code != 200:
                 return None
-            return set(re.findall(r"<li>\s*([a-z0-9]+)\s*</li>", response.content.decode()))
+            # Codes are shown in dashed groups of four since brief K; compare
+            # them in the form they are stored in (normalized or digested).
+            shown = re.findall(r"<li>\s*([a-z0-9-]+)\s*</li>", response.content.decode())
+            return {mfa_secrets.stored_form(code) for code in shown}
 
         results, errors = run_in_threads(
             lambda: regenerate(clients[0], self.codes[0]), lambda: regenerate(clients[1], self.codes[1]),
@@ -155,7 +158,9 @@ class ParallelFactorChangeTests(TransactionTestCase):
         self.assertEqual(errors, [])
         self.assertTrue(results[0])  # the code was checked against the batch it belonged to
         stored = set(StaticToken.objects.filter(device__user=self.reader).values_list("token", flat=True))
-        self.assertEqual(stored, set(results[1]))
+        # generate_recovery_codes returns the displayed (dashed) form; the
+        # stored form is normalized or digested (brief K).
+        self.assertEqual(stored, {mfa_secrets.stored_form(code) for code in results[1]})
 
 
 @override_settings(ACCOUNT_EMAIL_ORIGIN="https://hub.example.test")

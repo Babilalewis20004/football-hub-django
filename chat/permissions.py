@@ -1,7 +1,9 @@
 from functools import wraps
 
+from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
+from django.db.models import Q
 
 from users.session_policy import session_user
 
@@ -9,7 +11,63 @@ from .models import SUPPORT_ROLES
 
 
 def is_support_agent(user):
-    return user.is_authenticated and user.role in SUPPORT_ROLES
+    return user.is_authenticated and user.is_active and user.role in SUPPORT_ROLES
+
+
+# --- object-level chat authorization (consolidated brief F) ------------------
+#
+# Deny by default. With CHAT_SUPPORT_SCOPE="assigned" (the default) a support
+# agent sees and joins only chats assigned to them, plus unassigned chats
+# they may claim; supervisors (role "admin" or superuser) see every chat.
+# CHAT_SUPPORT_SCOPE="all" restores the earlier "every agent sees every
+# chat" behaviour explicitly. Visitors only ever see their own chats.
+
+def support_scope():
+    scope = getattr(settings, "CHAT_SUPPORT_SCOPE", "assigned")
+    return scope if scope in ("assigned", "all") else "assigned"
+
+
+def is_supervisor(user):
+    return bool(is_support_agent(user) and (user.is_superuser or user.role == "admin"))
+
+
+def sees_all_chats(user):
+    return is_supervisor(user) or (is_support_agent(user) and support_scope() == "all")
+
+
+def can_access_session(user, session):
+    if not (user.is_authenticated and user.is_active):
+        return False
+    if session.visitor_id is not None and session.visitor_id == user.pk:
+        return True
+    if not is_support_agent(user):
+        return False
+    return sees_all_chats(user) or session.agent_id in (None, user.pk)
+
+
+def visible_sessions(user, queryset):
+    """The inbox: what this support user may list."""
+    if sees_all_chats(user):
+        return queryset
+    return queryset.filter(Q(agent__isnull=True) | Q(agent_id=user.pk))
+
+
+def may_receive_event(user, event):
+    """Inbox broadcasts carry the chat's agent_id; an agent receives events
+    for unassigned chats and their own, supervisors receive all."""
+    if sees_all_chats(user):
+        return True
+    return event.get("agent_id") in (None, user.pk)
+
+
+def claim_session(session_id, user):
+    """Assign an open, unassigned chat to `user` atomically (a conditional
+    UPDATE: two agents opening the chat at once cannot both claim it).
+    Returns the chat's agent id afterwards."""
+    from .models import ChatSession
+
+    ChatSession.objects.filter(pk=session_id, agent__isnull=True, status="open").update(agent=user)
+    return ChatSession.objects.filter(pk=session_id).values_list("agent_id", flat=True).first()
 
 
 def support_agent_required(view_func):

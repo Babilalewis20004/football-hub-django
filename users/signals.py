@@ -20,7 +20,7 @@ form, which the public login view's role gate never touches.
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_in
 from django.contrib.sessions.models import Session
-from django.db.models.signals import post_delete, post_save
+from django.db.models.signals import m2m_changed, post_delete, post_save
 from django.dispatch import receiver
 from django.utils import timezone
 from django_otp.plugins.otp_static.models import StaticDevice
@@ -32,6 +32,13 @@ from .throttle import clear_account_throttle
 
 SINGLE_SESSION_ROLES = {"admin", "editor", "author"}
 
+
+def holds_single_session(user):
+    """Privileged roles, and any staff or superuser account whatever its
+    role field says (brief A: is_staff without role=admin is still an
+    administrative account)."""
+    return user.role in SINGLE_SESSION_ROLES or user.is_staff or user.is_superuser
+
 # Single source of truth for the role<->Group mapping: CustomUser.ROLE_CHOICES
 # already pairs each stored role value with the exact display name used as
 # the matching Group name (Admin/Editor/Author/Contributor/Reader), so there's
@@ -42,7 +49,7 @@ VALID_ROLES = frozenset(ROLE_GROUP_NAMES)
 
 @receiver(user_logged_in)
 def enforce_single_session(sender, request, user, **kwargs):
-    if user.role not in SINGLE_SESSION_ROLES:
+    if not holds_single_session(user):
         return
 
     current_session_key = request.session.session_key
@@ -173,3 +180,38 @@ def revalidate_sockets_on_device_change(sender, instance, **kwargs):
     2FA gate (users.twofactor.session_passes_two_factor)."""
     if not kwargs.get("raw"):
         notify_user_changed(instance.user_id)
+
+
+@receiver(m2m_changed, sender=CustomUser.groups.through)
+@receiver(m2m_changed, sender=CustomUser.user_permissions.through)
+def revalidate_sockets_on_permission_change(sender, instance, action, reverse, pk_set, **kwargs):
+    """Group membership and direct permissions decide what an account may
+    do (blog and support permissions). A change re-checks the affected
+    users' open sockets, from either side of the relation (user.groups.add
+    or group.user_set.add)."""
+    if not reverse:
+        if action in ("post_add", "post_remove", "post_clear"):
+            notify_user_changed(instance.pk)
+        return
+    # reverse: instance is a Group or Permission and pk_set holds user ids.
+    # A clear has no pk_set afterwards, so members are read before it.
+    if action == "pre_clear":
+        user_pks = list(instance.user_set.values_list("pk", flat=True))
+    elif action in ("post_add", "post_remove"):
+        user_pks = pk_set or ()
+    else:
+        return
+    for user_pk in user_pks:
+        notify_user_changed(user_pk)
+
+
+@receiver(m2m_changed, sender=Group.permissions.through)
+def revalidate_sockets_on_group_permission_change(sender, instance, action, reverse, **kwargs):
+    """A permission added to or removed from a group changes what every
+    member may do."""
+    if action not in ("post_add", "post_remove", "pre_clear"):
+        return
+    groups = [instance] if not reverse else list(instance.group_set.all())
+    for group in groups:
+        for user_pk in group.user_set.values_list("pk", flat=True):
+            notify_user_changed(user_pk)

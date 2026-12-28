@@ -657,6 +657,15 @@ MFA_VERIFY_MAX_FAILURES = config("MFA_VERIFY_MAX_FAILURES", default=10, cast=int
 MFA_ENROLLMENT_CODE_MAX_FAILURES = config("MFA_ENROLLMENT_CODE_MAX_FAILURES", default=5, cast=int)
 MFA_ATTEMPT_WINDOW_MINUTES = config("MFA_ATTEMPT_WINDOW_MINUTES", default=15, cast=int)
 
+# Authenticator secrets at rest (RG-D, consolidated brief K; users.mfa_secrets).
+# Files of `<id>:<base64 32 bytes>` lines, first line active. Unset: new
+# secrets are stored as before and the system check warns (users.W010).
+MFA_SEED_KEYS_FILE = config("MFA_SEED_KEYS_FILE", default="")
+MFA_CODE_PEPPERS_FILE = config("MFA_CODE_PEPPERS_FILE", default="")
+
+# Privileged admin actions need an MFA proof this recent (users.fresh_mfa).
+ADMIN_FRESH_MFA_MINUTES = config("ADMIN_FRESH_MFA_MINUTES", default=15, cast=int)
+
 # Optional: posts a message to a Telegram channel whenever a post is
 # published (see blog.services.telegram). Leave both unset to disable —
 # announcements are skipped silently rather than failing the publish action.

@@ -28,7 +28,7 @@ FAILED = "failed"
 ALLOWED_DETAIL_KEYS = frozenset({
     "channel", "purpose", "sessions_ended", "devices_removed", "grants_revoked",
     "replaced_factor", "via", "count", "settle_hours", "notified_previous_address",
-    "reason_code",
+    "reason_code", "fields_changed",
 })
 
 

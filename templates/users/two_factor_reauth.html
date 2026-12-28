@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}Confirm it's you | Football Hub{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+<div class="login-wrapper d-flex justify-content-center align-items-center">
+    <div class="login-box">
+        <div class="auth-badge"><i class="bi bi-shield-lock-fill"></i></div>
+        <h2 class="login-title">Confirm it's you</h2>
+        <p class="login-subtitle">
+            This action changes another account's access. Enter your password and a
+            current code from your authenticator app. You won't be asked again for
+            {{ window_minutes }} minutes.
+        </p>
+        <form method="POST" autocomplete="off">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ next }}">
+            {% if error %}<div class="alert alert-danger mt-2">{{ error }}</div>{% endif %}
+            <div class="mb-3">
+                <label class="form-label" for="reauth-password">Password</label>
+                <input id="reauth-password" type="password" name="password" class="form-control" required autocomplete="current-password">
+            </div>
+            <div class="mb-3">
+                <label class="form-label" for="reauth-code">Authenticator code</label>
+                <input id="reauth-code" type="text" name="code" class="form-control" required inputmode="numeric" autocomplete="one-time-code" maxlength="32">
+            </div>
+            <button type="submit" class="btn btn-login w-100 mt-2">Confirm</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

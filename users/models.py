@@ -50,8 +50,11 @@ class CustomUser(AbstractUser):
 
     def auth_state(self):
         """The fields whose change must re-check every open socket of this
-        user (users.session_policy): password, active flag, role."""
-        return tuple(self.__dict__.get(name) for name in ("password", "is_active", "role"))
+        user (users.session_policy): password, active flag, role, and the
+        staff/superuser flags (consolidated brief A: a demoted staff account
+        loses support-agent access to open sockets within the re-check)."""
+        return tuple(self.__dict__.get(name) for name in
+                     ("password", "is_active", "role", "is_staff", "is_superuser"))
 
     def __str__(self):
         return self.username
