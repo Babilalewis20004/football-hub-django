@@ -1,0 +1,27 @@
+# Dependency update proposals (consolidated brief L). Dependabot opens
+# pull requests only; nothing is merged automatically, and every PR runs
+# the full Security Pipeline (tests, pip-audit, Trivy, Gitleaks, CodeQL).
+# Enabling Dependabot alerts/security updates themselves is a repository
+# setting on GitHub, outside this file.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      django:
+        patterns: ["Django", "django-*", "channels*", "daphne"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3

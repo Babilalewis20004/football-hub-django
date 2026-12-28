@@ -51,3 +51,8 @@ zap.yaml
 
 # Local Compose secrets (docker/init_local_secrets.py). Never commit.
 .secrets/
+# TLS certificate and key for docker-compose.tls.yml
+.tls/
+
+# Database/media backups (docker/backup/backup.sh) - personal data, never committed
+backups/

@@ -68,6 +68,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Generate a per-run Django SECRET_KEY
         # Random for every run and masked in the log, so the repository holds
@@ -105,6 +107,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Generate a per-run Django SECRET_KEY
         # Random for every run and masked in the log, so the repository holds
@@ -155,9 +159,22 @@ jobs:
             echo "issues by default; WARNING-level deployment-posture findings are"
             echo "informational and tracked in docs/security.md / SECURITY_AUDIT_2026-08-10.md"
             echo "so they don't turn this required check permanently red for issues that"
-            echo "aren't code regressions (e.g. the bundled CKEditor 4 EOL notice)."
+            echo "aren't code regressions."
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+
+      - name: Migration drift (models without a migration fail the build)
+        env:
+          DEBUG: "False"
+          ALLOWED_HOSTS: "example.com"
+          DB_NAME: ci
+          DB_USER: ci
+          DB_PASSWORD: ci
+          DB_HOST: 127.0.0.1
+          DB_PORT: "5432"
+        # No database is needed: --check exits non-zero if makemigrations
+        # would write anything (the consistency-history warning is expected).
+        run: python manage.py makemigrations --check --dry-run
 
   # ---------------------------------------------------------------------
   # SAST #1: Bandit. Two passes - the first never fails and produces a
@@ -178,6 +195,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -226,6 +245,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -294,6 +315,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -319,6 +342,20 @@ jobs:
       - name: pip-audit severity gate (fails on any known vulnerability)
         run: pip-audit -r requirements-dev.txt
 
+      # Software bill of materials for the production dependency set
+      # (consolidated brief L). CycloneDX JSON, kept as a build artifact.
+      - name: Generate SBOM (CycloneDX, production requirements)
+        if: always()
+        run: pip-audit -r requirements.txt -f cyclonedx-json -o sbom-python.cdx.json || test -s sbom-python.cdx.json
+
+      - name: Upload SBOM artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sbom-python
+          path: sbom-python.cdx.json
+          retention-days: 90
+
   # ---------------------------------------------------------------------
   # Secret scanning. Runs against full git history (fetch-depth: 0) so a
   # secret committed and later removed is still caught, not just the
@@ -336,6 +373,7 @@ jobs:
       - name: Checkout (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Run Gitleaks
@@ -369,6 +407,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Trivy - full report (SARIF, all findings)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -430,6 +470,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build Docker image
         env:
@@ -526,6 +568,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Generate a per-run Django SECRET_KEY
         # Random for every run and masked in the log, so the repository holds

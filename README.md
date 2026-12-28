@@ -87,7 +87,7 @@ flowchart LR
 
 | Layer | Technology |
 |---|---|
-| Web | Django 5.2.17, Daphne 4.2 (ASGI), Django Channels 4.3, WhiteNoise |
+| Web | Django 5.2.20, Daphne 4.2 (ASGI), Django Channels 4.3, WhiteNoise |
 | Data | PostgreSQL 16 with pgvector (`pgvector/pgvector:pg16`), Redis 7 |
 | AI assistant | PydanticAI 2.80 (`pydantic-ai-slim[anthropic,openai]`), django-rq |
 | Front end | Django templates, Bootstrap 5.3, HTMX 1.9, vanilla JS (no build step) |

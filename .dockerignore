@@ -50,3 +50,8 @@ docs/
 
 # Local Compose secrets: mounted at runtime, never baked into an image.
 .secrets/
+# TLS certificate and key for docker-compose.tls.yml
+.tls/
+
+# Database/media backups - never baked into an image
+backups/

@@ -4,7 +4,9 @@
 # Builder stage: compiles/downloads Python dependencies into a venv.
 # Build tools live only here and are discarded from the final image.
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS builder
+# Base images are pinned by digest (consolidated brief L); Dependabot
+# proposes updates. Tag kept for readability.
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -30,12 +32,16 @@ WORKDIR /app
 # Copy only the dependency manifest first so this layer is cached across
 # rebuilds that don't touch requirements.txt.
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+# Installs run with a pinned, current pip (the base image's bundled pip has
+# published advisories; consolidated Phase 3 F-07). pip itself is removed
+# from the final image below.
+RUN pip install --upgrade pip==26.3.1 \
+    && pip install -r requirements.txt
 
 # ---------------------------------------------------------------------------
 # Final stage: slim runtime image, no compilers, non-root user.
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -54,11 +60,17 @@ RUN apt-get update \
     && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/*
 
+# No package installer in the shipped image: nothing at runtime uses pip,
+# and both copies (the base image's system pip and the venv's) carry their
+# own advisories and vendored-code SBOMs (consolidated Phase 3 F-07/F-16).
+RUN python -m pip uninstall --yes --quiet pip
+
 RUN useradd --create-home --shell /bin/bash appuser
 
 WORKDIR /app
 
 COPY --from=builder /opt/venv /opt/venv
+RUN /opt/venv/bin/python -m pip uninstall --yes --quiet pip
 
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
@@ -73,7 +85,8 @@ COPY . .
 # time — see docker-compose.prod.yml — this just guarantees they exist
 # and are owned by the non-root user before that mount happens).
 RUN mkdir -p /app/staticfiles /app/media /app/logs \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app \
+    && chmod 750 /app/logs
 
 USER appuser
 

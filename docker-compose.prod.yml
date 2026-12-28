@@ -31,13 +31,16 @@ services:
     # Daphne stays internal-only, on the `backend` network.
 
   nginx:
-    image: nginx:1.27-alpine
+    # PT-01: the pin had regressed to 1.27 (CVE-2026-1642). 1.30 is the
+    # maintained stable line (1.28 is no longer updated). Pinned by digest;
+    # Dependabot proposes bumps.
+    image: nginx:1.30-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # The minimum nginx:1.27-alpine needs with docker/nginx/default.conf
+    # The minimum nginx:1.30-alpine needs with docker/nginx/default.conf
     # (tested): chown its cache directories, bind :80, then switch its
     # workers to the `nginx` user.
     cap_add:
