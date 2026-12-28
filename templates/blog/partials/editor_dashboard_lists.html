@@ -47,13 +47,15 @@
                 <a href="{% url 'post_update' slug=post.slug %}" class="ed-action">Edit</a>
                 <form action="{% url 'post_approve' slug=post.slug %}" method="POST">
                     {% csrf_token %}
+                    <input type="hidden" name="expected_revision" value="{{ post.revision }}">
                     <button type="submit" class="ed-action ed-action--primary">Approve</button>
                 </form>
                 <details class="ed-feedback-details">
                     <summary class="ed-action ed-action--ghost">Request changes</summary>
                     <form action="{% url 'post_request_changes' slug=post.slug %}" method="POST" class="ed-feedback-form">
                         {% csrf_token %}
-                        <textarea name="feedback" rows="3" placeholder="What needs to change before this can be approved?" required></textarea>
+                        <input type="hidden" name="expected_revision" value="{{ post.revision }}">
+                        <textarea name="feedback" rows="3" maxlength="2000" placeholder="What needs to change before this can be approved?" required></textarea>
                         <button type="submit" class="ed-action ed-action--danger">Send back</button>
                     </form>
                 </details>
@@ -87,6 +89,7 @@
                 <a href="{% url 'post_update' slug=post.slug %}" class="ed-action">Edit</a>
                 <form action="{% url 'post_publish' slug=post.slug %}" method="POST">
                     {% csrf_token %}
+                    <input type="hidden" name="expected_revision" value="{{ post.revision }}">
                     <button type="submit" class="ed-action ed-action--primary">Publish</button>
                 </form>
                 <a href="{% url 'post_delete' slug=post.slug %}" class="ed-action ed-action--danger">Delete</a>
@@ -120,8 +123,16 @@
                     <span>Not announced — bot token unset</span>
                 {% endif %}
             </div>
+            {% if post.has_unreviewed_changes %}
+            <span class="ed-status-badge" style="background:#B42318;">Unreviewed changes</span>
+            {% endif %}
             <div class="ed-actions">
                 <a href="{% url 'post_update' slug=post.slug %}" class="ed-action">Edit</a>
+                <form action="{% url 'post_unpublish' slug=post.slug %}" method="POST">
+                    {% csrf_token %}
+                    <input type="hidden" name="expected_revision" value="{{ post.revision }}">
+                    <button type="submit" class="ed-action ed-action--ghost">Unpublish</button>
+                </form>
                 <a href="{% url 'post_delete' slug=post.slug %}" class="ed-action ed-action--danger">Delete</a>
             </div>
         </div>

@@ -731,8 +731,11 @@ class PostWorkflowTransitionTests(BaseTestCase):
         self.draft.save()
 
         self.client.login(username="editor", password="Password123!")
+        # Approval names the revision the editor reviewed (consolidated
+        # brief B, TM-05); the dashboard form sends it as expected_revision.
         response = self.client.post(
-            reverse("post_approve", kwargs={"slug": self.draft.slug})
+            reverse("post_approve", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.url, reverse("editor_dashboard"))
@@ -769,13 +772,18 @@ class PostWorkflowTransitionTests(BaseTestCase):
         self.assertEqual(self.draft.status, "in_review")
 
     def test_editor_can_publish_approved_post(self):
+        # Publishing needs an approval of the current revision (brief B,
+        # TM-05): setting status="approved" alone is no longer an approval,
+        # so the fixture records which revision was approved.
         self.draft.status = "approved"
         self.draft.is_approved = True
+        self.draft.approved_revision = self.draft.revision
         self.draft.save()
 
         self.client.login(username="editor", password="Password123!")
         response = self.client.post(
-            reverse("post_publish", kwargs={"slug": self.draft.slug})
+            reverse("post_publish", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.url, reverse("editor_dashboard"))
@@ -942,7 +950,9 @@ class PostSaveSafetyTests(BaseTestCase):
         second = self.make("Мбаппе")
 
         self.assertEqual((first.slug, second.slug), ("post", "post-1"))
-        self.assertEqual(self.client.get(first.get_absolute_url()).status_code, 403)  # resolves; drafts are hidden
+        # Resolves; drafts are hidden with the same 404 as a missing slug
+        # (was 403, which confirmed the unpublished post existed - brief B).
+        self.assertEqual(self.client.get(first.get_absolute_url()).status_code, 404)
 
     def test_category_names_without_ascii_letters_get_a_slug(self):
         self.assertEqual(Category.objects.create(name="Лига").slug, "category")

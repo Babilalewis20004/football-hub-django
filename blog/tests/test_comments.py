@@ -56,7 +56,9 @@ class DeleteCommentViewTests(TestCase):
         self.client.login(username="other", password="Password123!")
         response = self.client.post(reverse("delete_comment", kwargs={"pk": self.comment.pk}))
 
-        self.assertRedirects(response, reverse("post_detail", kwargs={"slug": self.post.slug}))
+        # 404 like a missing comment (was a redirect to the post, which
+        # revealed which post the comment id belongs to - brief B).
+        self.assertEqual(response.status_code, 404)
         self.assertTrue(Comment.objects.filter(pk=self.comment.pk).exists())
 
     def test_missing_comment_404(self):

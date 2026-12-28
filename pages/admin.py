@@ -1,10 +1,12 @@
 from django.contrib import admin
 
+from core.admin_mixins import SuperuserReadOnlyAdmin
+
 from .models import Feedback, Subscriber
 
 
 @admin.register(Feedback)
-class FeedbackAdmin(admin.ModelAdmin):
+class FeedbackAdmin(SuperuserReadOnlyAdmin, admin.ModelAdmin):
     list_display = ("rating", "name", "email", "user", "created_at")
     list_filter = ("rating", "created_at")
     search_fields = ("name", "email", "comment", "user__username")
@@ -12,7 +14,7 @@ class FeedbackAdmin(admin.ModelAdmin):
 
 
 @admin.register(Subscriber)
-class SubscriberAdmin(admin.ModelAdmin):
+class SubscriberAdmin(SuperuserReadOnlyAdmin, admin.ModelAdmin):
     list_display = ("email", "created_at")
     search_fields = ("email",)
     readonly_fields = ("created_at",)

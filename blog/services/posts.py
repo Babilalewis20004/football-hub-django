@@ -1,13 +1,7 @@
 from blog.models import Post
 
 
-def can_view_post(user, post):
-    if post.is_published:
-        return True
-
-    return user.is_authenticated and (
-        user == post.author or user.has_perm("blog.change_post")
-    )
+from blog.permissions import can_view_post  # noqa: F401 - moved; kept for importers
 
 
 def get_related_posts(post):

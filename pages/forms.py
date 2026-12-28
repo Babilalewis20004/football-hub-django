@@ -27,6 +27,12 @@ class FeedbackForm(forms.ModelForm):
 
 class SubscribeForm(forms.ModelForm):
 
+    def validate_unique(self):
+        # The view adds the address with get_or_create, so one that is
+        # already subscribed is not an error. Reporting it as invalid would
+        # tell anyone who is on the list (TM-07, consolidated Phase 3 F-09).
+        pass
+
     class Meta:
         model = Subscriber
         fields = ["email"]

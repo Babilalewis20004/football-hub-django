@@ -62,6 +62,14 @@ ALLOWED_HOSTS = config(
     default="127.0.0.1,localhost"
 ).split(",")
 
+# django_prose_editor.W004 asks for sanitize=True on ProseEditorField. Post
+# content is sanitized instead by blog.sanitize.clean_html (an explicit nh3
+# policy) in Post.save() and again at render (blog_html.sanitized_html), on
+# every write path including admin and the ORM. The editor's own policy
+# would additionally strip legacy content (images, figures) that the
+# explicit policy deliberately keeps. Nothing is weakened by silencing it.
+SILENCED_SYSTEM_CHECKS = ['django_prose_editor.W004']
+
 INSTALLED_APPS = [
     'daphne',
 
@@ -81,7 +89,9 @@ INSTALLED_APPS = [
     'crispy_forms',
     'crispy_bootstrap5',
     'taggit',
-    'ckeditor',
+    # Rich-text editor (ProseMirror/Tiptap, BSD-3-Clause). Replaced
+    # django-ckeditor (CKEditor 4, end of life) - consolidated brief B.
+    'django_prose_editor',
     'captcha',
 
     'django_otp',
@@ -789,10 +799,13 @@ CONTENT_SECURITY_POLICY_REPORT_ONLY = {
         # the few static inline <script> blocks in base.html/profile.html.
         "script-src": [SELF, NONCE, "https://cdn.jsdelivr.net", "https://unpkg.com"],
 
-        # CKEditor 4 (django-ckeditor) applies inline styles to its own
-        # editing UI/iframe at runtime via JS, not <style> tags, so there's
-        # no <style>/nonce that can cover it — 'unsafe-inline' is required
-        # here. See CSP_NOTES.md.
+        # 'unsafe-inline' was required by CKEditor 4, which styled its
+        # editing UI at runtime. Its replacement (django-prose-editor) still
+        # sets style attributes from JS for some UI (menus, table handles);
+        # keeping 'unsafe-inline' until that is measured with real traffic in
+        # report-only mode. Scripts are unaffected: the editor's import map
+        # carries the request nonce (blog.views.posts / blog.admin).
+        # See CSP_NOTES.md.
         "style-src": [SELF, UNSAFE_INLINE, "https://cdn.jsdelivr.net"],
 
         # bootstrap-icons' woff2 files are served from the same jsdelivr CDN

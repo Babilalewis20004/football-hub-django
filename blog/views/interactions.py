@@ -1,4 +1,4 @@
-from django.http import HttpResponse, HttpResponseForbidden
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.http import require_POST
@@ -8,7 +8,7 @@ import logging
 logger = logging.getLogger("blog")
 
 from blog.models import Post, Bookmark
-from blog.services.posts import can_view_post
+from blog.permissions import can_view_post
 
 
 @require_POST
@@ -17,15 +17,16 @@ def like_post(request, slug):
     post = get_object_or_404(Post, slug=slug)
 
     if not can_view_post(request.user, post):
-        return HttpResponseForbidden("This post is not published yet.")
+        # Same 404 as a missing slug: no oracle for unpublished titles.
+        raise Http404("No post matches the given query.")
 
     # Toggle like
     if post.likes.filter(pk=request.user.pk).exists():
         post.likes.remove(request.user)
-        logger.info(f"{request.user.username} unliked post: {post.slug}")
+        logger.info("User %s unliked post %s", request.user.pk, post.pk)
     else:
         post.likes.add(request.user)
-        logger.info(f"{request.user.username} liked post: {post.slug}")
+        logger.info("User %s liked post %s", request.user.pk, post.pk)
 
     is_bookmarked = Bookmark.objects.filter(user=request.user, post=post).exists()
 
@@ -47,14 +48,15 @@ def bookmark_post(request, slug):
     post = get_object_or_404(Post, slug=slug)
 
     if not can_view_post(request.user, post):
-        return HttpResponseForbidden("This post is not published yet.")
+        # Same 404 as a missing slug: no oracle for unpublished titles.
+        raise Http404("No post matches the given query.")
 
     bookmark, created = Bookmark.objects.get_or_create(user=request.user, post=post)
     if created:
-        logger.info(f"{request.user.username} bookmarked post: {post.slug}")
+        logger.info("User %s bookmarked post %s", request.user.pk, post.pk)
     else:
         bookmark.delete()
-        logger.info(f"{request.user.username} removed bookmark from post: {post.slug}")
+        logger.info("User %s removed bookmark from post %s", request.user.pk, post.pk)
 
     html = render_to_string(
         "partials/post_engagement.html",

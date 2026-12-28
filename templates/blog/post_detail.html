@@ -1,4 +1,5 @@
 {% extends 'base.html' %}
+{% load blog_html %}
 
 {% block title %}{{ post.seo_title|default:post.title }} | Football Hub{% endblock %}
 {% block meta_description %}{{ post.seo_description|default:post.excerpt|truncatechars:160 }}{% endblock %}
@@ -69,7 +70,7 @@
 
     <!-- Full article -->
     <article class="post-body">
-        {{ post.content|safe }}
+        {{ post.content|sanitized_html }}
     </article>
 
 </div>
@@ -103,6 +104,14 @@
     {% empty %}
         <p class="text-muted">No comments yet. Be the first to comment.</p>
     {% endfor %}
+
+    {% if comments.has_other_pages %}
+        <nav class="ig-comment-pages small my-2" aria-label="Comment pages">
+            {% if comments.has_previous %}<a href="?cpage={{ comments.previous_page_number }}#ig-comments">Previous</a>{% endif %}
+            <span class="text-muted mx-2">Page {{ comments.number }} of {{ comments.paginator.num_pages }}</span>
+            {% if comments.has_next %}<a href="?cpage={{ comments.next_page_number }}#ig-comments">Next</a>{% endif %}
+        </nav>
+    {% endif %}
 
     <!-- Add Comment -->
     {% if user.is_authenticated %}
