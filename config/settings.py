@@ -88,6 +88,7 @@ INSTALLED_APPS = [
     'django_otp.plugins.otp_totp',
     'django_otp.plugins.otp_static',
 
+    'core',
     'blog',
     'users',
     'chat',
@@ -96,7 +97,10 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # Correlation id for logs and security events (core.request_context).
+    'core.request_context.RequestIDMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'core.headers.SecurityHeadersMiddleware',
     'csp.middleware.CSPMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
 
@@ -173,6 +177,9 @@ def _redis_credentials(user, password_setting):
 # within this many seconds. The connect timeout keeps redis-py's default.
 CHANNELS_REDIS_SOCKET_TIMEOUT = 15
 
+REDIS_CACHE_SOCKET_TIMEOUT = config("REDIS_CACHE_SOCKET_TIMEOUT", default=5, cast=float)
+REDIS_RQ_SOCKET_TIMEOUT = config("REDIS_RQ_SOCKET_TIMEOUT", default=5, cast=float)
+
 if REDIS_URL:
     CHANNEL_LAYERS = {
         'default': {
@@ -221,7 +228,13 @@ if REDIS_URL:
             'LOCATION': _redis_url_for_db(REDIS_URL, 1),
             # Keys become "fh:<version>:<key>": the fh_cache ACL pattern.
             'KEY_PREFIX': 'fh',
-            'OPTIONS': _redis_credentials(REDIS_CACHE_USER, 'REDIS_CACHE_PASSWORD'),
+            'OPTIONS': {
+                **_redis_credentials(REDIS_CACHE_USER, 'REDIS_CACHE_PASSWORD'),
+                # Bounded waits (R2-3): a Redis that stops answering fails a
+                # cache call within seconds instead of hanging the request.
+                'socket_timeout': REDIS_CACHE_SOCKET_TIMEOUT,
+                'socket_connect_timeout': REDIS_CACHE_SOCKET_TIMEOUT,
+            },
         },
     }
 else:
@@ -241,7 +254,12 @@ def _rq_connection(url, db):
     username or password."""
     credentials = _redis_credentials(REDIS_RQ_USER, 'REDIS_RQ_PASSWORD')
     if not credentials:
-        return {'URL': _redis_url_for_db(url, db)}
+        db_url = _redis_url_for_db(url, db)
+        sep = '&' if '?' in db_url else '?'
+        # redis-py reads timeouts from the URL query (R2-3). The worker
+        # raises socket_timeout above its blocking dequeue itself.
+        return {'URL': f"{db_url}{sep}socket_timeout={REDIS_RQ_SOCKET_TIMEOUT}"
+                       f"&socket_connect_timeout={REDIS_RQ_SOCKET_TIMEOUT}"}
     parts = urlsplit(url)
     return {
         'HOST': parts.hostname,
@@ -250,18 +268,37 @@ def _rq_connection(url, db):
         'USERNAME': credentials['username'],
         'PASSWORD': credentials['password'],
         'SSL': parts.scheme == 'rediss',
+        'REDIS_CLIENT_KWARGS': {
+            'socket_timeout': REDIS_RQ_SOCKET_TIMEOUT,
+            'socket_connect_timeout': REDIS_RQ_SOCKET_TIMEOUT,
+        },
     }
 
 
+# Background jobs (consolidated brief D). New work goes to `fh_jobs`, whose
+# payloads are JSON (rq.serializers.JSONSerializer) - a job hash written to
+# Redis is data, never a pickle that runs code when the worker loads it - and
+# whose worker runs only allowlisted functions with validated arguments
+# (core.jobs.AllowlistedJob). `default` is the legacy pickle queue, kept
+# only so `manage.py migrate_legacy_jobs` can read what is still queued
+# there (statically, without unpickling) and re-enqueue it on fh_jobs. No
+# worker listens on it any more.
+RQ_JOB_QUEUE = 'fh_jobs'
 RQ_QUEUES = {
+    RQ_JOB_QUEUE: {
+        **_rq_connection(REDIS_URL or 'redis://localhost:6379', 2),
+        'DEFAULT_TIMEOUT': 300,
+        'SERIALIZER': 'rq.serializers.JSONSerializer',
+    },
     'default': {
         **_rq_connection(REDIS_URL or 'redis://localhost:6379', 2),
         'DEFAULT_TIMEOUT': 300,
-        # Job payloads use RQ's default (pickle) serializer; see
-        # docs/security/w0-local-hardening-2026-12-26.md for the JSON
-        # migration assessment.
     },
 }
+
+# Transactional outbox (core.outbox): delivery attempts per event before it
+# is marked failed.
+OUTBOX_MAX_ATTEMPTS = config('OUTBOX_MAX_ATTEMPTS', default=5, cast=int)
 
 # AI Football Assistant (docs/architecture/ai-football-assistant.md).
 # Off by default: while ASSISTANT_ENABLED is False no assistant endpoint is
@@ -369,6 +406,13 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
+# Security and activity logs hold account names and addresses: owner and
+# group only (consolidated brief E). Best effort - a read-only or foreign-
+# owned mount keeps its own mode.
+try:
+    LOG_DIR.chmod(0o750)
+except OSError:
+    pass
 
 # Each log file rolls over at this size, keeping LOG_BACKUP_COUNT old
 # copies, so a burst of traffic (or of junk CSP reports) can't fill the disk.
@@ -391,11 +435,14 @@ LOGGING = {
     # logger produced it (W1-B-R1; config.log_redaction).
     "filters": {
         "redact_tokens": {"()": "config.log_redaction.RedactingFilter"},
+        # Escapes CR/LF and other control characters so request data cannot
+        # forge log entries (TM-10; config.log_safety).
+        "escape_controls": {"()": "config.log_safety.ControlCharacterFilter"},
     },
 
     "handlers": {
         "error_file": {
-            "filters": ["redact_tokens"],
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "ERROR",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -405,7 +452,7 @@ LOGGING = {
         },
 
         "security_file": {
-            "filters": ["redact_tokens"],
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -415,7 +462,7 @@ LOGGING = {
         },
 
         "activity_file": {
-            "filters": ["redact_tokens"],
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -425,7 +472,7 @@ LOGGING = {
         },
 
         "csp_file": {
-            "filters": ["redact_tokens"],
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -437,7 +484,7 @@ LOGGING = {
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "standard",
-            "filters": ["redact_tokens"],
+            "filters": ["escape_controls", "redact_tokens"],
         },
     },
 
@@ -473,6 +520,12 @@ LOGGING = {
         },
 
         "assistant": {
+            "handlers": ["activity_file", "console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+
+        "core": {
             "handlers": ["activity_file", "console"],
             "level": "INFO",
             "propagate": False,
@@ -710,6 +763,13 @@ SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=False, cast=bool)
 SESSION_COOKIE_SECURE = config("SESSION_COOKIE_SECURE", default=False, cast=bool)
 CSRF_COOKIE_SECURE = config("CSRF_COOKIE_SECURE", default=False, cast=bool)
 SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=0, cast=int)
+
+# Permissions-Policy (PT-03): features this site never uses are disabled
+# for it and anything it embeds (core.headers.SecurityHeadersMiddleware).
+PERMISSIONS_POLICY = (
+    "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), "
+    "microphone=(), payment=(), usb=(), browsing-topics=()"
+)
 
 # Content Security Policy (django-csp) — Report-Only for now.
 #

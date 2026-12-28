@@ -204,7 +204,16 @@ services:
     <<: *app-hardening
     build:
       context: .
-    command: python manage.py rqworker default
+    # JSON-serialized jobs, run only through core.jobs.AllowlistedJob (an
+    # allowlist of functions and validated arguments), with RQ's scheduler
+    # so retries and delayed jobs actually run (consolidated brief D). The
+    # legacy pickle queue `default` has no worker: drain it with
+    # `manage.py migrate_legacy_jobs` (docs, MIGRATION-AND-ROLLBACK-GUIDE).
+    command: >-
+      python manage.py rqworker --with-scheduler
+      --job-class core.jobs.AllowlistedJob
+      --serializer rq.serializers.JSONSerializer
+      fh_jobs
     env_file:
       - .env
     environment:
