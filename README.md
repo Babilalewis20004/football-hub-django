@@ -4,333 +4,310 @@
 [![CodeQL](https://github.com/Babilalewis20004/football-hub-django/actions/workflows/codeql.yml/badge.svg)](https://github.com/Babilalewis20004/football-hub-django/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Football Hub is a Django 5.2 editorial platform for publishing and discussing
-football content. Articles go through an editorial workflow (draft → review →
-approval → publish) with role-based permissions, and readers can comment,
-like and bookmark. An **AI Football Assistant** answers questions from the
-site's published articles and hands the conversation to a human support agent
-over WebSockets when it can't help.
+Football Hub is a publishing platform for football articles, built with Django.
+Authors write, editors approve and publish, readers comment, and an optional AI
+assistant answers questions from the published articles.
 
-It is a server-rendered monolith (Django templates, Bootstrap 5, a little
-HTMX) served by Daphne over ASGI, backed by PostgreSQL with pgvector, with
-Redis for real-time messaging, caching and background jobs.
+It is also an application security project. The application was reviewed,
+threat-modelled, corrected in five rounds and tested again before its first
+release. The work, the evidence and the remaining risks are documented.
 
-## Contents
+**Start here:**
+[Security case study](docs/case-study/application-security-case-study.md) ·
+[Results and their sources](docs/case-study/security-assessment-results.md) ·
+[Release v1.0.0](https://github.com/Babilalewis20004/football-hub-django/releases/tag/v1.0.0)
 
-- [Screenshots](#screenshots)
-- [Features](#features)
-- [Architecture](#architecture)
-- [Security](#security)
-- [Getting started](#getting-started)
-- [Trying the AI assistant](#trying-the-ai-assistant)
-- [Configuration](#configuration)
-- [Project structure](#project-structure)
-- [Testing](#testing)
-- [Documentation](#documentation)
-- [Known limitations](#known-limitations)
+| | |
+|---|---|
+| **Security** | Two-factor sign-in, approval of exact revisions, least privilege for every service, a spending limit for the AI assistant |
+| **Assessments** | The AWS code review reported 10 findings before the corrections and 4 after four rounds. The fifth round corrected these too, but AWS has not looked at the code since |
+| **Tests** | 1,369 automated tests. On GitHub, 1,360 pass and 9 are skipped because they need Redis. Those pass locally |
+| **Pipeline** | Ten checks must pass before a merge, from static analysis to a scan of the running site |
+| **Technology** | Python 3.12, Django 5.2, PostgreSQL 16, Redis 7, Docker Compose, nginx, PydanticAI |
+| **Scope** | Runs on one computer, with invented data. Not hosted and not certified. This version has not had a penetration test |
+
+> **Why the Security Pipeline badge is red:** one check, pip-audit, reports a
+> published advisory for Pillow 13.0.0. On 30 December 2026 there was no fixed
+> version. The finding stays visible instead of being ignored. The ten required
+> checks passed for the release.
+
+[Objectives](#objectives) · [Screenshots](#screenshots) · [Features](#features) ·
+[Security](#security-engineering-highlights) · [Architecture](#architecture) ·
+[Testing](#testing-and-verification) · [Installation](#installation) ·
+[Limitations](#limitations-and-deployment-scope) · [Documentation](#documentation)
+
+## Objectives
+
+- **Engineering:** build a complete web application with roles, an editorial
+  workflow, live chat, background jobs and an AI assistant, in a form that
+  others can run and check.
+- **Security:** find its weaknesses, rank them, correct their causes, and check
+  the corrections with tests and on running containers.
+- **Evidence:** say what was tested, on which version, and what is still open.
 
 ## Screenshots
 
-| Homepage | Post detail |
-|---|---|
-| ![Homepage](docs/screenshots/homepage.png) | ![Post detail](docs/screenshots/post-detail.png) |
+People, clubs and articles are invented. The assistant's answer comes from a
+simulated provider.
 
-| Editorial workflow (Editor dashboard) | Author dashboard |
+| Homepage | Article |
 |---|---|
-| ![Editor dashboard](docs/screenshots/editor-dashboard.png) | ![Author dashboard](docs/screenshots/author-dashboard.png) |
+| ![Homepage with a lead article and editors' picks](docs/screenshots/homepage.png) | ![Article page with author, category and text](docs/screenshots/post-detail.png) |
+| **Editorial workflow** | **AI assistant** |
+| ![Editor dashboard with columns for draft, in review, approved and published](docs/screenshots/editor-dashboard.png) | ![The assistant answers a question with a link to an article](docs/screenshots/assistant.png) |
 
-| Support inbox (live chat) | Login (role-based + 2FA) |
+<details>
+<summary>More: author dashboard, support inbox, sign-in and second factor</summary>
+
+| Author dashboard | Support inbox |
 |---|---|
-| ![Support inbox](docs/screenshots/support-inbox.png) | ![Login](docs/screenshots/login.png) |
+| ![Author dashboard with the author's own articles by status](docs/screenshots/author-dashboard.png) | ![Support inbox with waiting and assigned chats](docs/screenshots/support-inbox.png) |
+| **Sign-in** | **Second factor** |
+| ![Sign-in form](docs/screenshots/login.png) | ![Page that asks for the code of the authenticator app](docs/screenshots/two-factor.png) |
+
+</details>
 
 ## Features
 
-- **Editorial workflow.** Five roles (Admin, Editor, Author, Contributor,
-  Reader) with draft, in-review, needs-changes, approved and published
-  states. Authors can edit their own posts only while they are drafts or
-  sent back for changes, so nothing goes live without review. New accounts
-  start as Readers. See the
-  [editorial action matrix](docs/architecture/security-architecture.md#editorial-action-matrix).
-- **AI Football Assistant.** A PydanticAI agent with read-only tools over
-  published articles and the reader's own profile. It uses hybrid search
-  (pgvector + PostgreSQL full-text), streams replies over server-sent events,
-  and enforces per-user rate limits, token budgets and a site-wide monthly
-  spend cap. Works with Anthropic or OpenAI, or for free with a local
-  **Ollama** model. Off by default, with a staged rollout.
-  See [ai-football-assistant.md](docs/architecture/ai-football-assistant.md).
-- **Human handoff and support inbox.** The assistant can hand a conversation
-  to staff. Staff answer in a real-time inbox (Django Channels WebSockets,
-  Redis channel layer).
-- **Account security.** Mandatory TOTP 2FA for privileged roles
-  (`django-otp`, with encrypted seeds and single-use recovery codes),
-  progressive CAPTCHA, account and per-address throttling, single-session
-  enforcement for staff, and a 5-minute inactivity timeout that also applies
-  to open WebSockets.
-- **Security pipeline.** SAST, dependency, secret and container scanning,
-  DAST and the test suite on every push. See [docs/security.md](docs/security.md).
-- **Telegram announcements (optional).** Posts to a Telegram channel when an
-  article is published. See [TELEGRAM.md](TELEGRAM.md).
+- **Editorial workflow.** Five roles, from Reader to Admin. An article moves from
+  draft through review and approval to publication, and by default nobody approves
+  their own text. [Who may do what](docs/security/authorization-matrix.md)
+- **AI assistant.** It searches the published articles, answers with links to them
+  and streams its replies. It works with Anthropic, OpenAI or a local Ollama model,
+  and is off by default. [Design and limits](docs/architecture/ai-football-assistant.md)
+- **Support chat.** The assistant can offer to fetch a person. Staff answer from a
+  live inbox. [How it works](docs/architecture/realtime-chat-flow.md)
+- **For readers:** comments, likes, saved articles, search, categories and tags.
+- **Telegram announcements** for new articles, optional. [Setup](TELEGRAM.md)
+
+It is not a live data service: there are no scores, fixtures or league tables.
+
+## Security engineering highlights
+
+I set the scope and the rules, reviewed and approved every round, and decided on
+the remaining risks. An AI coding assistant wrote most of the code and tests of the
+five rounds.
+[How the work was divided](docs/case-study/application-security-case-study.md#3-security-objectives-and-assessment-scope)
+
+| Topic | What the release does | Case study |
+|---|---|---|
+| Accounts | Limits sign-in attempts for each account and each address. A lock has a fixed end that further guesses cannot move. Authenticator secrets are encrypted | [10.1](docs/case-study/application-security-case-study.md#101-authentication-and-login-throttling), [10.2](docs/case-study/application-security-case-study.md#102-mfa-and-account-recovery) |
+| Sessions | Closes open WebSockets when a session ends, even if Redis is down | [10.3](docs/case-study/application-security-case-study.md#103-session-lifecycle-and-websocket-revocation) |
+| Publishing | Lets only the exact revision go live that another person has approved | [10.5](docs/case-study/application-security-case-study.md#105-editorial-approval-and-revision-integrity) |
+| Least privilege | Gives each service its own database and Redis account and only the secrets it uses | [10.7](docs/case-study/application-security-case-study.md#107-redis-service-isolation), [10.8](docs/case-study/application-security-case-study.md#108-postgresql-least-privilege), [10.9](docs/case-study/application-security-case-study.md#109-secrets-management) |
+| Records | Keeps sign-in, account and spending records that the site itself cannot change | [10.10](docs/case-study/application-security-case-study.md#1010-audit-and-logging-integrity) |
+| AI assistant | Reserves the highest possible cost before each call, masks contact details, and lets the model suggest but not act | [10.12](docs/case-study/application-security-case-study.md#1012-ai-assistant-data-protection-and-spending-controls) |
+| Background jobs | Stores jobs as data for a fixed list of functions, never as code | [10.13](docs/case-study/application-security-case-study.md#1013-background-job-integrity) |
+
+The complete list of controls, with the files behind them, is in the
+[security architecture](docs/architecture/security-architecture.md#controls-at-a-glance).
 
 ## Architecture
 
+One Django application serves the pages, the chat connections and the streamed
+replies of the assistant. A separate worker runs background jobs.
+
 ```mermaid
-flowchart LR
-    Browser -->|HTTPS| Nginx
-    Nginx -->|"/media/, once web allows it"| Media[(media volume)]
-    Nginx -->|HTTP, WebSocket, SSE| Web["web: Daphne (ASGI)<br/>users · blog · chat · pages · assistant"]
-    Web --> PG[(PostgreSQL 16<br/>+ pgvector)]
-    Web --> Redis[(Redis<br/>0 channels · 1 cache · 2 jobs)]
-    Redis --> Worker["worker: rqworker<br/>indexing · summaries · announcements"]
-    Worker --> PG
-    Web -.->|prompts, tool results| LLM["Model provider<br/>Anthropic / OpenAI / Ollama"]
-    Worker -.->|embeddings, summaries| LLM
+flowchart TB
+    browser["Browser on the<br/>same computer"]
+
+    subgraph entry["One of two ways in"]
+        demo["Local demo<br/>HTTP, port 8000"]
+        nginx["Hardened start: nginx<br/>HTTPS, port 443"]
+    end
+
+    subgraph app["Application containers"]
+        web["web<br/>pages, WebSockets,<br/>streamed replies"]
+        worker["worker<br/>background jobs"]
+        owner["migrate, ops<br/>one task, then stop"]
+    end
+
+    subgraph outside["Optional, off by default"]
+        ai["AI model<br/>provider"]
+        messages["Mail server,<br/>Telegram"]
+    end
+
+    subgraph data["Internal network"]
+        redis[("Redis 7")]
+        postgres[("PostgreSQL 16<br/>with pgvector")]
+    end
+
+    browser --> demo
+    browser --> nginx
+    demo --> web
+    nginx --> web
+    web --> postgres
+    web --> redis
+    worker --> postgres
+    worker --> redis
+    owner --> postgres
+    web -.-> ai
+    web -.-> messages
+    worker -.-> ai
+    worker -.-> messages
+
+    classDef optional stroke-dasharray: 5 5
+    class ai,messages optional
 ```
+
+Solid lines exist in every installation. Dashed parts are optional and off by
+default. No cloud infrastructure belongs to this release, so none is shown.
 
 | Layer | Technology |
 |---|---|
-| Web | Django 5.2.20, Daphne 4.2 (ASGI), Django Channels 4.3, WhiteNoise |
-| Data | PostgreSQL 16 with pgvector (`pgvector/pgvector:pg16`), Redis 7 |
-| AI assistant | PydanticAI 2.80 (`pydantic-ai-slim[anthropic,openai]`), django-rq |
-| Front end | Django templates, Bootstrap 5.3, HTMX 1.9, vanilla JS (no build step) |
-| Security | django-otp, django-simple-captcha, django-csp 4.0, nh3 |
-| Runtime | Python 3.12, Docker Compose, Nginx |
+| Web | Django 5.2.20, Django Channels 4.3, Daphne 4.2 (ASGI), WhiteNoise |
+| Data | PostgreSQL 16 with pgvector, Redis 7 |
+| AI assistant and jobs | PydanticAI 2.80, django-rq |
+| Pages | Django templates, Bootstrap 5.3, HTMX 1.9, plain JavaScript without a build step |
+| Security | django-otp, django-simple-captcha, django-csp 4.0, nh3, cryptography |
+| Runtime | Python 3.12, Docker Compose, nginx 1.30 in the hardened start |
 
-Every dependency, and where it is used, is listed in
-[technology-stack.md](docs/architecture/technology-stack.md).
-The design docs are written from the code, not from intent:
+More: [system architecture](docs/architecture/system-architecture.md) ·
+[data flows](docs/architecture/data-flow.md) ·
+[database design](docs/database/README.md) ·
+[all dependencies](docs/architecture/technology-stack.md)
 
-- [System architecture](docs/architecture/system-architecture.md) and
-  [application architecture](docs/architecture/application-architecture.md)
-  (per-app models, views, services)
-- [Security architecture](docs/architecture/security-architecture.md):
-  authentication, authorization, sessions, application controls, known gaps
-- [AI assistant](docs/architecture/ai-football-assistant.md): ADR, guardrails,
-  rollout runbook, model providers
-- [Authentication flow](docs/architecture/authentication-flow.md),
-  [real-time chat flow](docs/architecture/realtime-chat-flow.md),
-  [data flow](docs/architecture/data-flow.md)
-- [Deployment architecture](docs/architecture/deployment-architecture.md):
-  topology, every environment variable, dev vs. production
-- Database: [ERD](docs/database/erd.md), [schema](docs/database/schema.md),
-  [relationships and cascade risks](docs/database/relationships.md),
-  [data dictionary](docs/database/data-dictionary.md)
+## Testing and verification
 
-## Security
-
-### Controls at a glance
-
-| Area | Control | Where |
-|---|---|---|
-| Authentication | Role must match the account; generic errors; no username enumeration | `users/views.py` |
-| Brute force | Lockout after 5 failures per account, longer when repeated, and after 20 per client address whatever the account; CAPTCHA after 2; wrong CAPTCHAs never count, so nobody can lock an account without guessing passwords | `users/throttle.py`, `users/security.py` |
-| 2FA | TOTP mandatory for Admin, Editor and Author, staff and superusers, enforced by middleware on every request including `/admin/`; seeds encrypted and recovery codes hashed with keys kept outside the database; a fresh code for sensitive actions | `users/twofactor.py`, `users/mfa_secrets.py`, `users/middleware.py` |
-| Sessions | DB-backed; 5-minute inactivity timeout, which background requests do not extend; single session for staff; WebSockets re-check logout, timeout and 2FA on every message and at least every 30 s, and close with `4403` | `users/middleware.py`, `chat/permissions.py`, `chat/consumers.py` |
-| Authorization | One set of rules for site, admin and WebSockets; hidden and missing objects answer the same 404; nobody approves their own text; support agents read only chats assigned to them | `blog/permissions.py`, `blog/workflow.py`, `chat/permissions.py` |
-| XSS | Auto-escaping; post HTML sanitized with nh3 in `Post.save()`, so admin and shell writes are covered too; assistant output rendered through a tag and link allowlist | `blog/models/post.py`, `assistant/guardrails.py` |
-| Uploads | Images only, limited in size and dimensions, re-encoded without metadata; an image is as visible as the post it belongs to | `core/media.py`, `blog/views/media.py` |
-| LLM | Tools scoped to published posts and the requesting user's own data, the only write being a handoff to staff that the reader confirms; prompt-leak canary; per-user rate limits, token budgets and a spend ledger that deleting conversations cannot reset | `assistant/` |
-| Abuse limits | Request sizes, search, listings, chat messages, connections, feedback, sign-ups, uploads and CSP reports are all bounded | `core/request_limits.py`, `core/ratelimit.py`, `chat/consumers.py` |
-| Logging | Separate rotating `security`, `errors`, `activity` and CSP logs per container, without tokens, links or message text; client IP never taken from `X-Forwarded-For` | `config/settings.py`, `users/security.py` |
-| Records | Account security events, sign-in attempts and AI usage can be added to but not changed or deleted by the application's own database role | `core/migrations`, `docker/postgres/` |
-| Headers | CSP (nonce-based, enforced), `X-Frame-Options: DENY`, `nosniff`, `same-origin` referrer, HttpOnly cookies; HTTPS, HSTS and Secure cookies in the hardened start | `config/settings.py` |
-| Containers | Ports on `127.0.0.1` only, non-root, no capabilities, secrets as files per service, separate database and Redis accounts, limits on memory and processes | `docker-compose*.yml` |
-
-Full detail, with file references, is in
-[security-architecture.md](docs/architecture/security-architecture.md).
-
-### Reviews and testing
-
-- **Code review, 2026-12-21:** 11 findings fixed, including WebSocket
-  session revocation, CAPTCHA-driven lockout, post-review edits and a
-  resettable spend budget. Each has a test; open items are listed.
-  See [docs/security/review-2026-12-21.md](docs/security/review-2026-12-21.md).
-- **Penetration test:** a manual test of a live deployment from a separate
-  Kali Linux host: reconnaissance, enumeration and scanning (Nmap, Gobuster,
-  Nikto, Nessus), then exploitation, verification and remediation with
-  Metasploit. The test instance (Docker Compose on Ubuntu 24.04) has since
-  been decommissioned. The report is not part of this repository.
-- **Dependency audit:** [SECURITY_AUDIT_2026-08-10.md](SECURITY_AUDIT_2026-08-10.md).
-
-### CI pipeline
-
-Every push runs [`.github/workflows/security.yml`](.github/workflows/security.yml);
-its `security-gate` job combines the results into one status check that
-branch protection on `main` can require.
-[docs/security.md](docs/security.md) explains each job and how to run the
-scans locally.
-
-| Job | Purpose |
+| Check | Result |
 |---|---|
-| Test suite | `pytest` against PostgreSQL with pgvector |
-| Django deploy checks | `manage.py check --deploy` with production settings |
-| Bandit, Semgrep | SAST (SARIF uploaded to the GitHub Security tab) |
-| CodeQL | SAST, separate workflow, also scheduled |
-| pip-audit | Known CVEs in pinned Python dependencies |
-| Gitleaks | Committed secrets |
-| Trivy | Filesystem and container image vulnerabilities |
-| OWASP ZAP | DAST baseline scan against the running app |
+| Test suite on GitHub, release commit | 1,360 passed, 0 failed, 9 skipped |
+| Test suite with PostgreSQL and Redis, local | 1,368 passed, 0 failed, 0 skipped. One corrected function with one new test followed |
+| Browser, Microsoft Edge over HTTPS, local | 95 of 95 checks |
+| Running containers, local | 93 of 93 checks |
+| Upgrade, rollback, backup and restore, local | Passed |
 
-## Getting started
+The local results are the project's own.
+[Exact revisions, sources and limits](docs/case-study/security-assessment-results.md#4-tests-and-checks)
 
-Requires Docker with Compose v2. Docker Compose starts the app, PostgreSQL,
-Redis and the job worker; migrations and role setup run automatically.
+**Pipeline.** Every push runs the tests, Django's deployment checks, Bandit,
+Semgrep, pip-audit, Gitleaks, Trivy and an OWASP ZAP baseline scan. CodeQL runs for
+`main` and once a week. A ruleset on `main` demands a pull request and ten green
+checks, without an exception for administrators.
+[What each job does](docs/security.md)
+
+**Run the tests yourself:**
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+They need PostgreSQL with pgvector, and nine of them Redis. Do not run them inside
+the Compose `web` container, because they would empty the site's keys in Redis.
+[TESTING.md](TESTING.md) has the settings.
+
+## Installation
+
+You need Git, Python 3 and Docker with Compose 2.24.4 or newer.
 
 ```bash
 git clone https://github.com/Babilalewis20004/football-hub-django.git
 cd football-hub-django
-cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
-# Edit .env: set SECRET_KEY to a long random value.
-python docker/init_local_secrets.py   # database and Redis passwords and authenticator keys in ./.secrets
+cp .env.example .env
+
+# Prints a random value. Put it after SECRET_KEY= in .env
+python -c "import secrets; print(secrets.token_urlsafe(50))"
+
+# Creates the passwords and keys in ./.secrets
+python docker/init_local_secrets.py
+
 docker compose up --build -d
 docker compose exec web python manage.py createsuperuser
-# The one-time code its first sign-in asks for, valid 15 minutes:
+
+# Replace <name> with the user name from the previous step
 docker compose exec web python manage.py mfa_enrollment issue --user <name> --reason "first administrator"
 ```
 
-Then open <http://localhost:8000>. Register a reader account at
-`/users/register/`, or sign in to `/admin/` with the superuser to promote
-users to Author or Editor. Privileged roles must set up an authenticator app
-at their first login, each with a code issued like the one above.
+1. Sign in at <http://localhost:8000/admin/>. The last command printed the code with
+   which the new administrator sets up the authenticator app. It is valid for 15
+   minutes.
+2. A new installation is empty. Create the categories of the menu first: Champions
+   League, La Liga, Premier League, Serie A, Transfers and Predictions. Every article
+   needs a category, and the menu answers "not found" until they exist.
+3. Readers register themselves. The administrator makes them authors or editors. Both
+   need an authenticator app, and a code issued like the first one.
 
-This is the local demo: plain HTTP on this machine only, with every other
-control on. [docs/docker.md](docs/docker.md) describes the second way to start
-it, the hardened start with HTTPS, and what neither protects against.
+This is the **local demo:** plain HTTP, reachable from this computer only. The
+[hardened start](docs/docker.md#hardened-start) adds HTTPS, read-only containers and
+a check that refuses unsafe settings. The [deployment guide](docs/deployment.md)
+covers a setup without Docker and troubleshooting.
 
-The [deployment guide](docs/deployment.md) covers native (non-Docker)
-setup and troubleshooting. For cloud
-deployments see [AWS](docs/deployment/aws.md) or [GCP](docs/deployment/gcp.md).
+Settings come from `.env`. [.env.example](.env.example) explains each one, and
+[this list](docs/architecture/deployment-architecture.md#environment-variables-from-envexample--the-authoritative-list-of-what-this-app-expects)
+shows the defaults.
 
-## Trying the AI assistant
+### Trying the AI assistant
 
-The assistant is off by default. To try it, set these in `.env`, pick a
-model from the options below, then run
-`docker compose up -d --force-recreate web worker`:
+The assistant is off by default. To see it without an account at a provider, set
+these values in `.env`:
 
 ```ini
 ASSISTANT_ENABLED=True
-ASSISTANT_STAFF_ONLY=False      # default True: only staff see it
-ASSISTANT_ROLLOUT_PERCENT=100
+ASSISTANT_STAFF_ONLY=False
+ASSISTANT_MODEL=loadtest:stream
+ASSISTANT_ALLOW_LOADTEST_MODEL=True
+ASSISTANT_ALLOW_ZERO_PRICE=True
 ```
 
-| Option | Cost | Settings |
-|---|---|---|
-| **Ollama** (local model) | Free | Install [Ollama](https://ollama.com), run `ollama pull qwen2.5:7b`, then set `ASSISTANT_MODEL=ollama:qwen2.5:7b`, `OLLAMA_BASE_URL=http://host.docker.internal:11434/v1` and `ASSISTANT_ALLOW_ZERO_PRICE=True` |
-| Offline test model | Free | `ASSISTANT_MODEL=loadtest:stream` and `ASSISTANT_ALLOW_LOADTEST_MODEL=True`. Canned replies, for checking the UI only |
-| Anthropic or OpenAI | Paid | `ASSISTANT_MODEL=anthropic:<model>` with `ANTHROPIC_API_KEY`, or `openai:<model>` with `OPENAI_API_KEY` |
-| OpenRouter free tier | Free, rate-limited | `ASSISTANT_MODEL=openrouter:<model>:free` with `OPENROUTER_API_KEY` |
-
-Log in as any user and the assistant widget appears on every page. Article
-search also needs an embedding model (`ASSISTANT_EMBEDDING_MODEL`, followed by
-`manage.py reindex_posts --all`). Ollama has no supported embedding model,
-so with Ollama alone the assistant answers without searching articles.
+Then run `docker compose up -d --force-recreate web worker` and sign in. This
+offline model gives canned replies, so it shows the interface, not the quality.
 [Choosing a model provider](docs/architecture/ai-football-assistant.md#choosing-a-model-provider)
-explains the trade-offs, and the
-[rollout runbook](docs/architecture/ai-football-assistant.md#rollout-runbook)
-covers enabling it in production.
+explains a local model with Ollama and the paid providers.
 
-## Configuration
+## Limitations and deployment scope
 
-All settings come from environment variables, read from `.env` with
-`python-decouple`. [.env.example](.env.example) documents every one inline,
-and [deployment-architecture.md](docs/architecture/deployment-architecture.md#environment-variables-from-envexample--the-authoritative-list-of-what-this-app-expects)
-lists defaults. The application refuses to start without `SECRET_KEY` and the
-`DB_*` variables.
+Football Hub is a portfolio project for one computer. It has not been approved for
+production use.
 
-| Variable | Purpose |
-|---|---|
-| `SECRET_KEY` | Django signing key. Also keys the assistant's prompt canary |
-| `DEBUG` | `True` for local development only |
-| `DB_NAME` / `DB_USER` / `DB_PASSWORD` (or `DB_PASSWORD_FILE`) / `DB_HOST` / `DB_PORT` | Database connection for a native run. Docker Compose sets the user and password itself, from `./.secrets` |
-| `POSTGRES_DB` / `POSTGRES_USER` | Database and bootstrap superuser the Postgres container creates. `POSTGRES_DB` must match `DB_NAME`. Database and Redis passwords for Docker come from `python docker/init_local_secrets.py`; see [docs/docker.md](docs/docker.md#credentials) |
-| `ALLOWED_HOSTS` | Comma-separated host allowlist |
-| `REDIS_URL` | Channel layer, cache and job queue. Compose sets it; unset falls back to in-memory (single process only) |
-| `PRODUCTION` | On unless `DEBUG` is on. It turns on the HTTPS redirect, Secure cookies, HSTS and the enforced CSP, and the app refuses to start if one of them is switched off. `docker compose up` declares the local plain-HTTP profile itself (`False`) |
-| `SECURE_HSTS_SECONDS` | How long browsers insist on HTTPS after the hardened start; 300 by default |
-| `CLIENT_IP_HEADER` | `request.META` key your proxy sets to the client IP (production Compose: `HTTP_X_REAL_IP`). Never `X-Forwarded-For` |
-| `LOGIN_MAX_FAILED_ATTEMPTS` / `LOGIN_LOCKOUT_MINUTES` / `LOGIN_CAPTCHA_AFTER_ATTEMPTS` / `SESSION_INACTIVITY_TIMEOUT` | Login and session policy |
-| `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | Log rotation |
-| `LOGIN_ATTEMPT_RETENTION_DAYS` / `CHAT_RETENTION_DAYS` / `ASSISTANT_RETENTION_DAYS` | How long records and conversations are kept. Nothing is deleted without an owner's command |
-| `MFA_SEED_KEYS_FILE` / `MFA_CODE_PEPPERS_FILE` | Authenticator keys for a native run. Compose mounts them from `./.secrets`; see [mfa-key-management.md](docs/security/mfa-key-management.md) |
-| `ASSISTANT_*` | AI assistant: switch, model, rollout, limits and budget. See [Trying the AI assistant](#trying-the-ai-assistant) |
-| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `OLLAMA_BASE_URL` | Credentials or endpoint for the chosen model provider |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHANNEL_ID` | Optional Telegram announcements |
-| `EMAIL_BACKEND` / `DEFAULT_FROM_EMAIL` | Password-reset email. Without a mail server it is discarded; only with `DEBUG=True` is it printed to the console instead |
+- **No outside confirmation.** The latest AWS assessments came before the final
+  corrections. This version has not had a penetration test.
+- **Pillow 13.0.0 has a published advisory**
+  ([GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)) without a
+  fixed version. The application does not use the affected function.
+- **The local demo speaks plain HTTP.** Traffic between the containers is not
+  encrypted either, except to PostgreSQL in the hardened start.
+- **Whoever runs the computer can change everything,** including records and logs.
+- **Inline styles are allowed** in the Content Security Policy. Bootstrap and HTMX
+  come from public CDNs, pinned by hash.
+- **Without a mail server nobody can reset a password by email.** The
+  [operator commands](docs/security/operations-security.md#12-when-you-are-locked-out)
+  cover that.
+- **No deployment automation, monitoring or failover.** The guides for
+  [AWS and Google Cloud](docs/deployment/README.md) describe an earlier version and
+  have not been tried with this one.
+- **Some links lead nowhere yet:** a few in the footer and the "Get notified" button.
+
+Reasons, and what would reopen each decision:
+[residual risks](docs/case-study/application-security-case-study.md#14-residual-risks-and-risk-acceptance)
 
 ## Project structure
 
 ```text
-config/       settings, URLs, ASGI entrypoint, CSP report endpoint
-users/        accounts, roles, login lockout and CAPTCHA, 2FA, session middleware
-blog/         posts, categories, comments, likes, bookmarks, editorial workflow
-chat/         staff live chat: WebSocket consumers, support inbox, handoff
-assistant/    AI assistant: agent, tools, guardrails, retrieval, usage ledger, evals
+config/       settings, URLs, ASGI entry point, start-up and log safety
+core/         shared parts: jobs, outbox, media, limits, audit records
+users/        accounts, roles, sign-in limits, second factor, sessions
+blog/         articles, comments, editorial workflow
+chat/         support chat and inbox over WebSockets
+assistant/    AI assistant: agent, tools, guardrails, search, spending ledger
 pages/        static pages, feedback and newsletter forms
-templates/    Django templates (base layout, per-app pages, components)
-static/       CSS and vanilla JS (assistant widget, support inbox, ...)
-docker/       entrypoint, secrets, Nginx, PostgreSQL, Redis and backup scripts
-docs/         architecture, database, deployment, security and wireframe docs
-.github/      CI security pipeline and CodeQL
+templates/    Django templates
+static/       CSS and JavaScript
+docker/       entry point, secrets, nginx, PostgreSQL, Redis, backup scripts
+docs/         case study, architecture, database, security and operation
+.github/      pipeline, CodeQL, Dependabot
 ```
-
-[application-architecture.md](docs/architecture/application-architecture.md#app-by-app-breakdown)
-breaks down each app's models, views, services and URLs.
-
-## Testing
-
-```bash
-pip install -r requirements-dev.txt
-python -m pytest -v
-```
-
-The suite needs PostgreSQL with the pgvector extension; a few tests of the
-real Redis accounts are skipped without a Redis server. CI runs it on every
-push. Do not run it inside the Compose `web` container: with `REDIS_URL` set,
-the tests use that Redis and empty the site's keys in it.
-[TESTING.md](TESTING.md) covers coverage and history, and the
-[deployment guide](docs/deployment.md#16-running-tests) covers running tests
-inside Docker.
 
 ## Documentation
 
-| Document | Contents |
+| Topic | Documents |
 |---|---|
-| [docs/README.md](docs/README.md) | Index of the architecture, database and wireframe docs |
-| [docs/deployment.md](docs/deployment.md) | Local setup and deployment guide |
-| [docs/docker.md](docs/docker.md) | Day-to-day Docker Compose commands |
-| [docs/deployment/aws.md](docs/deployment/aws.md), [gcp.md](docs/deployment/gcp.md) | Production deployment to AWS (ECS Fargate, RDS, ElastiCache) or GCP (Cloud Run, Cloud SQL, Memorystore) |
-| [docs/security.md](docs/security.md) | CI security pipeline |
-| [docs/security/operations-security.md](docs/security/operations-security.md) | Running it: limits, TLS, secrets, logs and retention, jobs, backups, upgrades, being locked out |
-| [docs/security/mfa-key-management.md](docs/security/mfa-key-management.md) | Authenticator keys: storage, rotation, custody, loss |
-| [docs/security/authorization-matrix.md](docs/security/authorization-matrix.md) | Who may do what |
-| [docs/security/review-2026-12-21.md](docs/security/review-2026-12-21.md) | Code review of 2026-12-21: findings, fixes, verification |
-| [docs/security/csp/CSP_NOTES.md](docs/security/csp/CSP_NOTES.md) | CSP directives and why |
-| [SECURITY_AUDIT_2026-08-10.md](SECURITY_AUDIT_2026-08-10.md) | Dependency and deploy-check audit |
-| [TESTING.md](TESTING.md) | Test setup and coverage history |
-| [TELEGRAM.md](TELEGRAM.md) | Telegram integration |
-
-## Known limitations
-
-Football Hub is a portfolio project meant to run on one machine. It has not
-been approved for production use, and its controls have not been confirmed by
-an outside party.
-
-- **The local demo speaks plain HTTP.** Its ports are bound to `127.0.0.1`.
-  HTTPS needs the [hardened start](docs/docker.md).
-- **Traffic between the containers is not encrypted**, except to PostgreSQL in
-  the hardened start, and disks and volumes rely on the machine's own
-  encryption.
-- **Whoever runs the machine can change everything**, the append-only records
-  and the logs included.
-- **Pillow has a published advisory without a fixed release**
-  (GHSA-rr9w-vmjp-9cg9), so the dependency check in CI fails until there is
-  one.
-- **`style-src` still allows inline styles**, and Bootstrap and htmx come from
-  public CDNs, pinned by hash.
-- **Without a mail server nobody can reset a password by email.** The operator
-  commands in the
-  [operations guide](docs/security/operations-security.md#12-when-you-are-locked-out)
-  cover that.
-- **No deployment automation.** CI scans and tests; deploys are manual.
+| Security case study | [Case study](docs/case-study/application-security-case-study.md), [results and sources](docs/case-study/security-assessment-results.md) |
+| Security design | [Security architecture](docs/architecture/security-architecture.md), [who may do what](docs/security/authorization-matrix.md), [Content Security Policy](docs/security/csp/CSP_NOTES.md) |
+| Pipeline and tests | [Security pipeline](docs/security.md), [testing](TESTING.md) |
+| Running it | [Docker](docs/docker.md), [deployment guide](docs/deployment.md), [operations](docs/security/operations-security.md), [authenticator keys](docs/security/mfa-key-management.md) |
+| Dated records | [Dependency audit, August 2026](SECURITY_AUDIT_2026-08-10.md), [code review, 21 December 2026](docs/security/review-2026-12-21.md) |
+| Everything else | [Documentation index](docs/README.md) |
 
 ## License
 
