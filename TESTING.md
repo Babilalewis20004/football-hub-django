@@ -11,6 +11,8 @@ This project runs its existing Django `TestCase` suite through `pytest` via `pyt
 
 The suite needs PostgreSQL with the pgvector extension (the `pgvector/pgvector:pg16` image), because the assistant's migrations create the `vector` extension. CI runs the whole suite on every push (`.github/workflows/security.yml`); the number of tests is in its log, or `python -m pytest --collect-only -q | tail -1`.
 
+**At v1.0.0 the suite has 1,369 tests.** GitHub ran the release commit without Redis: 1,360 passed, none failed, 9 were skipped. A local run with Redis shortly before, with one test fewer, skipped none. The exact revisions, and the checks in a browser and on running containers, are in the [assessment results](docs/case-study/security-assessment-results.md#4-tests-and-checks).
+
 Without Redis settings the tests use the local-memory cache and skip the few that need a real Redis. With `REDIS_URL` set (and the `REDIS_*_PASSWORD` settings, if that Redis asks for passwords), all of them use that Redis: give the run one of its own, never that of a running site, because the tests empty the site's keys. Tests about the restricted database role create one inside the test's transaction, so the database user must be allowed to create roles; otherwise they are skipped as well.
 
 Use the values from the workflow for a local run (`DEBUG=False`, `PRODUCTION=False`, `ALLOWED_HOSTS=localhost,127.0.0.1`, a random `SECRET_KEY`): a more generous local setting once hid a failure that only appeared in CI. The 2026-12-21 review fixes and the tests added for them are listed in [docs/security/review-2026-12-21.md](docs/security/review-2026-12-21.md).
@@ -19,7 +21,7 @@ Earlier milestone: 256 tests (plus 15 subtests), all passing, before the AI assi
 
 ## Coverage status (whole project, before the AI assistant)
 
-Last measured with `python -m pytest --cov --cov-report=term-missing`, at the 256-test milestone. It has **not** been re-measured since the `assistant` app and the 2026-12-21 fixes landed, so treat these figures as historical:
+Last measured with `python -m pytest --cov --cov-report=term-missing`, at the 256-test milestone. It has **not** been re-measured since the `assistant` app and the 2026-12-21 fixes landed, so treat these figures as historical. Files and functions named below have changed since:
 
 **Overall: 99% (3362 statements, 44 missed)**
 

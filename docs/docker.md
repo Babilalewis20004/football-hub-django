@@ -550,6 +550,6 @@ Read this before calling it "production ready"; nothing here claims that.
 - **Whoever controls the machine controls the data.** Files on the host, the
   Docker socket and the schema owner's password are outside what the
   application can protect.
-- **No CI/CD.** Deployment is manual (`docker compose ... build && up -d` on
-  the target host, or pushing the image to whatever registry/platform you
-  use).
+- **No deployment automation.** CI tests and scans every push
+  ([security.md](security.md)). Starting a new version is manual
+  (`docker compose ... build && up -d` on the target host).

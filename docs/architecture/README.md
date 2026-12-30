@@ -7,12 +7,12 @@ Football Hub is a Django monolith (server-rendered templates + HTMX partials) wi
 - [system-architecture.md](system-architecture.md) — the main high-level architecture document: presentation/application/real-time/data/external-services/static layers, with a component diagram.
 - [application-architecture.md](application-architecture.md) — internal Django structure: URL routing, views, forms, services, mixins, middleware, signals, permissions, per-app breakdown.
 - [security-architecture.md](security-architecture.md) — authentication, authorization (roles vs. Django Groups/Permissions), session security, application security controls, with a security flow diagram.
-- [deployment-architecture.md](deployment-architecture.md) — the current Docker architecture (containers, volumes, networking), plus the original pre-Docker analysis of what's implied vs. absent (still no CI/CD), environment variables, dev-vs-prod differences. See also [docs/docker.md](../docker.md) for commands.
+- [deployment-architecture.md](deployment-architecture.md) — the two ways to start it with Docker (local demo and hardened start), containers, volumes, networking, environment variables and secrets. See also [docs/docker.md](../docker.md) for commands.
 - [data-flow.md](data-flow.md) — six data flow diagrams: authentication, blog publishing workflow, search, assistant handoff and live chat, Telegram announcements, feedback/subscription.
 - [authentication-flow.md](authentication-flow.md) — the complete login → lockout/CAPTCHA → 2FA → session flow as a single Mermaid flowchart.
 - [realtime-chat-flow.md](realtime-chat-flow.md) — Django Channels architecture in detail, with sequence diagrams for message delivery and chat closure.
 - [technology-stack.md](technology-stack.md) — every confirmed technology, grouped by layer, with what's explicitly absent.
-- [ai-football-assistant.md](ai-football-assistant.md) — ADR and phased migration plan for replacing user-to-staff live chat with an AI Football Assistant (PydanticAI + pgvector + HTTP streaming), keeping human chat as an escalation path.
+- [ai-football-assistant.md](ai-football-assistant.md) — the AI Football Assistant (PydanticAI + pgvector + HTTP streaming): decision record, model providers, guardrails and rollout. It replaced the direct live chat with staff, who are now reached through a handoff.
 
 ## Architecture decisions
 
@@ -31,7 +31,7 @@ Documented only where the codebase (comments, docstrings, or the project's own `
 | CSP enforced whenever `DEBUG` is off | **Explicitly documented** in `docs/security/csp/CSP_NOTES.md`: the policy ran in Report-Only mode first, to find its gaps, and has been enforced since. |
 | `django-csp` package instead of Django's built-in CSP middleware | **Explicitly documented** in `CSP_NOTES.md`: Django's own CSP middleware only shipped in Django 6.0; this project runs Django 5.2, so the third-party package was used instead, deliberately chosen to mirror the Django 6 settings shape for an easy future migration. |
 | Lockout/CAPTCHA keyed on submitted username, not account existence | **Explicitly documented** in `users/security.py`'s module docstring: prevents the login form from being usable as a username-enumeration oracle. |
-| Single-session enforcement only for privileged roles | Inferred from the code (`users/signals.py`'s docstring explains the *mechanism*, and the role set matches `TWO_FACTOR_REQUIRED_ROLES`), but no comment explicitly states *why* readers are exempt — reasonably read as "elevated-privilege accounts carry more risk if session-hijacked, so are held to a stricter single-session policy," but that inference is not stated in the code itself.
+| Single-session enforcement only for privileged roles | Inferred from the code (`users/signals.py`'s docstring explains the *mechanism*, and the role set matches `TWO_FACTOR_REQUIRED_ROLES`), but no comment explicitly states *why* readers are exempt — reasonably read as "elevated-privilege accounts carry more risk if session-hijacked, so are held to a stricter single-session policy," but that inference is not stated in the code itself. |
 
 ## Traceability
 
@@ -132,4 +132,4 @@ Support Inbox / Notifications (chat unread + in-app Notification model)
 
 ## Accuracy methodology
 
-Every diagram and claim in this architecture documentation was produced by reading the actual source files (models, views, urls, middleware, settings, consumers, templates, static JS) rather than inferring from filenames or conventions — including re-running `python manage.py check` for this task and cross-checking the project's own prior audit documents (`SECURITY_AUDIT_2026-08-10.md`, `docs/security/csp/CSP_NOTES.md`, `TELEGRAM.md`, `TESTING.md`) against the current code, which surfaced at least one place those documents are now stale (a `flagcdn.com`/`match_block.html` reference in `CSP_NOTES.md` that no longer exists in the current homepage service or templates — see [Issues discovered] in the top-level project report for this task).
+Every diagram and claim in this architecture documentation was produced by reading the actual source files (models, views, urls, middleware, settings, consumers, templates, static JS) rather than inferring from filenames or conventions, and by comparing the project's own earlier documents with the code. What that turned up, and what became of it, is listed in [docs/README.md](../README.md#issues-discovered-during-this-documentation-effort).

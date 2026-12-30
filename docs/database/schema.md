@@ -2,7 +2,7 @@
 
 Engine: **PostgreSQL** only (`config/settings.py` → `DATABASES.default.ENGINE = 'django.db.backends.postgresql'`, config supplied via `DB_NAME`/`DB_USER`/`DB_PASSWORD`/`DB_HOST`/`DB_PORT` env vars, read with `python-decouple`). SQLite is not used anywhere — `db.sqlite3` is gitignored defensively but no code path creates or reads one; tests run against the same `postgresql` engine defined in settings.
 
-All tables below are current as of migrations: `blog` 0001–0019, `users` 0001–0009, `chat` 0001–0003, `pages` 0001–0002, `assistant` 0001–0006, `core` 0001–0005. The account-recovery tables of `users.0007` (`RecoveryAddress`, `AccountSecurityGrant`) and `core.OutboxEvent` are documented on their model classes.
+All tables below are current as of migrations: `blog` 0001–0019, `users` 0001–0009, `chat` 0001–0003, `pages` 0001–0002, `assistant` 0001–0006, `core` 0001–0005. The account-recovery tables of `users.0007` (`RecoveryAddress`, `AccountSecurityGrant`, `RecoveryThrottle`) are documented on their model classes.
 
 ## `users` app
 

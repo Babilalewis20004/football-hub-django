@@ -25,13 +25,15 @@ where a note disagrees, this list is right.
 
 `ASSISTANT_MODEL` is a PydanticAI model id, `"<provider>:<model>"`, passed to PydanticAI unchanged (`assistant/agent.py:get_model`). The model **must support tool calling**: a turn can call `search_articles`, `get_article`, `get_saved_posts`, `get_user_profile` and `request_human_handoff`. The installed extras are `pydantic-ai-slim[anthropic,openai]`, so any provider that speaks the OpenAI API works without new dependencies.
 
+Every option also needs `ASSISTANT_ENABLED=True`, and `ASSISTANT_STAFF_ONLY=False` if readers should see the assistant. The free options have no known price, so they are refused without `ASSISTANT_ALLOW_ZERO_PRICE=True`.
+
 | Option | Cost | `.env` | Notes |
 |---|---|---|---|
 | Anthropic / OpenAI | Paid per token | `ASSISTANT_MODEL=anthropic:<model>` + `ANTHROPIC_API_KEY`, or `openai:<model>` + `OPENAI_API_KEY` | The production path. The evals and the rollout runbook assume a hosted model. |
-| **Ollama (local)** | Free; runs on your machine | `ASSISTANT_MODEL=ollama:qwen2.5:7b`<br>`OLLAMA_BASE_URL=http://host.docker.internal:11434/v1` | See below. Prompts never leave the machine. |
-| OpenRouter free tier | Free, rate-limited | `ASSISTANT_MODEL=openrouter:<model>:free` + `OPENROUTER_API_KEY` | Pick a `:free` model that lists tool support. Free tiers may log prompts, so don't send real user data. |
+| **Ollama (local)** | Free; runs on your machine | `ASSISTANT_MODEL=ollama:qwen2.5:7b`<br>`OLLAMA_BASE_URL=http://host.docker.internal:11434/v1`<br>`ASSISTANT_ALLOW_ZERO_PRICE=True` | See below. Prompts never leave the machine. |
+| OpenRouter free tier | Free, rate-limited | `ASSISTANT_MODEL=openrouter:<model>:free` + `OPENROUTER_API_KEY` + `ASSISTANT_ALLOW_ZERO_PRICE=True` | Pick a `:free` model that lists tool support. Free tiers may log prompts, so don't send real user data. |
 | Gemini / Groq free tiers | Free, rate-limited | — | Need the `google` / `groq` PydanticAI extras added to `requirements.txt` first; not installed today. |
-| Offline load-test model | Free | `ASSISTANT_MODEL=loadtest:stream` + `ASSISTANT_ALLOW_LOADTEST_MODEL=True` | Canned replies, for exercising the UI and server only. Check `assistant.E004` blocks it unless the flag is set. |
+| Offline load-test model | Free | `ASSISTANT_MODEL=loadtest:stream` + `ASSISTANT_ALLOW_LOADTEST_MODEL=True` + `ASSISTANT_ALLOW_ZERO_PRICE=True` | Canned replies, for exercising the UI and server only. Check `assistant.E004` blocks it unless the flag is set. |
 
 ### Running with Ollama
 
