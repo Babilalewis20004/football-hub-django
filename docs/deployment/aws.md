@@ -1,5 +1,11 @@
 # Deploying Football Hub to AWS
 
+> **Not tried with the current release.** This guide was written before the
+> security work of December 2026, and Football Hub has not been approved for
+> production use. Read
+> [What has changed since](README.md#what-has-changed-since-the-cloud-guides-were-written)
+> before following it.
+
 A production-oriented deployment of Football Hub to Amazon Web Services,
 using managed services in place of the sibling containers Docker Compose
 runs locally. Read [README.md](README.md) first for how this guide relates
@@ -411,7 +417,7 @@ defines a `ProtocolTypeRouter` routing `http` to the normal Django app and
 resolves this and is what this deployment must keep using unmodified:
 
 ```bash
-daphne -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
+python -m config.daphne_server -b 0.0.0.0 -p "${PORT:-8000}" config.asgi:application
 ```
 
 Gunicorn (`gunicorn==23.0.0` in `requirements.txt`) is **not invoked** in
@@ -751,25 +757,14 @@ is what makes deploys zero-downtime, and is the same mechanism
    lower this during initial rollout if you're not fully confident HTTPS
    is correctly configured everywhere, since HSTS is sticky in browsers
    once served).
-7. **`SECURE_PROXY_SSL_HEADER` is not set in `config/settings.py`.**
-   Without it, Django cannot tell that a request reaching Daphne over
-   plain HTTP (ALB → nginx → Daphne is all internal HTTP — TLS is only
-   between the browser and the ALB) originally arrived over HTTPS. This
-   causes an infinite redirect loop the moment `SECURE_SSL_REDIRECT=True`
-   is set: Django thinks every request is insecure and keeps redirecting
-   to HTTPS. This is a **required application-code change** before
-   step 6 above will work at all — add, in `config/settings.py`:
-   ```python
-   SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
-   ```
-   This is safe to add unconditionally: the ALB always sets
-   `X-Forwarded-Proto` on requests it forwards, and nginx's `default.conf`
-   already passes it through untouched (`proxy_set_header
-   X-Forwarded-Proto $scheme;`). This exact note already exists in
-   [../docker.md](../docker.md#before-enabling-https-secure_ssl_redirecttrue) —
-   it applies identically here, this guide isn't introducing a new
-   requirement, only surfacing an existing one at the point it becomes
-   unavoidable (an ALB in front of the app).
+7. **Tell Django that requests arrived over HTTPS.** TLS ends at the ALB, and
+   everything behind it is plain HTTP. Without this, `SECURE_SSL_REDIRECT`
+   causes an infinite redirect loop. Set `TRUST_X_FORWARDED_PROTO=True`, but
+   only while clients cannot reach the app except through the ALB (security
+   groups), because whoever can send the header decides what Django believes.
+   The bundled Nginx configuration overwrites `X-Forwarded-Proto` with its
+   own scheme, which is `http` behind an ALB: here it has to pass on the
+   ALB's value instead.
 
 ## 11. Environment Variables and Secrets
 
@@ -1063,7 +1058,7 @@ Verify the full stack end-to-end after any deployment, in this order:
 - [ ] WebSockets tested end-to-end after deployment ([§16](#16-websocket-verification))
 - [ ] Static files verified (CSS/JS/admin assets load correctly) ([§8](#8-static-and-media-files))
 - [ ] Media uploads verified (avatar/post-image upload round-trips through EFS and is servable via nginx) ([§8](#8-static-and-media-files))
-- [ ] `python manage.py check --deploy` passes — run it against the production-shaped environment before going live; this repo's CI already runs this check on every push (`django-security-checks` job, see [../security.md §11](../security.md#11-existing--pre-existing-findings-as-of-2026-08-16)), and it currently reports the pre-existing, tracked `django-ckeditor` EOL warning plus the two HSTS-subdomain warnings — nothing new should appear from this deployment itself
+- [ ] `python manage.py check --deploy` passes — run it against the production-shaped environment before going live; this repo's CI already runs this check on every push (`django-security-checks` job, see [../security.md §11](../security.md#11-existing--pre-existing-findings-as-of-2026-08-16)), and it currently reports the HSTS sub-domain and preload warnings, and that no mail server is configured — nothing new should appear from this deployment itself
 
 ## 18. Troubleshooting
 

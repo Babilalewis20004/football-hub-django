@@ -1,0 +1,5 @@
+# Shell scripts run inside Linux containers. Some are bind-mounted
+# (docker/redis/start.sh, docker/postgres/initdb/*.sh) rather than copied
+# through the Dockerfile's CRLF strip, so they must stay LF on every checkout,
+# including Windows with core.autocrlf=true.
+*.sh text eol=lf

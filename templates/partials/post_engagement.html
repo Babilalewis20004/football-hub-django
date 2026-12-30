@@ -9,11 +9,11 @@
                     hx-post="{% url 'like_post' post.slug %}"
                     hx-target="#ig-engagement"
                     hx-swap="outerHTML"
-                    class="ig-icon-btn {% if user in post.likes.all %}ig-icon-btn-liked{% endif %}"
-                    aria-pressed="{% if user in post.likes.all %}true{% else %}false{% endif %}"
-                    aria-label="{% if user in post.likes.all %}Unlike this post{% else %}Like this post{% endif %}"
+                    class="ig-icon-btn {% if is_liked %}ig-icon-btn-liked{% endif %}"
+                    aria-pressed="{% if is_liked %}true{% else %}false{% endif %}"
+                    aria-label="{% if is_liked %}Unlike this post{% else %}Like this post{% endif %}"
                 >
-                    <i class="bi {% if user in post.likes.all %}bi-heart-fill{% else %}bi-heart{% endif %}"></i>
+                    <i class="bi {% if is_liked %}bi-heart-fill{% else %}bi-heart{% endif %}"></i>
                 </button>
             {% else %}
                 <a href="{% url 'login' %}?next={{ post.get_absolute_url }}"
@@ -60,7 +60,7 @@
     </div>
 
     <div class="ig-likes-count">
-        {{ post.likes.count }} like{{ post.likes.count|pluralize }}
+        {{ like_count }} like{{ like_count|pluralize }}
         <span class="ig-dot">·</span>
         {{ post.views }} view{{ post.views|pluralize }}
     </div>

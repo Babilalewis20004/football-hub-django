@@ -1,129 +1,97 @@
 # Deployment Architecture
 
-**Scope note:** as of this Dockerization, the project has a `Dockerfile`,
-`docker-compose.yml` (+ `docker-compose.override.yml` for dev,
-`docker-compose.prod.yml` for production), `docker/entrypoint.sh`, and
-`docker/nginx/default.conf` — see [Current Docker
-architecture](#current-docker-architecture) below and
-[docs/docker.md](../docker.md) for day-to-day commands. As of
-`.github/workflows/security.yml`, the project also has a CI/CD **security**
-pipeline (SAST, dependency/secret/container scanning, and the existing test
-suite) that runs on every push and PR — see
-[docs/security.md](../security.md) for the full architecture. There is
-still no *deployment* automation (no build/push/deploy job anywhere) —
-deployment remains manual. The rest of this document (below the Docker
-section) is the original pre-Docker analysis of what the codebase's own
-configuration implies about deployment; it's kept because it's still
-accurate background for *why* the Docker setup is shaped the way it is,
-not because it's now the primary source of truth.
+Football Hub runs with Docker Compose on one machine. This page explains how
+the parts fit together; [docs/docker.md](../docker.md) has the commands and
+[operations-security.md](../security/operations-security.md) the running of it.
+There is no deployment automation: CI scans and tests
+([docs/security.md](../security.md)), and starting it is a manual step.
 
 ## Current Docker architecture
 
+There are two ways to start it, from the same image:
+
+| | Local demo | Hardened start |
+|---|---|---|
+| Files | `docker-compose.yml` + `docker-compose.override.yml` (plain `docker compose up`) | `docker-compose.yml` + `docker-compose.prod.yml` + `docker-compose.secrets.yml` + `docker-compose.tls.yml` |
+| Address | `http://localhost:8000`, on `127.0.0.1` only | `https://<host>`, on `127.0.0.1` unless `NGINX_HTTPS_BIND` says otherwise; port 80 only redirects |
+| Server | `manage.py runserver` on the mounted source | Daphne from the built image, behind Nginx |
+| Cookies, HSTS | Without `Secure`, no HSTS | `Secure`, HSTS |
+| Containers | Source mounted, `.env` and `./.secrets` hidden from them | Read-only root filesystem, no source mount |
+| Missing or unsafe setting | Authenticator keys are required here too | Refuses to start and names it |
+
+The hardened files only work together: with one of them left out, the
+containers stop before they serve anything and say what is missing.
+
 ```text
-                              Internet
-                                 |
-                                 v
-                    +-------------------------+
-                    |  Nginx (:80, published)  |
-                    |  docker/nginx/default.conf |
-                    +------------+-------------+
-                       |                    |
-              /media/* served          everything else
-              directly from                 |
-              media_data volume             v
-                       |          +-------------------+
-                       |          |  web (Daphne)     |
-                       |          |  config.asgi:      |
-                       |          |  application       |
-                       |          |  (internal only,   |
-                       |          |   no host port)    |
-                       |          +----+-----------+---+
-                       |               |           |
-                       v               v           v
-                 media_data       postgres:5432  redis:6379  <---+
-                 (volume)         (pgvector,     (internal)      |
-                                   internal)                     |
-                                       |                +--------+--------+
-                                 postgres_data          |  worker         |
-                                 (volume)               |  rqworker       |
-                                                        |  (same image)   |
-                                                        +-----------------+
+                         this machine, 127.0.0.1
+                                   |
+                     +-------------+-------------+
+                     | nginx (:443; :80 redirects)|      hardened start only;
+                     | docker/nginx/tls.conf      |      in the local demo web
+                     +------+-------------+------+       publishes :8000 itself
+                            |             |
+             everything, also /media/     | a file, once web has
+             and WebSockets |             | allowed it (X-Accel-Redirect)
+                            v             v
+                     +-------------+   media_data
+                     | web         |   (volume)
+                     | Daphne      |
+                     +--+-------+--+
+                        |       |
+            football_hub_app    | three Redis accounts
+                        |       |
+                        v       v
+   +---------+     +----------+  +---------+     +-----------------------+
+   | migrate |---->| postgres |  | redis   |<----| worker                |
+   | (once)  |     | pgvector |  | (ACLs)  |     | rqworker fh_jobs      |
+   +---------+     +----------+  +---------+     | indexing, summaries,  |
+   +---------+          ^   ^                    | announcements         |
+   | ops     |----------+   +--------------------|                       |
+   | (on     |  football_hub_migrator            +-----------------------+
+   | request)|
+   +---------+
 ```
 
-Production (`docker-compose.yml` + `docker-compose.prod.yml`): five
-containers — `nginx`, `web`, `worker`, `postgres`, `redis` — on one internal
-Docker network (`backend`). `worker` runs `manage.py rqworker default` from
-the web image for the assistant's background jobs (post indexing,
-conversation summaries); it starts only after `web` is healthy, so the two
-never race on `migrate`. Development (`docker-compose.yml` +
-`docker-compose.override.yml`, the default for plain `docker compose up`):
-four containers, no `nginx` — `web` runs `manage.py runserver` directly
-on a published `:8000`, with the project directory bind-mounted for live
-editing, since a single-host dev loop doesn't need the media-serving proxy
-that production requires.
+- **`migrate`** applies migrations and roles as the owner of the tables, once,
+  and exits. `web` and `worker` start only if it succeeded.
+- **`web`** serves pages, WebSockets and the assistant's stream. Its database
+  role can read and write rows, but not change the schema or the protected
+  records.
+- **`worker`** runs background jobs from the queue `fh_jobs`: JSON messages
+  naming one of a few known functions (`core/jobs.py`). It has the Telegram
+  token and no authenticator keys or `SECRET_KEY`.
+- **`ops`** starts on request only, for what the running site may not do:
+  retention, key rotation, rollback.
+- **`postgres` and `redis`** are on an internal network without a route to the
+  internet and publish no port. Only `web`, `worker` and `nginx` are also on
+  the outgoing network.
 
-**Why Nginx, specifically:** not for TLS termination (none is configured —
-see docs/docker.md's "Limitations" section) and not for static files
-(WhiteNoise already serves those correctly from inside the `web` process,
-untouched by Docker). It exists to close a real, pre-existing gap
-confirmed below: **nothing in this codebase serves `/media/...` when
-`DEBUG=False`.** Nginx serves media directly from the shared `media_data`
-volume and reverse-proxies everything else (including `/ws/...` WebSocket
-upgrades) to Daphne. Without it, avatar and post-image uploads would
-404 in any production run of this container image.
+**Why Nginx:** it ends TLS, limits request sizes and rates before Django sees
+them, and sends uploaded files after Django has decided who may see them.
+Static files come from WhiteNoise inside `web`.
 
-**ASGI server, resolved:** `daphne -b 0.0.0.0 -p 8000 config.asgi:application`
-is the production startup command (`docker/entrypoint.sh`, after
-`migrate`/`collectstatic`). This was previously "not determinable from the
-codebase" (§ below); it's now pinned down by the Docker implementation,
-answering the open question about Gunicorn vs. Daphne: **Gunicorn is not
-invoked anywhere in this Docker setup.** It remains in `requirements.txt`
-(not removed — no evidence it's used elsewhere, so removing it wasn't
-warranted) but plays no runtime role in the Dockerized deployment; ASGI/
-WebSocket support requires either Daphne directly or Gunicorn wrapping a
-`uvicorn.workers.UvicornWorker`-style ASGI class, and neither `uvicorn`
-nor a Gunicorn worker-class config exists in this repo.
+**Why Redis is needed** as soon as there is more than one process: it carries
+chat messages between them, the counters for limits, and the job queue.
+Without `REDIS_URL` (native development, CI) an in-process substitute is used
+and there is no job queue.
 
-**Redis, resolved:** included as a service in both dev and production
-Compose files, reached via `REDIS_URL=redis://redis:6379/0` (the Compose
-service name — set directly in `docker-compose.yml`, overriding whatever
-`.env` has, since `.env`'s value needs to stay valid for running the app
-natively too). This makes `CHANNEL_LAYERS` use
-`channels_redis.core.RedisChannelLayer` in every Docker Compose run,
-resolving the "hard requirement for any multi-process production
-deployment" flagged below — verified working end-to-end (WebSocket message
-sent from one connection, round-tripped through Redis, received back and
-persisted to Postgres) as part of this Dockerization's testing.
+**ASGI server:** `python -m config.daphne_server`, which is Daphne with an
+access log that masks one-time links. `gunicorn` is still in
+`requirements.txt` but nothing starts it.
 
-**Media, resolved:** `MEDIA_ROOT`/`MEDIA_URL` are unchanged in
-`config/settings.py` (they were already Docker-compatible — relative to
-`BASE_DIR`, no code change needed). What changed is *what serves them* in
-production: Nginx, from the `media_data` named volume (`docker-compose.prod.yml`),
-mounted read-write into `web` and read-only into `nginx`. This is a
-single-host Docker volume, not object storage — see docs/docker.md's
-"Limitations" section for what that does and doesn't guarantee.
-
-**What's unchanged:** no application code, models, migrations, URLs,
-authentication/authorization logic, or security settings were modified to
-make this work — see docs/docker.md and the final Docker implementation
-report for the full list of what was (and deliberately wasn't) touched.
+**Before anything serves:** `docker/entrypoint.sh` waits for the database, runs
+`manage.py preflight` (settings, migrations and authenticator keys must fit
+together), collects static files and then starts the server or the worker.
 
 ### Future infrastructure recommendations (not implemented)
 
 These are explicitly **not** part of the current implementation — listed
-so they aren't mistaken for gaps in this Dockerization, and to distinguish
-"not needed for this scope" from "not done". Two of these — TLS
-termination and multi-host orchestration — are addressed by managed
-platforms in [../deployment/aws.md](../deployment/aws.md) and
-[../deployment/gcp.md](../deployment/gcp.md) (ALB/ACM and ECS Fargate on
-AWS; Cloud Run's built-in TLS and autoscaling on GCP), without changing
-anything in this repository's own Docker configuration — those guides
-deploy the same image described here.
+so they aren't mistaken for gaps, and to distinguish "not needed for this
+scope" from "not done". Running on several hosts is what the managed platforms
+in [../deployment/aws.md](../deployment/aws.md) and
+[../deployment/gcp.md](../deployment/gcp.md) are for; those guides deploy the
+same image and have not been tried with this release.
 
-- **TLS termination** — either a managed load balancer in front of the
-  Docker host, or extending `docker/nginx/default.conf` with real
-  certificates. See docs/docker.md's `SECURE_PROXY_SSL_HEADER` note before
-  doing this.
 - **Object storage for media** (S3-compatible) — would remove the
   single-host limitation on uploads; explicitly out of scope per this
   task's constraints, not attempted.
@@ -139,87 +107,52 @@ deploy the same image described here.
   wasn't made here to avoid inventing an API the codebase doesn't already
   have.
 
-## Implied production topology (pre-Docker analysis, kept for context)
-
-```text
-                         Internet
-                            |
-                            v
-                  Reverse proxy / TLS termination
-                  (not present in this repo — implied
-                   by SECURE_SSL_REDIRECT etc. being
-                   env-driven, "enable after HTTPS is
-                   configured")
-                            |
-              +-------------+-------------+
-              |                           |
-           HTTP                      WebSocket (ws/wss)
-              |                           |
-              v                           v
-   -----------------------------------------------------
-   |            ASGI application (config/asgi.py)       |
-   |  ProtocolTypeRouter:                                |
-   |    http       -> Django ASGI app (all sync views)   |
-   |    websocket  -> AllowedHostsOriginValidator(        |
-   |                    AuthMiddlewareStack(               |
-   |                      URLRouter(chat.routing)))        |
-   |  Served by: Daphne (daphne==4.2.3, in INSTALLED_APPS) |
-   -----------------------------------------------------
-              |                           |
-              v                           v
-        WhiteNoise                  Channel layer
-     (serves STATIC_ROOT           (InMemoryChannelLayer
-      via middleware)               if REDIS_URL unset,
-              |                      else channels_redis
-              |                      against Redis)
-              v                           |
-   PostgreSQL (django.db.backends.postgresql)  <--- also read by
-                                            chat consumers (ORM)
-```
-
-## What the codebase confirms about the production server
-
-- **ASGI, not WSGI, is required** for the live-chat feature: `config/asgi.py` defines the `ProtocolTypeRouter` that handles both HTTP and WebSocket traffic. A pure-WSGI deployment (`config/wsgi.py` alone, e.g. Gunicorn with sync workers and no ASGI adapter) would serve normal pages fine but **cannot serve `/ws/chat/...` WebSocket connections at all** — the chat widget, support inbox, and support room would be non-functional.
-- **Daphne** is the ASGI server present in the dependency set (`daphne==4.2.3`) and registered in `INSTALLED_APPS` (required there specifically so Channels integrates with `manage.py runserver` during development). No process manager config (systemd unit, Supervisor config, `Procfile`) exists in the repo specifying the actual production start command (e.g. `daphne config.asgi:application`) — this is flagged as a gap in `SECURITY_AUDIT_2026-08-10.md` §8 and remains true as of this documentation.
-- **Gunicorn** (`gunicorn==23.0.0`) is also pinned in `requirements.txt`. Given Gunicorn is a WSGI server, its presence alongside Daphne is only reconcilable in an ASGI deployment if it's used as a **process manager wrapping Uvicorn/Daphne workers** (Gunicorn supports `-k uvicorn.workers.UvicornWorker`-style ASGI worker classes) — but no such worker class or Gunicorn config file exists in this repo, and `uvicorn` itself is not a dependency. **Not determinable from the codebase** which of these two servers (or what combination) is actually used to run the app in production; both are simply present as pinned dependencies with no invocation documented.
-- **WhiteNoise** removes the need for a separate static file server for correctness — `whitenoise.middleware.WhiteNoiseMiddleware` serves everything under `STATIC_ROOT` directly from the Django/ASGI process after `collectstatic` has been run. A reverse proxy in front is still expected (implied by the HTTPS-related settings), but its job would be TLS termination and (optionally) proxying `/media/` — not static file serving.
-- **Media files** (`MEDIA_ROOT = media/`) are only served by Django itself when `DEBUG=True` (`config/urls.py`'s conditional `static()` route). In production (`DEBUG=False`), nothing in the codebase serves `/media/...` — this must be handled by the reverse proxy or another mechanism not present in this repo. This is a real gap: `Post.featured_image` and `CustomUser.avatar` uploads would be inaccessible in a naive production deployment unless something outside this codebase serves that path.
-
 ## Database
 
-- **PostgreSQL only.** `DATABASES.default.ENGINE = 'django.db.backends.postgresql'`, with `NAME`/`USER`/`PASSWORD`/`HOST`/`PORT` all required environment variables (`config.py: config("DB_NAME")` etc. have no defaults — the app will fail to start without them, by design). SQLite is never referenced in settings; `db.sqlite3` is gitignored purely as a defensive habit, not because it's ever created.
-- Migrations must be run (`python manage.py migrate`) as part of deployment — no auto-migrate-on-boot logic exists in the codebase.
-- `collectstatic` must be run (`python manage.py collectstatic`) to populate `STATIC_ROOT` for WhiteNoise to serve.
+- **PostgreSQL only**, with the pgvector extension. `DB_NAME`, `DB_USER`, `DB_PASSWORD` (or `DB_PASSWORD_FILE`), `DB_HOST` and `DB_PORT` have no defaults: the app does not start without them.
+- Compose creates two roles: `football_hub_migrator` owns the tables, `football_hub_app` runs the site. The bootstrap superuser is used only to initialise an empty volume.
+- In the hardened start the connection is encrypted (`DB_SSLMODE=require`) with a key made on the database's own volume. The certificate is not verified, so this protects against reading along, not against an impostor inside the Docker network. For a database on another machine set `DB_SSLMODE=verify-full` and give libpq the issuer's certificate in `PGSSLROOTCERT`.
 
-## Redis / channel layer
+## Redis
 
-- **Optional, environment-driven.** `REDIS_URL` (empty by default per `.env.example`). If set, `CHANNEL_LAYERS` uses `channels_redis.core.RedisChannelLayer` pointed at that URL; if unset, `channels.layers.InMemoryChannelLayer` is used instead.
-- **This distinction is operationally significant, not cosmetic**: `InMemoryChannelLayer` only routes messages between consumers running inside the *same process*. If production runs more than one ASGI worker process (which any real deployment handling concurrent load would), chat messages sent to one worker's `ChatConsumer` would never reach a `SupportInboxConsumer` connected to a different worker — the support inbox and unread-badge features would silently miss messages. The code comment in `config/settings.py` states this directly: "Set `REDIS_URL` in production (and run more than one worker) to fan messages out across processes via channels_redis." Redis is therefore a **hard requirement for any multi-process production deployment of the chat feature**, even though the code will run without it.
-- Not determinable from the codebase what Redis version, persistence configuration, or hosting (self-managed vs. managed service) is expected — none of that is specified anywhere in the repo.
+- **Optional, environment-driven.** `REDIS_URL` is set by Compose. Database 0 carries the channel layer, 1 the cache and 2 the job queue, each with its own Redis account that can only touch its own keys (`docker/redis/start.sh`).
+- Its data is temporary by design. What must not be lost is in PostgreSQL: a job whose queue entry disappears is queued again from there (`core/outbox.py`, `manage.py run_maintenance`).
 
 ## Environment variables (from `.env.example` — the authoritative list of what this app expects)
 
 | Variable | Required? | Default | Purpose |
 |---|---|---|---|
 | `SECRET_KEY` | Yes (no default) | — | Django cryptographic signing key |
-| `DEBUG` | No | `False` | Debug mode toggle |
+| `DEBUG` | No | `False` | Debug pages. The hardened start refuses it |
+| `PRODUCTION` | No | on unless `DEBUG` is on | Expects HTTPS and makes the safe values below the defaults; an unsafe one stops the start. `docker-compose.override.yml` sets `False` for the local demo |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | Yes (no defaults) | — | PostgreSQL connection |
 | `ALLOWED_HOSTS` | No | `127.0.0.1,localhost` | Comma-separated host allowlist |
 | `REDIS_URL` | No | `""` (empty → in-memory channel layer) | Channels channel layer backend |
-| `SECURE_SSL_REDIRECT` | No | `False` | Force HTTPS redirect |
-| `SESSION_COOKIE_SECURE` | No | `False` | HTTPS-only session cookie |
-| `CSRF_COOKIE_SECURE` | No | `False` | HTTPS-only CSRF cookie |
-| `SECURE_HSTS_SECONDS` | No | `0` | HSTS header duration |
+| `SECURE_SSL_REDIRECT` | No | follows `PRODUCTION` | Force HTTPS redirect |
+| `SESSION_COOKIE_SECURE` | No | follows `PRODUCTION` | HTTPS-only session cookie |
+| `CSRF_COOKIE_SECURE` | No | follows `PRODUCTION` | HTTPS-only CSRF cookie |
+| `SECURE_HSTS_SECONDS` | No | `300` with `PRODUCTION`, else `0` | HSTS header duration |
+| `CSP_ENFORCE` | No | on unless `DEBUG` is on | `False` only reports, in the local profile |
+| `MFA_SEED_KEYS_FILE`, `MFA_CODE_PEPPERS_FILE` | Yes, unless `DEBUG` and `MFA_ALLOW_PLAINTEXT` are on | set by Compose | Keys for authenticator secrets, see [mfa-key-management.md](../security/mfa-key-management.md) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_ID` | No | `""` (empty → integration disabled) | Telegram publish announcements |
-| `EMAIL_BACKEND` | No | `django.core.mail.backends.console.EmailBackend` | Password-reset email delivery |
+| `EMAIL_BACKEND` | No | discards mail (`DEBUG`: prints it) | Password-reset email delivery |
+| `ACCOUNT_EMAIL_ORIGIN` | For links in mail and announcements | `""` (local demo: `http://localhost:8000`) | The site's own address. Links are never built from a request |
 | `DEFAULT_FROM_EMAIL` | No | `noreply@footballhub.local` | From-address for outgoing email |
-| `LOGIN_MAX_FAILED_ATTEMPTS` | No | `5` | Lockout threshold |
-| `LOGIN_LOCKOUT_MINUTES` | No | `2` | Lockout duration |
+| `LOGIN_MAX_FAILED_ATTEMPTS` | No | `5` | Per-account failures that lock the account name |
+| `LOGIN_FAILURE_WINDOW_MINUTES` | No | `15` | Window those failures must fall in |
+| `LOGIN_LOCKOUT_MINUTES` | No | `2` | First lockout; doubles on each further lockout |
+| `LOGIN_LOCKOUT_MAX_MINUTES` | No | `30` | Cap on an escalated lockout |
+| `LOGIN_LOCKOUT_RESET_HOURS` | No | `24` | Lockout-free period after which escalation resets |
+| `LOGIN_SOURCE_MAX_FAILURES` | No | `20` | Failures from one client address (IPv6: /64) that block it |
+| `LOGIN_SOURCE_WINDOW_MINUTES`, `LOGIN_SOURCE_LOCKOUT_MINUTES` | No | `15`, `15` | Per-source window and block duration |
+| `WEBSOCKET_REVALIDATE_SECONDS` | No | `30` | Longest an open chat socket works after its session is revoked, if the immediate revocation event is missed |
 | `LOGIN_CAPTCHA_AFTER_ATTEMPTS` | No | `2` | Progressive CAPTCHA threshold |
 | `SESSION_INACTIVITY_TIMEOUT` | No | `300` (5 min) | Session auto-logout window |
 | `CSP_VIOLATION_REPORT_PATH` | No | `/csp-report/` | CSP report-collection endpoint |
 | `CLIENT_IP_HEADER` | No | `""` (use `REMOTE_ADDR`) | `request.META` key holding the client IP set by *your* proxy. `docker-compose.prod.yml` sets `HTTP_X_REAL_IP`. Never point it at `X-Forwarded-For`. |
-| `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` | No | `10485760`, `5` | Size-based rotation for each file under `logs/` |
+| `TRUSTED_PROXY_IPS` | With `CLIENT_IP_HEADER` | `""` | Comma-separated addresses, CIDR ranges or host names of the proxies `CLIENT_IP_HEADER` is accepted from. `docker-compose.prod.yml` sets `nginx`. |
+| `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` | No | `10485760`, `5` | Size-based rotation for each log file |
+| `LOGIN_ATTEMPT_RETENTION_DAYS`, `CHAT_RETENTION_DAYS`, `ASSISTANT_RETENTION_DAYS` | No | `180`, `0`, `0` (0 = keep) | What the owner's retention commands offer to delete |
 | `ASSISTANT_ENABLED` | No | `False` | Master switch; every `/assistant/` endpoint 404s while off |
 | `ASSISTANT_MODEL`, `ASSISTANT_FALLBACK_MODEL` | Yes when enabled | `""` | PydanticAI `"<provider>:<model>"` ids, plus that provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) or `OLLAMA_BASE_URL` for a local Ollama server |
 | `ASSISTANT_EMBEDDING_MODEL`, `ASSISTANT_EMBEDDING_DIMS` | No | `""`, `1536` | Article indexing; blank disables search. Dims must be 1536 (`assistant.E001`) |
@@ -229,27 +162,13 @@ deploy the same image described here.
 | `ASSISTANT_LINK_ALLOWED_HOSTS` | No | `""` | Extra hosts the assistant may link to |
 | `ASSISTANT_ALLOW_LOADTEST_MODEL` | No | `False` | Permits the offline `loadtest:stream` model; never enable in production |
 
-`SECRET_KEY` and the five `DB_*` variables have no defaults in code — the application will refuse to start without them, which is a deliberate secrets-handling choice (confirmed correct in `SECURITY_AUDIT_2026-08-10.md`).
+`SECRET_KEY` and the five `DB_*` variables have no defaults in code — the application will refuse to start without them. The table lists the ones that matter for a deployment; [`.env.example`](../../.env.example) documents every one.
 
-## Development vs. Production — what actually changes
+## Health checks and startup
 
-| Aspect | Development (as configured by defaults) | Production (requires explicit configuration) |
-|---|---|---|
-| `DEBUG` | Defaults `False`, but typically set `True` in local `.env` | Must be `False` |
-| Database | PostgreSQL (same engine as prod — **no SQLite fallback exists**) | PostgreSQL |
-| Channel layer | `InMemoryChannelLayer` (default, no `REDIS_URL`) | `RedisChannelLayer` (required if running >1 worker) |
-| Cache / job queue | `LocMemCache`; no queue without `REDIS_URL` (Compose always sets it) | Redis DB 1 / DB 2, plus the `worker` container |
-| ASGI server | `manage.py runserver` (Daphne-integrated via `INSTALLED_APPS`) | `daphne -b 0.0.0.0 -p 8000 config.asgi:application` (`docker/entrypoint.sh`) |
-| HTTPS | Off (`SECURE_SSL_REDIRECT=False` etc., correct for local HTTP) | Must be turned on via env vars once a reverse proxy terminates TLS in front |
-| Media serving | Django serves `/media/` directly (`DEBUG=True` conditional route) | **Not handled by this codebase** — needs a reverse proxy or other mechanism outside the repo |
-| Static files | WhiteNoise serves from `STATIC_ROOT` after `collectstatic` | Same — WhiteNoise works identically in both, no separate CDN/static server required for correctness |
-| Email | Console backend (prints to stdout) | Must set `EMAIL_BACKEND` to a real SMTP backend via env var |
-| CAPTCHA storage | Local DB table (`captcha_captchastore`) | Same — no external CAPTCHA service is used in either environment |
-
-## Health checks, build process, startup process
-
-**Not determinable from the codebase.** No health-check endpoint, readiness/liveness probe, build script, or startup script (beyond the standard `manage.py migrate` / `collectstatic` / run-server sequence implied by any Django project) exists anywhere in this repository.
+- `web` counts as healthy when its port answers. There is no health URL in the application. `postgres` and `redis` have their own checks.
+- A start that is refused leaves the reason in the container's log (`docker compose logs web`): the failed check with its code, or the line starting with `entrypoint:`.
 
 ## Secrets management
 
-`.env` is gitignored and confirmed never committed (per `SECURITY_AUDIT_2026-08-10.md`, which checked `git log --all --full-history -- .env`). `.env.example` documents every variable with blank/safe defaults, intended as the template for a real `.env`. No secrets manager, vault, or cloud-provider secret store integration exists in the codebase — secret delivery to the running process (however that happens in the actual production environment) is outside this repo's scope.
+Passwords and keys are files in `./.secrets`, made by `python docker/init_local_secrets.py` and mounted only into the services that need them (`/run/secrets/<name>`). `.env` holds ordinary settings; Compose reads it and hands each service only the ones listed for it. Both are ignored by git and by the image build. No external secret store is used. Rotation is in [docs/docker.md](../docker.md).

@@ -1,6 +1,8 @@
 # Database Design
 
-Football Hub persists data in a single **PostgreSQL** database via the Django ORM. There is no read replica, caching layer in front of the database, or secondary datastore for application data — Redis (when configured) is used exclusively as the Django Channels layer for the live-chat feature, not for caching or persistence of model data. See [system-architecture.md](../architecture/system-architecture.md) for how the database fits into the overall system.
+Football Hub persists data in a single **PostgreSQL** database (with the pgvector extension) via the Django ORM. There is no read replica and no secondary datastore for application data. Redis, when configured, holds only what may be lost: the Channels layer, the cache with the request counters, and the job queue. See [system-architecture.md](../architecture/system-architecture.md) for how the database fits into the overall system.
+
+Migrations run as the owner role; the application connects as a second role that can read and write rows but not change the schema, and for which the audit, usage and sign-in records are append-only (see [schema.md](schema.md)).
 
 ## Contents
 
@@ -13,12 +15,14 @@ Football Hub persists data in a single **PostgreSQL** database via the Django OR
 
 | Django app | Models |
 |---|---|
-| `users` | `CustomUser` (custom `AUTH_USER_MODEL`), `LoginAttempt` |
+| `users` | `CustomUser` (custom `AUTH_USER_MODEL`), `LoginAttempt`, `LoginThrottle`, `RecoveryAddress`, `AccountSecurityGrant`, `AccountSecurityEvent`, `MfaKey`, `RecoveryCodeDigest` |
 | `blog` | `Category`, `Post`, `Comment`, `Bookmark`, `Notification` |
 | `chat` | `ChatSession`, `ChatMessage` |
 | `pages` | `Feedback`, `Subscriber` |
+| `assistant` | `PostChunk`, `Conversation`, `Message`, `UsageEvent`, `UsageReservation`, `ToolCallRecord` |
+| `core` | `OutboxEvent` |
 
-9 project-defined models total. `config` (the Django project package) defines no models of its own.
+`config` (the Django project package) defines no models of its own.
 
 ## Scope note
 

@@ -1,47 +1,44 @@
-from django.shortcuts import render
-from django.db.models import Q
-from django.core.paginator import Paginator
 import logging
 
-logger = logging.getLogger("blog")
-security_logger = logging.getLogger("security")
+from django.conf import settings
+from django.http import HttpResponse
+from django.shortcuts import render
 
-from blog.models import Post
+from blog.paging import page_of
+from blog.services.search import search_posts_queryset
+from core import ratelimit
+from core.security_events import DENIED, emit
+from users.security import get_client_ip
+
+logger = logging.getLogger("blog")
+
+# Bounded input (TM-07): longer queries are cut, not rejected, so a pasted
+# paragraph still searches its start.
+SEARCH_QUERY_MAX_CHARS = 100
 
 
 def search_posts(request):
-    query = request.GET.get("q", "").strip()
-    results = Post.objects.none()
+    query = request.GET.get("q", "").strip()[:SEARCH_QUERY_MAX_CHARS]
 
-    # Log the search query
-    if query:
-        logger.info(f"Search performed by {request.user.username if request.user.is_authenticated else 'Anonymous'}: '{query}'")
+    if query and ratelimit.exceeded("search", get_client_ip(request),
+                                    limit=settings.SEARCH_RATE_LIMIT_PER_MINUTE, window=60):
+        emit("request.rate_limited", DENIED, request=request, scope="search")
+        response = HttpResponse("Too many searches. Please wait a minute.", status=429, content_type="text/plain")
+        response["Retry-After"] = "60"
+        return response
 
-        # Optional: security logging for suspicious queries
-        if any(term in query.lower() for term in ["drop", "delete", "union", "sql", "--", ";"]):
-            security_logger.warning(f"Suspicious search query detected: '{query}' from IP {request.META.get('REMOTE_ADDR')}")
+    results = page_of(request, search_posts_queryset(query), size=10)
 
-        results = Post.objects.filter(
-            Q(title__icontains=query) |
-            Q(content__icontains=query) |
-            Q(category__name__icontains=query) |
-            Q(tags__name__icontains=query),
-            is_published=True,
-        ).distinct()
-
-        logger.info(f"Search results count for '{query}': {results.count()}")
-
-    else:
-        logger.info(f"Empty search submitted by {request.user.username if request.user.is_authenticated else 'Anonymous'}")
-
-    paginator = Paginator(results, 10)
-    page_obj = paginator.get_page(request.GET.get("page"))
+    # The query text is not logged: it is user input (log injection) and can
+    # be personal data. Its length and the result count (from the paginator's
+    # single COUNT) are enough for operations.
+    logger.info("Search: %s chars, %s results", len(query), results.paginator.count if query else 0)
 
     return render(
         request,
         "blog/search_results.html",
         {
-            "results": page_obj,
+            "results": results,
             "query": query,
         }
     )

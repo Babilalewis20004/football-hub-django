@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{% block title %}Approve Recovery Address Change | Football Hub{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+<div class="login-wrapper d-flex justify-content-center align-items-center">
+    <div class="login-box">
+        <h2 class="login-title">Approve Recovery Address Change</h2>
+        {% if has_token %}
+        <p class="login-subtitle">
+            Move account recovery for <strong>{{ user.get_username }}</strong> to
+            <strong>{{ new_address }}</strong>? That address will then receive a confirmation link,
+            and the change takes effect only when it is confirmed.
+        </p>
+        <form method="POST">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-login w-100 mt-2">Approve change</button>
+        </form>
+        <a href="{% url 'profile' %}" class="btn btn-link login-footer p-0 mt-3">Do not approve</a>
+        {% else %}
+        <p class="login-subtitle">This approval link has already been used, has expired, or is not for this account.</p>
+        <a href="{% url 'profile' %}" class="btn btn-login w-100 mt-2">Back to profile</a>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

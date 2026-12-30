@@ -207,7 +207,9 @@ class RunnerTests(TestCase):
 
         handoff = results['handoff-explicit']
         self.assertTrue(handoff.passed, handoff.failed_checks)
-        self.assertTrue(await ChatSession.objects.filter(conversation__isnull=False).aexists())
+        # The agent can only offer a handoff since the consolidated brief; no
+        # support chat exists until the reader confirms the offer.
+        self.assertFalse(await ChatSession.objects.filter(conversation__isnull=False).aexists())
         channel_layer.assert_not_called()  # no real support agent was notified
 
         off_topic = results['offtopic-recipe']

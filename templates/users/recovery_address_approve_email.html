@@ -1,0 +1,13 @@
+Hi {{ user.get_username }},
+
+Someone signed in to your Football Hub account asked to move its account recovery from this address to:
+
+    {{ new_address }}
+
+If that was you, open this link while signed in to approve (it expires in {{ minutes }} minutes and works once). The new address will then be asked to confirm:
+
+{{ link }}
+
+If this was not you, ignore this email - nothing changes without your approval - and change your password, because whoever asked knew it.
+
+{{ site_name }}

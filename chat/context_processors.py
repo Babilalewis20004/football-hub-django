@@ -7,4 +7,4 @@ def unread_chat_count(request):
     if user is None or not is_support_agent(user):
         return {}
 
-    return {'support_unread_count': get_unread_count()}
+    return {'support_unread_count': get_unread_count(user)}

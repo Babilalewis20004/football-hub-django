@@ -12,8 +12,11 @@ Login form (templates/users/login.html)
  v
 users.views.login_view
  |
- +--> users.security.check_lockout()      -- reject if locked, same message
- |                                            regardless of whether username exists
+ +--> users.throttle.status()             -- reject if the account name or the client
+ |                                            source is locked, same message regardless
+ |                                            of whether username exists
+ +--> users.throttle.begin_attempt()      -- count the attempt atomically before the
+ |                                            password is checked (settled on success)
  +--> users.security.requires_captcha()   -- require + validate CAPTCHA if recent
  |                                            failure streak crossed threshold
  +--> role in PUBLIC_LOGIN_ROLES check    -- reject invalid/admin role selection
@@ -27,14 +30,15 @@ users.security.record_attempt()  --> LoginAttempt row (PostgreSQL)
 django.contrib.auth.login()
  |
  v
-users.signals.enforce_single_session  -- evicts other Session rows if role in
-                                          {admin, editor, author}
+users.signals.enforce_single_session  -- if role in {admin, editor, author}: evicts the
+                                          user's Session rows without a second factor
  |
  v
 users.twofactor.two_factor_gate(user)
  |
  +--> 'setup'  --> /2fa/setup/  --> QR enrollment --> otp_login() --> recovery codes shown
- +--> 'verify' --> /2fa/verify/ --> TOTP or recovery code --> otp_login()
+ +--> 'verify' --> /2fa/verify/ --> TOTP or recovery code --> otp_login() --> a privileged
+ |                                                user's other sessions end
  +--> None     --> (reader with no 2FA)
  |
  v
@@ -65,51 +69,51 @@ Post.save()  -- status="draft", is_published=False, is_approved=False
 PostgreSQL (blog_post row) + Notification("saved as a draft")
  |
  v
-Author clicks "Submit for review"  --> post_submit_for_review
- |     (object-level check: post.author == request.user)
+Author clicks "Submit for review"  --> blog.workflow.submit
+ |     (own post, blog.add_post, and the revision the author saw)
  v
 status = "in_review"  --> Notification to author
  |
  v
 Editor dashboard (editor_dashboard, requires blog.can_approve_post)
  |
- +--> "Request changes" --> post_request_changes --> status="needs_changes",
- |     is_approved=False, editor_feedback=<text> --> Notification to author
- |     --> Author can edit + post_submit_for_review again (loop)
+ +--> "Request changes" --> blog.workflow.request_changes --> status="needs_changes",
+ |     approval cleared, editor_feedback=<text> --> Notification to author
+ |     --> Author can edit + submit again (loop)
  |
- +--> "Approve" --> post_approve --> is_approved=True, status="approved"
+ +--> "Approve" --> blog.workflow.approve
+                     -- not one's own post, not a text one changed last
+                     --> status="approved", approved_revision=<this revision>
                      --> Notification to author
  |
  v
-Editor clicks "Publish" --> post_publish (requires blog.can_publish_post)
+Editor clicks "Publish" --> blog.workflow.publish (requires blog.can_publish_post)
+ |     -- only if the current revision is the approved one
  |
- +--> is_published=True, is_approved=True, status="published",
- |     published_at=now, status_changed_at=now
- |
- +--> blog.services.telegram.send_new_post_announcement()
- |     --> if TELEGRAM_BOT_TOKEN/CHANNEL_ID configured: posts to Telegram channel
- |         --> success: telegram_announced_at=now
- |         --> failure: logged, swallowed, publish still succeeds
+ +--> is_published=True, status="published", published_at=now
+ +--> outbox entry "announce this post" (same transaction)
  |
  v
-Post.save()  --> PostgreSQL + Notification("now published!") to author
+PostgreSQL + Notification("now published!") to author
  |
  v
 Reader (anonymous or authenticated)
  |
  v
-post_detail view  -- can_view_post() gate (published, OR owner/editor for drafts)
+post_detail view  -- workflow.find(): published, or own post, or editor; else 404
  |
  v
-Atomic view-count increment (F("views") + 1) + related_posts computed
+One view counted per reader and article in 30 minutes + related_posts computed
  |
  v
 Rendered blog/post_detail.html
 ```
 
+Every transition locks the post's row, checks again whether the actor may see and change it, and compares the revision the form was made from with the current one (409 if the post changed in between).
+
 ### Status state diagram
 
-The five real `Post.status` values (`blog/models/post.py:49-60`) and the transitions between them — no "Pending"/"Rejected"/"Revision"/"Archived" state exists in the code, only what's below:
+The five real `Post.status` values and the transitions between them — no "Pending"/"Rejected"/"Revision"/"Archived" state exists in the code, only what's below:
 
 ```text
                          author/contributor: submit for review
@@ -130,8 +134,10 @@ In Review ──editor/admin: approve──> Approved ──editor/admin: publis
 ```
 
 Notes:
-- Author and Contributor follow the identical path above — both actions (`post_submit_for_review`, `post_withdraw_from_review`) are gated on `post.author == request.user`, not on role/Group (see the editorial action matrix in [security-architecture.md](security-architecture.md)).
-- `post_publish` doesn't require `status == "approved"` — an Editor/Admin holding `blog.can_publish_post` can publish directly from `draft` or `in_review`, bypassing the Approved step shown above.
+- Author and Contributor follow the identical path above — submitting and withdrawing need ownership and `blog.add_post`, not a particular role (see the editorial action matrix in [security-architecture.md](security-architecture.md)).
+- Publishing requires `status == "approved"` and that the approval was given to the current revision. Editing an approved post sends it back to review.
+- Editing a **published** post (editors only) changes it at once. It stays marked as carrying unreviewed changes until another editor approves them; unpublished in that state, it returns to review.
+- Unpublishing returns a post to "approved". Publishing it again does not announce it again.
 - "Withdraw from review" (`in_review` → `draft`) is author/contributor-initiated and distinct from "Request changes" (`in_review` → `needs_changes`), which is editor/admin-initiated.
 
 ## 3. Search
@@ -145,8 +151,7 @@ GET /search/?q=<term>  (masthead search box)
  v
 blog.views.search.search_posts
  |
- +--> security logger flags suspicious terms (sql/drop/union/etc. — logging only,
- |     not a real WAF; the actual query is always parameterized via the ORM)
+ +--> rate limit per address (429); the query's length is logged, never its text
  |
  v
 Post.objects.filter(Q(title__icontains) | Q(content__icontains) |
@@ -160,7 +165,7 @@ Paginator (10 per page)
 blog/search_results.html
 ```
 
-Note: `blog/services/search.py: search_posts_queryset` implements the same query independently but is **not called** by this view — the view builds its own queryset inline. This is a duplicated/dead code path, not a real second search flow.
+The query is limited to 100 characters and to a number of searches per minute and address.
 
 ## 4. Assistant handoff and live chat (reader to support agent)
 
@@ -171,7 +176,7 @@ Logged-in reader in the assistant widget (components/assistant_widget.html + ass
  |
  v
 "Talk to a person": POST /assistant/conversations/<uuid>/handoff/
-   or the agent's request_human_handoff tool during a streamed turn
+   (the agent's request_human_handoff tool only offers this button)
  |
  v
 chat.services.create_handoff(conversation, reason)
@@ -188,8 +193,8 @@ Widget loads GET /chat/<id>/messages/ and opens ws(s)://<host>/ws/chat/<session_
  v
 chat.consumers.ChatConsumer.connect()
  |
- +--> Ownership check (support staff, or the logged-in visitor of the chat)
- +--> If staff and session.agent is None: assigns this staff member as agent
+ +--> Access check: the visitor of the chat, the agent it is assigned to, or
+ |     a supervisor. An agent claims an unassigned chat first, with a POST
  +--> Joins channel-layer group "chat_<session_id>"
  |
  v
@@ -199,8 +204,8 @@ User sends a message over the socket
 ChatConsumer.receive() --> ChatMessage.objects.create() --> PostgreSQL
  |
  +--> channel_layer.group_send("chat_<session_id>", ...) --> both parties in the room
- +--> channel_layer.group_send("support_agents", type=chat.notify) --> all connected
-       staff (support inbox list, badge counters)
+ +--> channel_layer.group_send("support_agents", type=chat.notify) --> supervisors, the
+       assigned agent, or all agents while nobody has the chat (first 80 characters)
  +--> If sender is a visitor: recomputed unread count broadcast to "support_agents"
  |
  v
@@ -212,31 +217,32 @@ See [realtime-chat-flow.md](realtime-chat-flow.md) for the full sequence diagram
 ## 5. Telegram announcement
 
 ```text
-Django (blog.views.posts.post_publish)
+Django (blog.workflow.publish)
  |
  v
-blog.services.telegram.send_new_post_announcement(post, absolute_url)
- |
- +--> If TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID is empty: return False immediately,
- |     no network call, no error (integration is off by default)
+core.outbox.record("blog.telegram_announce", key="telegram:post:<id>")
+ |     -- a row in the same transaction: no publication without it, and none
+ |        for a publication that was rolled back; one per post, ever
+ v
+After the commit: a job in Redis (or, if Redis is down, the next maintenance run)
  |
  v
-python-telegram-bot: Bot(token).send_message(chat_id=channel_id, text=...)
- |     (wrapped in asyncio.run() since the library's send_message is async-only)
+Worker: blog.workflow._deliver_telegram_announcement
+ |
+ +--> not configured, not published any more, or announced before: skipped
  |
  v
-Telegram Bot API
+blog.services.telegram.announce(post, link)   -- plain text, bounded waits
  |
  v
-Telegram channel subscribers
+Telegram Bot API --> channel subscribers
  |
- v
-On success: post.telegram_announced_at = now  (surfaced in author/editor dashboards)
-On failure: exception logged to the `blog` logger, swallowed — publishing is
-            never blocked by a Telegram-side failure
+ +--> sent:              post.telegram_announced_at = now (shown in the dashboards)
+ +--> certainly not sent: tried again later, a limited number of times, then "failed"
+ +--> not known:          "unclear", never repeated by itself
 ```
 
-This is strictly one-way (outbound announcements only) — the bot does not poll or receive webhooks, and no other post-status transition (approve, request-changes, etc.) triggers a Telegram message, only `post_publish`.
+This is strictly one-way (outbound announcements only) — the bot does not poll or receive webhooks, and no other post-status transition (approve, request-changes, etc.) triggers a Telegram message, only publishing. See [TELEGRAM.md](../../TELEGRAM.md).
 
 ## 6. Feedback & newsletter subscription
 

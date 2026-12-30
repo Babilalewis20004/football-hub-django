@@ -22,7 +22,20 @@ ENABLED = override_settings(
 
 
 def reset_cache():
-    cache.clear()
+    """Empty this site's cache entries between tests.
+
+    With the local-memory cache this is cache.clear(). With the Redis cache
+    (the redis test mode) clear() would run FLUSHDB, which the fh_cache ACL
+    user may not run (W0); only the site's own "fh:<version>:*" keys are
+    deleted instead, which is also all the cache user can reach."""
+    client_factory = getattr(cache, '_cache', None)
+    if client_factory is None or not hasattr(client_factory, 'get_client'):
+        cache.clear()
+        return
+    client = client_factory.get_client(write=True)
+    keys = list(client.scan_iter(match=cache.make_key('*'), count=500))
+    for start in range(0, len(keys), 500):
+        client.delete(*keys[start:start + 500])
 
 
 def tool_returns(messages):

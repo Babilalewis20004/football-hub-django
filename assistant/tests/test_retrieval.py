@@ -39,7 +39,7 @@ class HybridSearchTests(TestCase):
             index_post(post.id, embedder=cls.embedder)
         # Indexed while public, then pulled: its chunks must never surface,
         # even before the re-index job removes them.
-        Post.objects.filter(pk=cls.draft.pk).update(is_published=False)
+        Post.objects.filter(pk=cls.draft.pk).update(is_published=False, status='approved')
 
     def search(self, query, **kwargs):
         return hybrid_search(query, embedder=self.embedder, **kwargs)

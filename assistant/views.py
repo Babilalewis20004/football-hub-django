@@ -5,6 +5,7 @@ and answer 404 when either says no (so the feature is invisible, not
 "forbidden"). They are ordinary Django views: session auth, CSRF, the 2FA
 gate and the inactivity timeout all apply, unlike Channels consumers.
 """
+import asyncio
 import json
 from functools import wraps
 
@@ -14,14 +15,17 @@ from django.http import Http404, HttpResponse, JsonResponse, StreamingHttpRespon
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods, require_POST
 
-from chat.services import create_handoff, open_handoff
+from chat.services import HandoffLimitReached, create_handoff, open_handoff
+from core.security_events import DENIED, SUCCESS, emit
 
 from . import guardrails
 from .guardrails import GuardrailError
 from .models import Conversation, Message
-from .streaming import prepare_turn, stream_turn
+from .streaming import prepare_turn, release_reservation, stream_turn
 
 CONVERSATION_LIST_LIMIT = 50
+# The newest messages of one conversation that the widget shows.
+MESSAGE_LIST_LIMIT = 200
 
 
 def _error(code: str, message: str, status: int, retry_after: int | None = None) -> JsonResponse:
@@ -34,7 +38,9 @@ def _error(code: str, message: str, status: int, retry_after: int | None = None)
 def _json_body(request) -> dict:
     try:
         data = json.loads(request.body or b'{}')
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError: bad JSON, bad UTF-8, an over-long number. RecursionError:
+        # brackets nested thousands deep.
         raise GuardrailError('invalid_json', 'Request body must be JSON.', 400) from exc
     if not isinstance(data, dict):
         raise GuardrailError('invalid_json', 'Request body must be a JSON object.', 400)
@@ -110,8 +116,13 @@ def _message_json(message: Message) -> dict:
 @require_http_methods(['GET', 'POST'])
 async def conversations(request, user):
     if request.method == 'POST':
-        conversation = await Conversation.objects.acreate(user=user)
-        return JsonResponse(_conversation_json(conversation), status=201)
+        # One without messages is used again, so that asking for new ones
+        # does not fill the table: only questions do, and those are limited.
+        unused = await Conversation.objects.filter(
+            user=user, status=Conversation.STATUS_ACTIVE, messages__isnull=True,
+        ).order_by('-created_at').afirst()
+        conversation = unused or await Conversation.objects.acreate(user=user)
+        return JsonResponse(_conversation_json(conversation), status=200 if unused else 201)
 
     items = [
         _conversation_json(c)
@@ -134,10 +145,8 @@ async def conversation_messages(request, user, conversation_id):
     conversation = await _own_conversation(user, conversation_id)
 
     if request.method == 'GET':
-        messages = [
-            _message_json(m)
-            async for m in Message.objects.filter(conversation=conversation).order_by('created_at', 'id')
-        ]
+        newest = Message.objects.filter(conversation=conversation).order_by('-created_at', '-id')[:MESSAGE_LIST_LIMIT]
+        messages = [_message_json(m) async for m in newest][::-1]
         handoff = await sync_to_async(open_handoff)(conversation)
         return JsonResponse({
             'conversation': _conversation_json(conversation),
@@ -153,13 +162,20 @@ async def conversation_messages(request, user, conversation_id):
     if not await guardrails.aacquire_stream_lock(user.id):
         return _error('busy', 'Wait for the current reply to finish first.', 429, retry_after=5)
 
+    reservation_id = None
     try:
-        turn = await sync_to_async(prepare_turn)(conversation, user.id, prompt)
+        # Authoritative budget/concurrency check: reserves the turn's
+        # worst-case spend under a site-wide lock (assistant.ledger).
+        reservation_id = await sync_to_async(guardrails.admit_turn)(user.id)
+        turn = await sync_to_async(prepare_turn)(conversation, user.id, prompt, reservation_id)
     except BaseException:
+        await asyncio.shield(sync_to_async(release_reservation)(reservation_id))
         await guardrails.arelease_stream_lock(user.id)
         raise
 
-    # From here stream_turn owns the lock and releases it on every exit.
+    # From here stream_turn owns the lock and releases it on every exit. If
+    # it never runs (the reader left meanwhile), lock and reservation lapse
+    # after guardrails.BEGIN_WITHIN_SECONDS.
     response = StreamingHttpResponse(stream_turn(turn), content_type='text/event-stream; charset=utf-8')
     response['Cache-Control'] = 'no-cache, no-store'
     response['X-Accel-Buffering'] = 'no'
@@ -176,9 +192,27 @@ async def request_handoff(request, user, conversation_id):
         raise GuardrailError('invalid_reason', 'Send the reason as text.', 400)
     reason = guardrails.clean_input(reason) if reason.strip() else ''
 
-    # Each handoff pings every support agent: it shares the question limits.
+    existing = await sync_to_async(open_handoff)(conversation)
+    if existing is not None:  # idempotent: re-confirming costs nothing
+        return JsonResponse(_handoff_json(existing), status=200)
+
+    # Each handoff pings every support agent: it shares the question
+    # limits, and has its own daily cap, counted in the database under a
+    # per-account lock (chat.services.create_handoff).
     await sync_to_async(guardrails.enforce_rate_limit)(user.id)
-    session, created = await sync_to_async(create_handoff)(conversation, reason=reason)
+    try:
+        session, created = await sync_to_async(create_handoff)(
+            conversation, reason=reason, daily_limit=settings.ASSISTANT_HANDOFFS_PER_DAY)
+    except HandoffLimitReached as exc:
+        await sync_to_async(emit)('assistant.handoff_refused', DENIED, user_id=user.id)
+        raise GuardrailError(
+            'handoff_limit',
+            "You have reached today's limit for contacting the team from the assistant. Try again tomorrow.",
+            429,
+            retry_after=guardrails.seconds_to_midnight(),
+        ) from exc
+    if created:
+        await sync_to_async(emit)('assistant.handoff', SUCCESS, user_id=user.id, chat_id=session.id)
     return JsonResponse(_handoff_json(session), status=201 if created else 200)
 
 

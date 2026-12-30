@@ -43,6 +43,7 @@ class InteractionsBaseTestCase(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
 
         self.draft_post = Post.objects.create(
@@ -75,7 +76,9 @@ class LikePostViewTests(InteractionsBaseTestCase):
         response = self.client.post(
             reverse("like_post", kwargs={"slug": self.draft_post.slug})
         )
-        self.assertEqual(response.status_code, 403)
+        # 404, not 403: an unpublished post is indistinguishable from a
+        # missing one (brief B, existence oracle).
+        self.assertEqual(response.status_code, 404)
 
     def test_like_unpublished_post_allowed_for_author(self):
         self.client.login(username="author", password="Password123!")
@@ -125,7 +128,8 @@ class BookmarkPostViewTests(InteractionsBaseTestCase):
         response = self.client.post(
             reverse("bookmark_post", kwargs={"slug": self.draft_post.slug})
         )
-        self.assertEqual(response.status_code, 403)
+        # 404, not 403: see the like test above.
+        self.assertEqual(response.status_code, 404)
 
     def test_bookmark_post_creates_bookmark(self):
         self.client.login(username="reader", password="Password123!")

@@ -6,4 +6,7 @@ class UsersConfig(AppConfig):
     name = 'users'
 
     def ready(self):
-        from . import signals  # noqa: F401
+        from . import checks, mfa_secrets, signals  # noqa: F401
+
+        # Sealed TOTP seeds and hashed recovery codes (RG-D, brief K).
+        mfa_secrets.install()

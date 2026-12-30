@@ -9,23 +9,101 @@ https://docs.djangoproject.com/en/6.0/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
+import os
 from pathlib import Path
+from secrets import token_urlsafe
 from urllib.parse import urlsplit, urlunsplit
 
 from decouple import config
 
 from csp.constants import NONE, NONCE, SELF, UNSAFE_INLINE
 
+from config.secret_guard import validate_secret_key, validate_secret_key_fallbacks
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = config("SECRET_KEY")
+
+def secret(name, default=None):
+    """`name` from the environment or .env, or the contents of the file that
+    `<name>_FILE` points to (a Compose secret mounted at /run/secrets, see
+    docker-compose.yml). The file wins when both are set. A relative path is
+    taken from BASE_DIR."""
+    path = config(f"{name}_FILE", default="")
+    if path:
+        file = Path(path)
+        if not file.is_absolute():
+            file = BASE_DIR / file
+        return file.read_text(encoding="utf-8").strip()
+    if default is None:
+        return config(name)
+    return config(name, default=default)
+
+
+# Which container this process runs in, set by docker-compose.yml: "web",
+# "worker", "migrate" or "ops". Empty when one process does everything
+# (native runs, the test suite). It only decides which secrets are expected.
+SERVICE = config("FH_SERVICE", default="")
+# These never sign or verify anything for a browser, so they are not given
+# the site's key: every process makes one for itself.
+SERVICES_WITHOUT_SITE_KEY = ("migrate", "ops", "worker")
+# These never store or check an authenticator secret, so they get no MFA key
+# files and users.checks does not ask for them.
+SERVICES_WITHOUT_MFA_KEYS = ("migrate", "worker")
+
+# SECRET_KEY, or (recommended in Docker) the file SECRET_KEY_FILE points to,
+# a Compose secret under /run/secrets (consolidated brief J): the key then
+# never appears in the container's environment or `docker inspect`.
+SECRET_KEY = token_urlsafe(50) if SERVICE in SERVICES_WITHOUT_SITE_KEY else secret("SECRET_KEY")
 
 DEBUG = config("DEBUG", default=False, cast=bool)
 
-ALLOWED_HOSTS = config(
-    "ALLOWED_HOSTS",
-    default="127.0.0.1,localhost"
-).split(",")
+# The security posture. Whatever is not a debug run counts as a real
+# deployment unless it says otherwise: HTTPS redirect, Secure cookies, HSTS
+# and an enforced CSP are then the defaults, and an unsafe or missing setting
+# stops the start (core.checks; `manage.py preflight`, config/asgi.py).
+# PRODUCTION=False declares the local profile, plain HTTP on this machine
+# only: docker-compose.override.yml and the test suite use it.
+PRODUCTION = config("PRODUCTION", default=not DEBUG, cast=bool)
+
+# `manage.py test`: temporary MFA key files (pytest: conftest.py).
+TEST_RUNNER = "config.test_runner.KeyringRunner"
+
+# Previous keys, still accepted when verifying signatures, so a rotation
+# doesn't sign everyone out at once. Comma-separated; empty by default.
+# Remove an old key once sessions and reset links signed with it have expired.
+# Split by hand: decouple's Csv uses shlex, which drops everything after a
+# '#', a character Django-generated keys can contain.
+SECRET_KEY_FALLBACKS = [
+    key.strip()
+    for key in secret("SECRET_KEY_FALLBACKS", default="").replace("\n", ",").split(",")
+    if key.strip()
+]
+
+# Refuse to start with an empty or publicly known key, primary or fallback
+# (and, with DEBUG off, a weak one). See config/secret_guard.py.
+validate_secret_key(SECRET_KEY, DEBUG)
+validate_secret_key_fallbacks(SECRET_KEY_FALLBACKS, DEBUG)
+
+ALLOWED_HOSTS = [
+    host.strip() for host in config("ALLOWED_HOSTS", default="127.0.0.1,localhost").split(",") if host.strip()
+]
+
+# Origins (scheme://host[:port]) trusted for unsafe requests besides the
+# request's own host - needed only when the site is reached through another
+# origin (e.g. a TLS proxy that rewrites Host). Comma-separated; empty by
+# default. core.checks rejects wildcards and plain-HTTP origins when HTTPS
+# is enforced.
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in config("CSRF_TRUSTED_ORIGINS", default="").split(",") if origin.strip()
+]
+
+# django_prose_editor.W004 asks for sanitize=True on ProseEditorField. Post
+# content is sanitized instead by blog.sanitize.clean_html (an explicit nh3
+# policy) in Post.save() and again at render (blog_html.sanitized_html), on
+# every write path including admin and the ORM. The editor's own policy
+# would additionally strip legacy content (images, figures) that the
+# explicit policy deliberately keeps. Nothing is weakened by silencing it.
+SILENCED_SYSTEM_CHECKS = ['django_prose_editor.W004']
 
 INSTALLED_APPS = [
     'daphne',
@@ -40,13 +118,18 @@ INSTALLED_APPS = [
 
     'channels',
     'csp',
-    # Background job queue (provides `manage.py rqworker`); see RQ_QUEUES.
+    # Before django_rq: its `rqworker` replaces that app's, whose defaults
+    # would load pickled jobs (core/management/commands/rqworker.py).
+    'core',
+    # Background job queue; see RQ_QUEUES.
     'django_rq',
 
     'crispy_forms',
     'crispy_bootstrap5',
     'taggit',
-    'ckeditor',
+    # Rich-text editor (ProseMirror/Tiptap, BSD-3-Clause). Replaced
+    # django-ckeditor (CKEditor 4, end of life) - consolidated brief B.
+    'django_prose_editor',
     'captcha',
 
     'django_otp',
@@ -61,14 +144,21 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # Correlation id for logs and security events (core.request_context).
+    'core.request_context.RequestIDMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'core.headers.SecurityHeadersMiddleware',
     'csp.middleware.CSPMiddleware',
+    'core.request_limits.RequestLimitsMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
+    # Before the sessions: images every visitor may see need none.
+    'blog.views.media.PublicMediaMiddleware',
 
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'core.headers.PrivatePagesMiddleware',
     'django_otp.middleware.OTPMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'users.middleware.SessionInactivityTimeoutMiddleware',
@@ -113,12 +203,47 @@ ASGI_APPLICATION = 'config.asgi.application'
 # messages out across processes via channels_redis.
 REDIS_URL = config('REDIS_URL', default='')
 
+# Redis ACL credentials, one user per consumer (docker/redis/start.sh). Each
+# password comes from REDIS_*_PASSWORD or, in Docker, REDIS_*_PASSWORD_FILE.
+# Left empty (native runs, CI), connections are unauthenticated as before.
+# Credentials are passed as separate username/password options, never
+# embedded in a URL, so Django's settings masking hides them.
+REDIS_CHANNELS_USER = config('REDIS_CHANNELS_USER', default='fh_channels')
+REDIS_CACHE_USER = config('REDIS_CACHE_USER', default='fh_cache')
+REDIS_RQ_USER = config('REDIS_RQ_USER', default='fh_rq')
+
+
+def _redis_credentials(user, password_setting):
+    password = secret(password_setting, default='')
+    return {'username': user, 'password': password} if password else {}
+
+
+# Read timeout for the channel layer's Redis connections. A consumer waits
+# for messages with a blocking BZPOPMIN of 5 s (channels_redis
+# RedisChannelLayer.brpop_timeout), and redis-py 8 gives every connection a
+# 5 s read timeout by default: the two race, and when the read timeout wins
+# an idle consumer dies with TimeoutError and its WebSocket closes with 1011
+# (django/channels_redis#422). Reads must outlast one blocking receive with
+# room to spare; finite, so a Redis that stops answering still fails a read
+# within this many seconds. The connect timeout keeps redis-py's default.
+CHANNELS_REDIS_SOCKET_TIMEOUT = 15
+
+REDIS_CACHE_SOCKET_TIMEOUT = config("REDIS_CACHE_SOCKET_TIMEOUT", default=5, cast=float)
+REDIS_RQ_SOCKET_TIMEOUT = config("REDIS_RQ_SOCKET_TIMEOUT", default=5, cast=float)
+
 if REDIS_URL:
     CHANNEL_LAYERS = {
         'default': {
             'BACKEND': 'channels_redis.core.RedisChannelLayer',
             'CONFIG': {
-                'hosts': [REDIS_URL],
+                # Keys are prefixed "asgi" (channels_redis's default), which
+                # is what the fh_channels ACL user is limited to.
+                'prefix': 'asgi',
+                'hosts': [{
+                    'address': REDIS_URL,
+                    'socket_timeout': CHANNELS_REDIS_SOCKET_TIMEOUT,
+                    **_redis_credentials(REDIS_CHANNELS_USER, 'REDIS_CHANNELS_PASSWORD'),
+                }],
             },
         },
     }
@@ -144,12 +269,23 @@ def _redis_url_for_db(url, db):
 #   2 - django-rq job queue
 # The cache and the queue are kept in separate databases because
 # RedisCache.clear() runs FLUSHDB, which must never wipe queued jobs.
+#
+# With Redis ACLs on, each consumer's user is also limited to its own key
+# prefix (asgi*, fh:*, rq:*), because ACLs cannot be scoped to a database.
 if REDIS_URL:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': _redis_url_for_db(REDIS_URL, 1),
+            # Keys become "fh:<version>:<key>": the fh_cache ACL pattern.
             'KEY_PREFIX': 'fh',
+            'OPTIONS': {
+                **_redis_credentials(REDIS_CACHE_USER, 'REDIS_CACHE_PASSWORD'),
+                # Bounded waits (R2-3): a Redis that stops answering fails a
+                # cache call within seconds instead of hanging the request.
+                'socket_timeout': REDIS_CACHE_SOCKET_TIMEOUT,
+                'socket_connect_timeout': REDIS_CACHE_SOCKET_TIMEOUT,
+            },
         },
     }
 else:
@@ -163,12 +299,61 @@ else:
 
 # django-rq. Only `manage.py rqworker` and (from Phase 1) enqueue calls
 # connect, so a missing Redis doesn't affect anything else at startup.
+def _rq_connection(url, db):
+    """django-rq connection settings for logical database `db`. With ACL
+    credentials it needs the HOST/PORT form: its URL form takes no separate
+    username or password."""
+    credentials = _redis_credentials(REDIS_RQ_USER, 'REDIS_RQ_PASSWORD')
+    if not credentials:
+        db_url = _redis_url_for_db(url, db)
+        sep = '&' if '?' in db_url else '?'
+        # redis-py reads timeouts from the URL query (R2-3). The worker
+        # raises socket_timeout above its blocking dequeue itself.
+        return {'URL': f"{db_url}{sep}socket_timeout={REDIS_RQ_SOCKET_TIMEOUT}"
+                       f"&socket_connect_timeout={REDIS_RQ_SOCKET_TIMEOUT}"}
+    parts = urlsplit(url)
+    return {
+        'HOST': parts.hostname,
+        'PORT': parts.port or 6379,
+        'DB': db,
+        'USERNAME': credentials['username'],
+        'PASSWORD': credentials['password'],
+        'SSL': parts.scheme == 'rediss',
+        'REDIS_CLIENT_KWARGS': {
+            'socket_timeout': REDIS_RQ_SOCKET_TIMEOUT,
+            'socket_connect_timeout': REDIS_RQ_SOCKET_TIMEOUT,
+        },
+    }
+
+
+# Background jobs (consolidated brief D). The only queue is `fh_jobs`, whose
+# payloads are JSON (rq.serializers.JSONSerializer) - a job hash written to
+# Redis is data, never a pickle that runs code when it is loaded - and whose
+# worker runs only allowlisted functions with validated arguments
+# (core.jobs.AllowlistedJob). The legacy pickle queue `default` is not
+# configured, so nothing here can load what is left on it;
+# `manage.py migrate_legacy_jobs` reads it statically.
+RQ_JOB_QUEUE = 'fh_jobs'
 RQ_QUEUES = {
-    'default': {
-        'URL': _redis_url_for_db(REDIS_URL or 'redis://localhost:6379', 2),
+    RQ_JOB_QUEUE: {
+        **_rq_connection(REDIS_URL or 'redis://localhost:6379', 2),
         'DEFAULT_TIMEOUT': 300,
+        'SERIALIZER': 'rq.serializers.JSONSerializer',
     },
 }
+RQ = {
+    'JOB_CLASS': 'core.jobs.AllowlistedJob',
+    'WORKER_CLASS': 'core.worker.RecoveringWorker',
+}
+# django-rq's admin pages are open to every staff account and can delete,
+# requeue and enqueue jobs (N-19). Not registered: announcements that stopped
+# are listed under Core > Outbox events, for superusers, and by
+# `manage.py outbox_dispatch --list`.
+RQ_SHOW_ADMIN_LINK = False
+
+# Transactional outbox (core.outbox): delivery attempts per event before it
+# is marked failed.
+OUTBOX_MAX_ATTEMPTS = config('OUTBOX_MAX_ATTEMPTS', default=5, cast=int)
 
 # AI Football Assistant (docs/architecture/ai-football-assistant.md).
 # Off by default: while ASSISTANT_ENABLED is False no assistant endpoint is
@@ -181,6 +366,12 @@ ASSISTANT_ENABLED = config('ASSISTANT_ENABLED', default=False, cast=bool)
 ASSISTANT_MODEL = config('ASSISTANT_MODEL', default='')
 # Cheaper model for conversation summaries and as a fallback.
 ASSISTANT_FALLBACK_MODEL = config('ASSISTANT_FALLBACK_MODEL', default='')
+# The provider SDKs read their API key from these variables. Give a key as a
+# file (<NAME>_FILE, e.g. a Compose secret) to keep it out of the container's
+# configured environment and `docker inspect`.
+for _name in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY'):
+    if config(f'{_name}_FILE', default=''):
+        os.environ[_name] = secret(_name)
 
 # Embedding model for article retrieval ("<provider>:<model>"); blank means
 # posts are not indexed. DIMS must match assistant.models.EMBEDDING_DIMENSIONS
@@ -225,6 +416,44 @@ ASSISTANT_TURN_TOKEN_LIMIT = config('ASSISTANT_TURN_TOKEN_LIMIT', default=20000,
 # model (a warning is logged), or the monthly cap can't see that spend.
 ASSISTANT_INPUT_PRICE_PER_MTOK = config('ASSISTANT_INPUT_PRICE_PER_MTOK', default=0.0, cast=float)
 ASSISTANT_OUTPUT_PRICE_PER_MTOK = config('ASSISTANT_OUTPUT_PRICE_PER_MTOK', default=0.0, cast=float)
+# Embedding price (input only) for the ledger when the price table lacks it.
+ASSISTANT_EMBEDDING_PRICE_PER_MTOK = config('ASSISTANT_EMBEDDING_PRICE_PER_MTOK', default=0.0, cast=float)
+
+# A model with no configured price and none in the price table is refused
+# (the turn fails closed with "unavailable"), because the monthly cap
+# could not see its spend. Set True only for genuinely free/self-hosted
+# models; their calls are then recorded at $0.
+ASSISTANT_ALLOW_ZERO_PRICE = config('ASSISTANT_ALLOW_ZERO_PRICE', default=False, cast=bool)
+
+# Admission control (assistant.ledger). Turns in flight site-wide, and
+# how long a reservation is held before `assistant_reconcile` settles it
+# at its full reserved amount (a crashed worker never frees budget early).
+ASSISTANT_MAX_CONCURRENT_TURNS = config('ASSISTANT_MAX_CONCURRENT_TURNS', default=20, cast=int)
+ASSISTANT_RESERVATION_TTL_SECONDS = config('ASSISTANT_RESERVATION_TTL_SECONDS', default=300, cast=int)
+# Longest a whole turn, and one request to the model provider, may take.
+# Both must stay below the reservation time above (assistant.E006).
+ASSISTANT_TURN_TIMEOUT_SECONDS = config('ASSISTANT_TURN_TIMEOUT_SECONDS', default=110, cast=float)
+ASSISTANT_REQUEST_TIMEOUT_SECONDS = config('ASSISTANT_REQUEST_TIMEOUT_SECONDS', default=60, cast=float)
+
+# Handoffs to human support a reader may request per day (each one
+# notifies every support agent). The model can only *offer* a handoff;
+# the reader confirms it.
+ASSISTANT_HANDOFFS_PER_DAY = config('ASSISTANT_HANDOFFS_PER_DAY', default=5, cast=int)
+
+# Retention for the append-only records (`manage.py prune_audit_records`,
+# run as the schema owner). See docs/security/operations-security.md.
+AUDIT_RETENTION_DAYS = config('AUDIT_RETENTION_DAYS', default=365, cast=int)
+USAGE_RETENTION_DAYS = config('USAGE_RETENTION_DAYS', default=400, cast=int)
+LOGIN_ATTEMPT_RETENTION_DAYS = config('LOGIN_ATTEMPT_RETENTION_DAYS', default=180, cast=int)
+# Age at which closed support chats and AI conversations may be deleted
+# (`manage.py prune_conversations`). 0 keeps them: choosing an age is the
+# decision of whoever runs the site.
+CHAT_RETENTION_DAYS = config('CHAT_RETENTION_DAYS', default=0, cast=int)
+ASSISTANT_RETENTION_DAYS = config('ASSISTANT_RETENTION_DAYS', default=0, cast=int)
+
+# Replace e-mail addresses and phone numbers in readers' questions before
+# they are sent to the model provider (stored text is unchanged).
+ASSISTANT_REDACT_PII = config('ASSISTANT_REDACT_PII', default=True, cast=bool)
 
 # Hosts (besides this site's own relative links) that links in assistant
 # replies may point to. Everything else has its href removed.
@@ -245,14 +474,31 @@ DATABASES = {
         'USER':
         config('DB_USER'),
 
+        # DB_PASSWORD, or in Docker the DB_PASSWORD_FILE secret.
         'PASSWORD':
-        config('DB_PASSWORD'),
+        secret('DB_PASSWORD'),
 
         'HOST':
         config('DB_HOST'),
 
         'PORT':
         config('DB_PORT'),
+
+        # Re-check a pooled connection before use instead of failing the
+        # first request after a database restart.
+        'CONN_HEALTH_CHECKS': True,
+
+        'OPTIONS': {
+            # "require" or stricter once the database is reached over a
+            # network you do not control (consolidated brief J); libpq's
+            # "prefer" by default, so the local Compose stack is unchanged.
+            'sslmode': config('DB_SSLMODE', default='prefer'),
+            'connect_timeout': config('DB_CONNECT_TIMEOUT', default=10, cast=int),
+            # Server-side cap per statement for the application role
+            # (milliseconds; 0 = none). The entrypoint runs migrations with
+            # 0, so long schema changes are not cut off.
+            'options': f"-c statement_timeout={config('DB_STATEMENT_TIMEOUT_MS', default=30000, cast=int)}",
+        },
     }
 }
 
@@ -273,8 +519,17 @@ AUTH_PASSWORD_VALIDATORS = [
 
 #Server errors, activities and security logs.
 
-LOG_DIR = BASE_DIR / "logs"
-LOG_DIR.mkdir(exist_ok=True)
+# One directory per container: several processes rotating the same file lose
+# lines. The web process (and a native run) writes to logs/ itself.
+LOG_DIR = BASE_DIR / "logs" / (SERVICE if SERVICE != "web" else "")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+# Security and activity logs hold account names and addresses: owner and
+# group only (consolidated brief E). Best effort - a read-only or foreign-
+# owned mount keeps its own mode.
+try:
+    LOG_DIR.chmod(0o750)
+except OSError:
+    pass
 
 # Each log file rolls over at this size, keeping LOG_BACKUP_COUNT old
 # copies, so a burst of traffic (or of junk CSP reports) can't fill the disk.
@@ -292,8 +547,20 @@ LOGGING = {
         },
     },
 
+    # Masks one-time account-recovery tokens (reset, address verification,
+    # enrollment links) and secret query values in every log line, whatever
+    # logger produced it (W1-B-R1; config.log_redaction).
+    "filters": {
+        "redact_tokens": {"()": "config.log_redaction.RedactingFilter"},
+        # Escapes CR/LF and other control characters so request data cannot
+        # forge log entries (TM-10; config.log_safety).
+        "escape_controls": {"()": "config.log_safety.ControlCharacterFilter"},
+        "without_traceback": {"()": "config.log_safety.WithoutTraceback"},
+    },
+
     "handlers": {
         "error_file": {
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "ERROR",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -303,6 +570,7 @@ LOGGING = {
         },
 
         "security_file": {
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -312,6 +580,7 @@ LOGGING = {
         },
 
         "activity_file": {
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -321,6 +590,7 @@ LOGGING = {
         },
 
         "csp_file": {
+            "filters": ["escape_controls", "redact_tokens"],
             "level": "INFO",
             "class": "logging.handlers.RotatingFileHandler",
             "maxBytes": LOG_MAX_BYTES,
@@ -332,14 +602,32 @@ LOGGING = {
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "standard",
+            "filters": ["escape_controls", "redact_tokens"],
         },
+    },
+
+    # Whatever has no entry below: libraries, asyncio. This also takes the
+    # place of the handler Daphne's command line puts here before the settings
+    # are loaded, which has no filters and repeated every "django" line.
+    "root": {
+        "handlers": ["console"],
+        "level": "WARNING",
     },
 
     "loggers": {
         "django": {
             "handlers": ["error_file", "console"],
             "level": "ERROR",
-            "propagate": True,
+            "propagate": False,
+        },
+
+        # A request for a host name that is not ours: one line, not a
+        # traceback among the errors of the application.
+        "django.security.DisallowedHost": {
+            "handlers": ["console"],
+            "filters": ["without_traceback"],
+            "level": "ERROR",
+            "propagate": False,
         },
 
         "security": {
@@ -372,9 +660,32 @@ LOGGING = {
             "propagate": False,
         },
 
+        "core": {
+            "handlers": ["activity_file", "console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+
+        # The worker's own lines (started, job done, job failed). Without an
+        # entry here RQ adds a handler of its own, past the filters above.
+        "rq": {
+            "handlers": ["activity_file", "console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+
         "csp": {
             "handlers": ["csp_file", "console"],
             "level": "INFO",
+            "propagate": False,
+        },
+
+        # Daphne's own warnings and errors (its access log is separate: see
+        # config.daphne_server). Routed here so they pass the token filter
+        # instead of Python's unfiltered last-resort handler.
+        "daphne": {
+            "handlers": ["console"],
+            "level": "WARNING",
             "propagate": False,
         },
     },
@@ -398,8 +709,22 @@ STATICFILES_DIRS = [
 
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+# WhiteNoise serves the apps' static/ files as they are, without collectstatic
+# and noticing edits. For development servers (docker-compose.override.yml).
+STATIC_FROM_SOURCE = config("STATIC_FROM_SOURCE", default=DEBUG, cast=bool)
+WHITENOISE_USE_FINDERS = STATIC_FROM_SOURCE
+WHITENOISE_AUTOREFRESH = STATIC_FROM_SOURCE
+
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+# blog/views/media.py decides who may see an uploaded image. Empty: Django
+# sends the file itself. Behind the bundled nginx (docker-compose.prod.yml):
+# the internal location that serves the same volume.
+MEDIA_ACCEL_REDIRECT = config("MEDIA_ACCEL_REDIRECT", default="")
+
+# Largest request body: an upload of core.media's limit (5 MB) and the rest
+# of its form. docker/nginx/default.conf refuses the same size earlier.
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -407,18 +732,103 @@ LOGIN_URL = 'login'
 LOGIN_REDIRECT_URL = '/'
 LOGOUT_REDIRECT_URL = 'home'
 
-# Dev only: prints reset emails to the console instead of sending them.
-# Swap for a real SMTP backend before deploying.
+# Account emails (password reset, recovery-address verification, MFA
+# enrollment links) carry one-time tokens. With DEBUG on they are printed to
+# the console for local development; with DEBUG off the default discards
+# them, so no token is ever written to container logs. Set EMAIL_BACKEND
+# (SMTP, to a real mail server or a local mail catcher) to deliver them;
+# users.W003 warns while they are being discarded, and users.E001 refuses
+# the console and file backends with DEBUG off.
 EMAIL_BACKEND = config(
     "EMAIL_BACKEND",
-    default="django.core.mail.backends.console.EmailBackend"
+    default=(
+        "django.core.mail.backends.console.EmailBackend" if DEBUG
+        else "django.core.mail.backends.dummy.EmailBackend"
+    ),
 )
 DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="noreply@footballhub.local")
+# Bounds every SMTP call, so a slow mail server cannot hold a request open.
+EMAIL_TIMEOUT = config("EMAIL_TIMEOUT", default=10, cast=int)
+# SMTP delivery (W1-B-R1). The password may come from a Compose secret
+# (EMAIL_HOST_PASSWORD_FILE). users.W004 warns when credentials would be
+# sent without TLS.
+EMAIL_HOST = config("EMAIL_HOST", default="localhost")
+EMAIL_PORT = config("EMAIL_PORT", default=25, cast=int)
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = secret("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=False, cast=bool)
+EMAIL_USE_SSL = config("EMAIL_USE_SSL", default=False, cast=bool)
+
+# --- Account recovery and MFA lifecycle (W1-B: TM-23, TM-26) ---------------
+# The one origin (scheme://host[:port]) every account email link points at.
+# Never taken from the request's Host or forwarded headers. Empty: no account
+# email is sent at all (users.W002), rather than one with an untrusted link.
+ACCOUNT_EMAIL_ORIGIN = config(
+    "ACCOUNT_EMAIL_ORIGIN", default="http://localhost:8000" if DEBUG else "",
+).rstrip("/")
+# Password-reset links expire after 30 minutes (Django's default is 3 days).
+PASSWORD_RESET_TIMEOUT = 30 * 60
+# Reset requests: at most N per submitted address (and per resolved account)
+# and M per client source within the window. Over the limit the response is
+# unchanged and nothing is sent; the account's login is never locked by it.
+PASSWORD_RESET_MAX_PER_ADDRESS = config("PASSWORD_RESET_MAX_PER_ADDRESS", default=3, cast=int)
+PASSWORD_RESET_MAX_PER_SOURCE = config("PASSWORD_RESET_MAX_PER_SOURCE", default=20, cast=int)
+PASSWORD_RESET_WINDOW_MINUTES = config("PASSWORD_RESET_WINDOW_MINUTES", default=15, cast=int)
+# Every reset request takes at least this long, whether or not an email is
+# sent, so response time does not reveal whether an account exists.
+PASSWORD_RESET_MIN_RESPONSE_SECONDS = config(
+    "PASSWORD_RESET_MIN_RESPONSE_SECONDS", default=0.75, cast=float,
+)
+# Off by default (W1-B-R1): a reset link goes only to a verified, usable
+# recovery address. Existing users verify their registration address from
+# their profile (a signed-in, step-up flow); anyone who cannot sign in is
+# helped by an operator (`manage.py account_recovery send-reset`). Setting
+# True re-enables, for ordinary accounts only, reset through an unverified
+# registration address that is unique and has no recovery address.
+# Privileged accounts never reset that way.
+PASSWORD_RESET_LEGACY_EMAIL_FALLBACK = config(
+    "PASSWORD_RESET_LEGACY_EMAIL_FALLBACK", default=False, cast=bool,
+)
+# Recovery-address verification links expire after this long.
+RECOVERY_ADDRESS_VERIFY_MINUTES = config("RECOVERY_ADDRESS_VERIFY_MINUTES", default=30, cast=int)
+# An address set by a session with no second factor becomes usable for
+# recovery only after this long (the previous address is notified).
+RECOVERY_ADDRESS_SETTLE_HOURS = config("RECOVERY_ADDRESS_SETTLE_HOURS", default=24, cast=int)
+# Authenticator enrollment authorisations expire after this long (max 15).
+MFA_ENROLLMENT_GRANT_MINUTES = min(config("MFA_ENROLLMENT_GRANT_MINUTES", default=15, cast=int), 15)
+# Failed step-ups (password + current code) and failed OTP verifications
+# allowed per account in MFA_ATTEMPT_WINDOW_MINUTES; then refused until the
+# window ends. Separate from the login lockout.
+MFA_STEP_UP_MAX_FAILURES = config("MFA_STEP_UP_MAX_FAILURES", default=5, cast=int)
+MFA_VERIFY_MAX_FAILURES = config("MFA_VERIFY_MAX_FAILURES", default=10, cast=int)
+MFA_ENROLLMENT_CODE_MAX_FAILURES = config("MFA_ENROLLMENT_CODE_MAX_FAILURES", default=5, cast=int)
+MFA_ATTEMPT_WINDOW_MINUTES = config("MFA_ATTEMPT_WINDOW_MINUTES", default=15, cast=int)
+
+# Authenticator secrets at rest (RG-D, consolidated brief K; users.mfa_secrets).
+# Files of `<id>:<base64 32 bytes>` lines. Which key is written with is
+# recorded in the database (docs/security/mfa-key-management.md). Unset or
+# unusable: no authenticator or recovery code can be stored (users.E011/E012).
+MFA_SEED_KEYS_FILE = config("MFA_SEED_KEYS_FILE", default="")
+MFA_CODE_PEPPERS_FILE = config("MFA_CODE_PEPPERS_FILE", default="")
+# Local development without key files: store them unprotected. Honoured only
+# with DEBUG=True; an error otherwise (users.E013).
+MFA_ALLOW_PLAINTEXT = config("MFA_ALLOW_PLAINTEXT", default=False, cast=bool)
+
+# New accounts per client network (an IPv4 address or IPv6 /64), counted in
+# the database (IR-07).
+REGISTER_MAX_PER_SOURCE = config("REGISTER_MAX_PER_SOURCE", default=20, cast=int)
+REGISTER_WINDOW_MINUTES = config("REGISTER_WINDOW_MINUTES", default=60, cast=int)
+# Searches per client address and minute (core.ratelimit).
+SEARCH_RATE_LIMIT_PER_MINUTE = config("SEARCH_RATE_LIMIT_PER_MINUTE", default=120, cast=int)
+
+# Privileged admin actions need an MFA proof this recent (users.fresh_mfa).
+ADMIN_FRESH_MFA_MINUTES = config("ADMIN_FRESH_MFA_MINUTES", default=15, cast=int)
 
 # Optional: posts a message to a Telegram channel whenever a post is
-# published (see blog.services.telegram). Leave both unset to disable —
-# announcements are skipped silently rather than failing the publish action.
-TELEGRAM_BOT_TOKEN = config("TELEGRAM_BOT_TOKEN", default="")
+# published (see blog.services.telegram). Leave both unset to disable:
+# announcements are then skipped rather than failing the publish action.
+# Only the process that sends needs them (in Docker, the worker).
+TELEGRAM_BOT_TOKEN = secret("TELEGRAM_BOT_TOKEN", default="")
 TELEGRAM_CHANNEL_ID = config("TELEGRAM_CHANNEL_ID", default="")
 
 CRISPY_ALLOWED_TEMPLATE_PACKS = "bootstrap5"
@@ -436,20 +846,48 @@ OTP_TOTP_ISSUER = "Football Hub"
 # see *whether* a device exists and reset enrollment, just not the secrets.
 OTP_ADMIN_HIDE_SENSITIVE_DATA = True
 
-# Login attempt lockout (see users.security)
+# Login throttling (see users.throttle for the full policy, TM-03).
+#
+# Account: LOGIN_MAX_FAILED_ATTEMPTS password failures within
+# LOGIN_FAILURE_WINDOW_MINUTES lock that username for LOGIN_LOCKOUT_MINUTES;
+# each further lockout doubles that, up to LOGIN_LOCKOUT_MAX_MINUTES, until a
+# success, a password change or LOGIN_LOCKOUT_RESET_HOURS without a lockout.
+# Five tries is ample for a person who mistyped; the short first lockout and
+# the cap keep a targeted lockout from denying service for long, while the
+# doubling holds one account to roughly 250 guesses a day even for an
+# attacker who solves every CAPTCHA.
 LOGIN_MAX_FAILED_ATTEMPTS = config("LOGIN_MAX_FAILED_ATTEMPTS", default=5, cast=int)
+LOGIN_FAILURE_WINDOW_MINUTES = config("LOGIN_FAILURE_WINDOW_MINUTES", default=15, cast=int)
 LOGIN_LOCKOUT_MINUTES = config("LOGIN_LOCKOUT_MINUTES", default=2, cast=int)
+LOGIN_LOCKOUT_MAX_MINUTES = config("LOGIN_LOCKOUT_MAX_MINUTES", default=30, cast=int)
+LOGIN_LOCKOUT_RESET_HOURS = config("LOGIN_LOCKOUT_RESET_HOURS", default=24, cast=int)
+
+# Source: LOGIN_SOURCE_MAX_FAILURES failures from one client address (an
+# IPv6 client's /LOGIN_SOURCE_IPV6_PREFIX network), across any usernames,
+# within LOGIN_SOURCE_WINDOW_MINUTES block that source for
+# LOGIN_SOURCE_LOCKOUT_MINUTES. Against password spraying, which stays under
+# every per-account limit. Twenty leaves room for a few people behind one NAT
+# mistyping at once.
+LOGIN_SOURCE_MAX_FAILURES = config("LOGIN_SOURCE_MAX_FAILURES", default=20, cast=int)
+LOGIN_SOURCE_WINDOW_MINUTES = config("LOGIN_SOURCE_WINDOW_MINUTES", default=15, cast=int)
+LOGIN_SOURCE_LOCKOUT_MINUTES = config("LOGIN_SOURCE_LOCKOUT_MINUTES", default=15, cast=int)
+LOGIN_SOURCE_IPV6_PREFIX = config("LOGIN_SOURCE_IPV6_PREFIX", default=64, cast=int)
 
 # request.META key holding the real client address when a reverse proxy that
 # overwrites it sits in front (e.g. "HTTP_X_REAL_IP" behind the bundled
-# Nginx). Leave empty when clients connect directly: any header is then
-# client-controlled, and REMOTE_ADDR is used. See users.security.get_client_ip.
+# Nginx). It is honoured only on requests whose TCP peer is one of
+# TRUSTED_PROXY_IPS (addresses, CIDR ranges or host names such as the Compose
+# service "nginx"); from anyone else the header is client-controlled and
+# REMOTE_ADDR is used. See users.security.get_client_ip.
 CLIENT_IP_HEADER = config("CLIENT_IP_HEADER", default="")
+TRUSTED_PROXY_IPS = [
+    entry.strip() for entry in config("TRUSTED_PROXY_IPS", default="").split(",") if entry.strip()
+]
 
-# Number of consecutive recent failures (see users.security.failed_streak) after
-# which a CAPTCHA is required on the next login attempt for that username.
-# Must stay below LOGIN_MAX_FAILED_ATTEMPTS so the CAPTCHA appears before the
-# account locks out, not after.
+# Number of failures (see users.throttle) after which a CAPTCHA is required
+# on the next login attempt for that username. Must stay below
+# LOGIN_MAX_FAILED_ATTEMPTS so the CAPTCHA appears before the account locks
+# out, not after.
 LOGIN_CAPTCHA_AFTER_ATTEMPTS = config("LOGIN_CAPTCHA_AFTER_ATTEMPTS", default=2, cast=int)
 
 # django-simple-captcha
@@ -463,10 +901,25 @@ X_FRAME_OPTIONS = 'DENY'
 
 SESSION_COOKIE_HTTPONLY = True
 
+# Largest WebSocket message and frame, for the development server. The
+# entrypoint passes the same value to Daphne itself.
+DAPHNE_WEBSOCKET_MAX_MESSAGE_SIZE = config("WEBSOCKET_MAX_MESSAGE_BYTES", default=65536, cast=int)
+DAPHNE_WEBSOCKET_MAX_FRAME_SIZE = DAPHNE_WEBSOCKET_MAX_MESSAGE_SIZE
+
 # Automatic inactivity timeout (see users.middleware). This is the number
 # of seconds of no requests after which an authenticated session is
 # treated as expired.
 SESSION_INACTIVITY_TIMEOUT = config("SESSION_INACTIVITY_TIMEOUT", default=300, cast=int)
+
+# Longest an open WebSocket keeps working after its session stops passing
+# the policy (logout elsewhere, timeout, 2FA, role or account change) when
+# the immediate revocation event is missed. See users.session_policy.
+WEBSOCKET_REVALIDATE_SECONDS = config("WEBSOCKET_REVALIDATE_SECONDS", default=30, cast=int)
+# Open sockets per account, across all processes; and, while Redis cannot be
+# asked, per account and in total in each process (chat.socket_slots).
+WEBSOCKET_MAX_PER_USER = config("WEBSOCKET_MAX_PER_USER", default=10, cast=int)
+WEBSOCKET_DEGRADED_MAX_PER_USER = config("WEBSOCKET_DEGRADED_MAX_PER_USER", default=3, cast=int)
+WEBSOCKET_DEGRADED_MAX_TOTAL = config("WEBSOCKET_DEGRADED_MAX_TOTAL", default=200, cast=int)
 
 # Backstop at the storage layer: even without the middleware, the session
 # store itself will not honour a session older than this many seconds
@@ -474,6 +927,11 @@ SESSION_INACTIVITY_TIMEOUT = config("SESSION_INACTIVITY_TIMEOUT", default=300, c
 # window keyed on activity (like the middleware above) rather than a fixed
 # time-since-login.
 SESSION_COOKIE_AGE = SESSION_INACTIVITY_TIMEOUT
+
+# The database session backend, except that saving an existing session never
+# moves its activity stamp backwards (an HTTP request finishing after a
+# WebSocket recorded newer activity). See users/session_store.py.
+SESSION_ENGINE = "users.session_store"
 SESSION_SAVE_EVERY_REQUEST = True
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
 
@@ -483,44 +941,71 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 
 SECURE_REFERRER_POLICY = 'same-origin'
 
-# Production only (enable after HTTPS is configured) — set these via env vars
-# once the site is served over HTTPS. Defaults keep local HTTP dev working:
+# HTTPS. On unless this is the local profile (PRODUCTION above); a
+# deployment that switches one off does not start (core.checks).
 # All HTTP traffic is redirected to HTTPS.
 # Session cookies are only sent over secure HTTPS connections.
 # CSRF cookies are only sent over HTTPS.
-# HSTS tells browsers to only ever use HTTPS for this host going forward.
-SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=False, cast=bool)
-SESSION_COOKIE_SECURE = config("SESSION_COOKIE_SECURE", default=False, cast=bool)
-CSRF_COOKIE_SECURE = config("CSRF_COOKIE_SECURE", default=False, cast=bool)
-SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=0, cast=int)
+# HSTS, sent on HTTPS responses only, tells browsers to use nothing but HTTPS
+# for this host. Five minutes to begin with: raise it once HTTPS works.
+SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=PRODUCTION, cast=bool)
+SESSION_COOKIE_SECURE = config("SESSION_COOKIE_SECURE", default=PRODUCTION, cast=bool)
+CSRF_COOKIE_SECURE = config("CSRF_COOKIE_SECURE", default=PRODUCTION, cast=bool)
+SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=300 if PRODUCTION else 0, cast=int)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = config("SECURE_HSTS_INCLUDE_SUBDOMAINS", default=False, cast=bool)
+SECURE_HSTS_PRELOAD = config("SECURE_HSTS_PRELOAD", default=False, cast=bool)
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SAMESITE = "Lax"
 
-# Content Security Policy (django-csp) — Report-Only for now.
-#
-# Report-Only mode logs violations to /csp-report/ (see config/views.py)
-# instead of blocking them, so real traffic can be reviewed before this
-# is promoted to an enforced CONTENT_SECURITY_POLICY. See CSP_NOTES.md
-# for what's allowed here, why, and what's needed before enforcing.
+# Behind the bundled nginx (or another proxy that *overwrites*
+# X-Forwarded-Proto), set TRUST_X_FORWARDED_PROTO=True so Django sees HTTPS
+# requests as secure (secure cookies, SECURE_SSL_REDIRECT, CSRF referer
+# checks). Never enable it when clients can reach Daphne directly: the
+# header would then be client-controlled. X-Forwarded-Host is never trusted.
+if config("TRUST_X_FORWARDED_PROTO", default=False, cast=bool):
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+USE_X_FORWARDED_HOST = False
+
+# Permissions-Policy (PT-03): features this site never uses are disabled
+# for it and anything it embeds (core.headers.SecurityHeadersMiddleware).
+PERMISSIONS_POLICY = (
+    "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), "
+    "microphone=(), payment=(), usb=(), browsing-topics=()"
+)
+
+# Content Security Policy (django-csp): enforced unless DEBUG is on.
+# Violations are reported to /csp-report/ (see config/views.py) either way.
+# See CSP_NOTES.md for what's allowed here and why.
 # (Named CSP_VIOLATION_REPORT_PATH, not CSP_REPORT_URI — the latter is a
 # reserved legacy django-csp<4.0 setting name and trips its migration check.)
 CSP_VIOLATION_REPORT_PATH = config("CSP_VIOLATION_REPORT_PATH", default="/csp-report/")
 
-CONTENT_SECURITY_POLICY_REPORT_ONLY = {
+_CSP_POLICY = {
     "DIRECTIVES": {
         "default-src": [SELF],
 
-        # HTMX + Bootstrap JS from their CDNs, plus per-request nonces for
-        # the few static inline <script> blocks in base.html/profile.html.
-        "script-src": [SELF, NONCE, "https://cdn.jsdelivr.net", "https://unpkg.com"],
+        # The site's own files, and whatever carries the request's nonce: the
+        # few inline <script> blocks and the two CDN scripts in base.html.
+        # No host is allowed as such: anyone can publish on the public CDNs.
+        "script-src": [SELF, NONCE],
 
-        # CKEditor 4 (django-ckeditor) applies inline styles to its own
-        # editing UI/iframe at runtime via JS, not <style> tags, so there's
-        # no <style>/nonce that can cover it — 'unsafe-inline' is required
-        # here. See CSP_NOTES.md.
-        "style-src": [SELF, UNSAFE_INLINE, "https://cdn.jsdelivr.net"],
+        # 'unsafe-inline' was required by CKEditor 4, which styled its
+        # editing UI at runtime. Its replacement (django-prose-editor) still
+        # sets style attributes from JS for some UI (menus, table handles);
+        # keeping 'unsafe-inline' until that is measured with real traffic in
+        # report-only mode. Scripts are unaffected: the editor's import map
+        # carries the request nonce (blog.views.posts / blog.admin).
+        # See CSP_NOTES.md.
+        # From the CDN only the two files base.html links to. (A nonce here
+        # would switch 'unsafe-inline' off.)
+        "style-src": [
+            SELF, UNSAFE_INLINE,
+            "https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css",
+            "https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css",
+        ],
 
-        # bootstrap-icons' woff2 files are served from the same jsdelivr CDN
-        # as its CSS.
-        "font-src": [SELF, "https://cdn.jsdelivr.net"],
+        # bootstrap-icons' font files, next to its CSS.
+        "font-src": [SELF, "https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/fonts/"],
 
         # 'data:' covers the inline QR code image rendered on the 2FA setup
         # page (generated server-side per request, not fetched from
@@ -544,5 +1029,12 @@ CONTENT_SECURITY_POLICY_REPORT_ONLY = {
         "report-uri": [CSP_VIOLATION_REPORT_PATH],
     },
 }
+
+# With DEBUG on (whose error pages use inline scripts), or CSP_ENFORCE=False
+# in the local profile, the same policy is only reported on (PT-03).
+if config("CSP_ENFORCE", default=not DEBUG, cast=bool):
+    CONTENT_SECURITY_POLICY = _CSP_POLICY
+else:
+    CONTENT_SECURITY_POLICY_REPORT_ONLY = _CSP_POLICY
 
 

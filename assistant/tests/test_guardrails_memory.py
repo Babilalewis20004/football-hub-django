@@ -1,6 +1,7 @@
 import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -30,6 +31,15 @@ class CleanInputTests(SimpleTestCase):
                 guardrails.clean_input(raw)
             self.assertEqual(ctx.exception.code, code)
 
+    def test_far_too_long_a_text_is_not_even_normalised(self):
+        # One character can become eighteen: 2.5 MB of them took 1 GB (V-26).
+        with mock.patch('assistant.guardrails.unicodedata.normalize', side_effect=AssertionError):
+            with self.assertRaises(GuardrailError) as ctx:
+                guardrails.clean_input('\ufdfa' * 8001)
+        self.assertEqual(ctx.exception.code, 'message_too_long')
+        # Longer than the limit only because its accents are typed separately.
+        self.assertEqual(guardrails.clean_input('e\u0301' * 1500), '\u00e9' * 1500)
+
 
 class OutputSanitizerTests(SimpleTestCase):
     def test_link_rules(self):
@@ -41,9 +51,33 @@ class OutputSanitizerTests(SimpleTestCase):
             self.assertFalse(guardrails._href_allowed(href), href)
 
     @override_settings(ASSISTANT_LINK_ALLOWED_HOSTS=['www.uefa.com'])
+    def test_no_spelling_of_a_link_gets_past_the_list_of_hosts(self):
+        for address in (
+            'https://www.uefa.com\u2100@evil.example/',  # urlsplit() raises an error, and nh3 then kept the link
+            'https://user\uff0fx@evil.example/',
+            'https://evil.example\\@www.uefa.com/',  # a browser opens evil.example
+            'https://evil.example@www.uefa.com/',
+            '/&#9;/evil.example/', '/\\evil.example/', 'https://[www.uefa.com/',
+        ):
+            for sources in (None, {}):
+                with self.subTest(address=ascii(address), sources=sources):
+                    html = guardrails.render_answer_html(f'[x](<{address}>)', sources)
+                    self.assertNotIn('href', html)
+        # A page of this site that no tool returned.
+        self.assertNotIn('href', guardrails.render_answer_html('[x](<\\post/other/>)', {'/post/derby/': None}))
+        self.assertIn('href="https://www.uefa.com/news/"',
+                      guardrails.render_answer_html('[x](https://www.uefa.com/news/)', {}))
+
+    @override_settings(ASSISTANT_LINK_ALLOWED_HOSTS=['www.uefa.com'])
     def test_allowlisted_https_host(self):
         self.assertTrue(guardrails._href_allowed('https://www.uefa.com/news/'))
         self.assertFalse(guardrails._href_allowed('http://www.uefa.com/news/'))
+
+    def test_a_short_reply_cannot_become_a_huge_page(self):
+        # Formatting left open is repeated in every later paragraph, without
+        # end if each tag has another attribute (V-26).
+        reply = '<p>' + ''.join(f'<strong x={n}>' for n in range(150)) + '<p>x' * 150
+        self.assertLess(guardrails.render_answer_html(reply).count('<strong>'), 700)
 
     def test_markdown_renders_to_safe_subset(self):
         html = guardrails.render_answer_html('- **a**\n- `b`\n\n<div onclick="x">c</div>')
@@ -101,6 +135,11 @@ class AccessRuleTests(TestCase):
             self.assertTrue(guardrails.can_use_assistant(reader))
 
 
+# Consolidated brief H (TM-17): a summary is now admitted through the usage
+# ledger, which refuses a model with no known price. These tests use an
+# offline model, so they configure a price (as agent_helpers.ENABLED does).
+@override_settings(ASSISTANT_MODEL='test', ASSISTANT_FALLBACK_MODEL='',
+                   ASSISTANT_INPUT_PRICE_PER_MTOK=1.0, ASSISTANT_OUTPUT_PRICE_PER_MTOK=2.0)
 class MemoryTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user('m', 'm@test.com', 'Password123!')

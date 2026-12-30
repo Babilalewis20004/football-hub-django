@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+
+{% block title %}Authorise Two-Factor Setup | Football Hub{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+
+<div class="login-wrapper d-flex justify-content-center align-items-center">
+    <div class="login-box tfa-box">
+
+        <div class="auth-badge">
+            <i class="bi bi-shield-lock-fill"></i>
+        </div>
+
+        <h2 class="login-title">Set Up Two-Factor Authentication</h2>
+
+        {% if required %}
+        <span class="tfa-required-badge">REQUIRED FOR YOUR ROLE</span>
+        {% endif %}
+
+        {% if messages %}
+        {% for message in messages %}
+        <div class="alert alert-info mt-2">{{ message }}</div>
+        {% endfor %}
+        {% endif %}
+
+        {% if error %}
+        <div class="alert alert-danger mt-2">{{ error }}</div>
+        {% endif %}
+
+        {% if privileged %}
+        <p class="login-subtitle">
+            Your account has elevated access, so a new authenticator can only be set up with a
+            one-time enrollment code from an administrator. Ask them for one; it is valid for
+            15 minutes and works only in this browser session once entered.
+        </p>
+        {% elif recovery_address %}
+        <p class="login-subtitle">
+            To confirm it is really you, we will email a one-time setup link to your verified
+            recovery address. Open it in this browser while signed in.
+        </p>
+        <form method="POST">
+            {% csrf_token %}
+            <input type="hidden" name="action" value="email_link">
+            {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+            <button type="submit" class="btn btn-login w-100 mt-2">
+                <i class="bi bi-envelope me-1"></i> Email me a setup link
+            </button>
+        </form>
+        <p class="tfa-step-label mt-4">Or enter an enrollment code from an administrator</p>
+        {% elif settling_address %}
+        <p class="login-subtitle">
+            Your recovery address was set recently. For your protection it can be used to set up
+            two-factor authentication from {{ settling_address.usable_after|date:"Y-m-d H:i" }}.
+        </p>
+        {% else %}
+        <p class="login-subtitle">
+            Before you can add an authenticator, confirm a recovery email address on your
+            <a href="{% url 'profile' %}">profile page</a>.
+        </p>
+        {% endif %}
+
+        <form method="POST" autocomplete="off">
+            {% csrf_token %}
+            {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+            <div class="mb-3">
+                <label class="form-label" for="enrollment_code">Enrollment code</label>
+                <input type="text" id="enrollment_code" name="enrollment_code" class="form-control login-input"
+                       maxlength="128" required>
+            </div>
+            <button type="submit" class="btn btn-login w-100 mt-2">
+                <i class="bi bi-check2-circle me-1"></i> Continue
+            </button>
+        </form>
+
+        <form action="{% url 'logout' %}" method="POST" class="mt-3">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-link login-footer p-0">
+                Log out instead
+            </button>
+        </form>
+
+    </div>
+</div>
+
+{% endblock %}

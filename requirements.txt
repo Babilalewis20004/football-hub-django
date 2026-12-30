@@ -1,11 +1,13 @@
-Django==5.2.17
+Django==5.2.20
 psycopg2-binary==2.9.10
-Pillow==12.3.0
+Pillow==13.0.0
 python-decouple==3.8
 django-crispy-forms==2.3
 crispy-bootstrap5==2025.4
 django-taggit==6.1.0
-django-ckeditor==6.7.2
+django-prose-editor==0.32.0
+# Imported directly (blog.views/admin: CSP nonce on the editor importmap).
+django-js-asset==5.0.0
 django-simple-captcha==0.7.0
 django-otp==1.7.0
 qrcode==8.2
@@ -24,3 +26,5 @@ markdown==3.11.4
 redis==8.2.0
 PyYAML==6.0.4
 httpx==0.28.1
+# AES-GCM for sealed MFA seeds (users.mfa_secrets); was transitive only.
+cryptography==51.0.1

@@ -53,7 +53,13 @@ class WidgetSelectionTests(TestCase):
         self.client.force_login(self.reader)
         self.assertNoWidget(self.home())
 
-        self.client.force_login(make_user('staffer', is_staff=True))
+        # Staff accounts must use 2FA (W1-B), so the staff session is OTP-verified.
+        staffer = make_user('staffer', is_staff=True)
+        device = TOTPDevice.objects.create(user=staffer, name='test-device', confirmed=True)
+        self.client.force_login(staffer)
+        session = self.client.session
+        session[DEVICE_ID_SESSION_KEY] = device.persistent_id
+        session.save()
         self.assertAssistantWidget(self.home(), 'assistant')
 
     @ENABLED
@@ -67,6 +73,16 @@ class WidgetSelectionTests(TestCase):
         self.assertContains(response, f'data-user-id="{self.reader.pk}"')
         self.assertContains(response, 'id="assistant-input"')
         self.assertContains(response, 'maxlength="2000"')
+
+    @ENABLED
+    def test_readers_are_told_who_can_read_along_before_they_ask_for_a_person(self):
+        # Stage 12-E (OBS-04): the support room shows the team the questions
+        # and answers that came before the hand-off.
+        self.client.force_login(self.reader)
+        response = self.home()
+
+        self.assertContains(response, 'If you talk to a person, our team can read this conversation.')
+        self.assertContains(response, 'aria-describedby="assistant-handoff-notice"')
 
     @ENABLED
     def test_full_rollout_shows_anonymous_visitors_a_login_prompt(self):

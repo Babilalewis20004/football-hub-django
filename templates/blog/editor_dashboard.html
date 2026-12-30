@@ -46,7 +46,7 @@
 
 <div
     id="editor-dashboard-lists"
-    hx-get="{% url 'editor_dashboard_partial' %}?status={{ status_filter }}&q={{ query|urlencode }}"
+    hx-get="{% url 'editor_dashboard_partial' %}?status={{ status_filter|urlencode }}&q={{ query|urlencode }}"
     hx-trigger="load, every 10s"
     hx-target="#editor-dashboard-lists"
     hx-swap="innerHTML"

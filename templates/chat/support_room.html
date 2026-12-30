@@ -11,8 +11,17 @@
 {% url 'support_inbox' as support_inbox_url %}
 {% include "components/back_button.html" with fallback_url=support_inbox_url label="Back to inbox" %}
 
+{% if may_claim %}
+    <form method="post" action="{% url 'support_chat_claim' session.id %}" class="alert alert-warning d-flex justify-content-between align-items-center" id="support-claim-form">
+        {% csrf_token %}
+        <span>Nobody has claimed this chat yet.</span>
+        <button type="submit" class="btn btn-sm btn-primary">Claim chat</button>
+    </form>
+{% endif %}
+
 <div id="support-room"
      data-session-id="{{ session.id }}"
+     data-read-url="{% url 'support_chat_read' session.id %}"
      data-ws-scheme="{% if request.is_secure %}wss{% else %}ws{% endif %}">
 
     <div id="support-room-header" class="d-flex justify-content-between align-items-center mb-2">

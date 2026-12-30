@@ -27,11 +27,15 @@ Thumbs.db
 .coverage
 htmlcov/
 
-# Environment variables
+# Environment variables: every variant (.env.local, .env.production,
+# .env.bak, ...) at any depth. Only the template is tracked.
 .env
+.env.*
+!.env.example
 
 # Logs
 *.log
+logs/
 
 # Security pipeline: local scanner output (see docs/security.md §12).
 # CI writes these into an ephemeral runner workspace and uploads them as
@@ -45,3 +49,11 @@ trivy-*-results.sarif
 zap-report.json
 zap-report.html
 zap.yaml
+
+# Local Compose secrets (docker/init_local_secrets.py). Never commit.
+.secrets/
+# TLS certificate and key for docker-compose.tls.yml
+.tls/
+
+# Database/media backups (docker/backup/backup.sh) - personal data, never committed
+backups/

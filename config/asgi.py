@@ -18,6 +18,10 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
 # populated first.
 django_asgi_app = get_asgi_application()
 
+from core.checks import refuse_unsafe_start
+
+refuse_unsafe_start()
+
 from channels.auth import AuthMiddlewareStack
 from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.security.websocket import AllowedHostsOriginValidator

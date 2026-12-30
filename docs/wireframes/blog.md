@@ -22,7 +22,7 @@
 | +----------+  +----------+  +----------+                          |
 +----------------------------------------------------------------+
 ```
-`author_posts.html` uses plainer markup (no `posts-grid`/`post-card` classes) and additionally shows a "Popular Posts" `<ul>` (same author's posts by view count). No pagination controls are rendered on any of these three pages despite the views not limiting result counts — `components/pagination.html` exists but is never included here.
+`author_posts.html` uses plainer markup (no `posts-grid`/`post-card` classes) and additionally shows a "Popular Posts" `<ul>` (same author's posts by view count). All three are shown in pages (`components/pagination.html`).
 
 Only **published** posts (`is_published=True`) appear on all three.
 
@@ -156,7 +156,7 @@ Same `posts-grid`/`post-card` layout as the category/tag pages, one card per `Bo
 |  |                    +-----------------------+                |    |
 |  | Category:          [ Select v ]                              |   |
 |  | Tags:               [ comma, separated, tags ]                 | |
-|  | Content:            [ CKEditor rich-text toolbar + editing area ]||
+|  | Content:            [ rich-text toolbar + editing area           ]||
 |  | Excerpt:            [.................] (optional, auto-filled  ||
 |  |                                           from content if blank)||
 |  | SEO title:          [.................] (optional)              |
@@ -169,11 +169,11 @@ Same `posts-grid`/`post-card` layout as the category/tag pages, one card per `Bo
 
 **Form:** `method="POST" enctype="multipart/form-data" novalidate`, `{% csrf_token %}`. `PostForm` fields: `title`, `category`, `content`, `excerpt`, `featured_image`, `tags`, `seo_title`, `seo_description`.
 
-**Validation:** `title` must be ≥5 characters (`clean_title`); `content` is server-side sanitized with `nh3.clean()` regardless of what CKEditor's client-side sanitization already did.
+**Validation:** `title` must be ≥5 characters (`clean_title`); `content` is server-side sanitized with `nh3.clean()` regardless of what the editor did in the browser.
 
 **Post-save routing:** a new post always goes to `author_dashboard`. An edit lands back on `editor_dashboard` if the editor has `blog.change_post`, else `author_dashboard`.
 
-**Ownership rule (enforced in the view, not the template):** an author/contributor cannot edit someone else's post, and cannot edit their own post once it's `is_published=True` — both return an explicit 403 (`HttpResponseForbidden`), which is not specially styled in the UI (renders as Django's default 403 response unless a custom `403.html` exists — **not determinable**, no `403.html` template was found in `templates/`, only `404.html`/`500.html`).
+**Ownership rule (enforced in the view, not the template):** a post somebody may not see answers 404, like one that does not exist. An author or contributor cannot edit their own post while it is in review, approved or published, and gets a 403 that says why. The form carries the revision it was opened with; if the post changed meanwhile, saving is refused and the text stays in the form.
 
 ## Delete confirmation
 

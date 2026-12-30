@@ -4,6 +4,23 @@
 > **Progress:** All phases (0–6) implemented.
 > The assistant is off by default (`ASSISTANT_ENABLED=False`). When it is switched on, it is staff-only (`ASSISTANT_STAFF_ONLY=True`). Since Phase 6 the human-only chat widget is gone: anyone the assistant isn't rolled out to sees **no chat widget**, and staff are reached only through the assistant's handoff. The Phase 3–5 notes below describe the legacy widget as the fallback; that was true until Phase 6.
 
+## What has changed since the phases below
+
+The notes from "Phase 0" on record how the assistant was built and are kept as
+they were written. The security work of December 2026 changed the following;
+where a note disagrees, this list is right.
+
+- **Handoff:** the assistant can only offer one. The chat with staff opens when the reader presses the button, at most `ASSISTANT_HANDOFFS_PER_DAY` times. The widget says beforehand that the team can then read the conversation. Staff read the messages and the transcript only after claiming the chat ([authorization-matrix.md](../security/authorization-matrix.md#support-chat-and-assistant)).
+- **What leaves the site:** the question, the recent turns, the summary, search phrases and the published text found. Email addresses and phone numbers are replaced first (`ASSISTANT_REDACT_PII`), in every one of these. What readers see and what is stored is unchanged.
+- **Budget:** each paid call reserves its worst case under a site-wide lock, and is settled once with what the provider reported (`assistant/ledger.py`). Simultaneous questions cannot pass the same check, a crash never frees budget, and a reply that never started costs nothing. A correction is a row of its own. The application's database role can add to the ledger, not change it.
+- **Prices:** a model without a known price is refused, because the monthly cap could not see it. Set its prices, or `ASSISTANT_ALLOW_ZERO_PRICE=True` for one that is really free (a local model).
+- **Time:** one reply has `ASSISTANT_TURN_TIMEOUT_SECONDS` in all and `ASSISTANT_REQUEST_TIMEOUT_SECONDS` per provider request. At most `ASSISTANT_MAX_CONCURRENT_TURNS` run at once, one per reader. The lock of a reply that never started ends after a short time.
+- **Index:** a chunk belongs to one revision of a post. It is used only while that revision is the published one. An answer of the embedding service that does not fit the request (number, size, not a number) is refused as a whole, and what was already paid for is not bought again by a retry. Articles whose job got lost are queued again by the worker.
+- **Limits when Redis is down:** the assistant answers 503, because its limits cannot be checked.
+- **Jobs:** the queue is `fh_jobs`, with JSON messages and a list of allowed functions (`core/jobs.py`); `python manage.py rqworker default` no longer starts. The error text of a provider is not kept or logged, only its kind.
+- **Keeping conversations:** `ASSISTANT_RETENTION_DAYS` (0 = until the reader deletes them) and the owner's command `prune_conversations`.
+- **`Post.slug`:** long titles are cut to fit; the bug mentioned in Phase 5 is fixed.
+
 ## Choosing a model provider
 
 `ASSISTANT_MODEL` is a PydanticAI model id, `"<provider>:<model>"`, passed to PydanticAI unchanged (`assistant/agent.py:get_model`). The model **must support tool calling**: a turn can call `search_articles`, `get_article`, `get_saved_posts`, `get_user_profile` and `request_human_handoff`. The installed extras are `pydantic-ai-slim[anthropic,openai]`, so any provider that speaks the OpenAI API works without new dependencies.
@@ -24,6 +41,7 @@
    ```ini
    ASSISTANT_ENABLED=True
    ASSISTANT_MODEL=ollama:qwen2.5:7b
+   ASSISTANT_ALLOW_ZERO_PRICE=True
    # http://localhost:11434/v1 when Django runs natively instead of in Docker
    OLLAMA_BASE_URL=http://host.docker.internal:11434/v1
    ```
@@ -33,7 +51,7 @@
 Know these limits before relying on it:
 
 - **No article search.** PydanticAI has no Ollama embedder. Either leave `ASSISTANT_EMBEDDING_MODEL` blank (posts aren't indexed, so `search_articles` finds nothing) or point it at a 1536-dimension embedding provider such as `openai:text-embedding-3-small`. The column size is fixed at 1536 (`assistant.E001`).
-- **Spend reads $0.** PydanticAI's price table doesn't cover local models, so turns are recorded at no cost and the monthly budget never trips. The per-user request and token limits still apply.
+- **Spend reads $0.** PydanticAI's price table doesn't cover local models, which is why `ASSISTANT_ALLOW_ZERO_PRICE=True` is needed: without it an unpriced model is refused. Turns are recorded at no cost and the monthly budget never trips. The per-user request and token limits still apply. Leave the setting off with any paid provider.
 - **Lower quality** than a hosted model: expect weaker tool use and more guardrail refusals. Run `run_assistant_evals --model ollama:<model>` before putting it in front of readers.
 - **Not tested end to end in this repo.** The id resolves through PydanticAI's built-in Ollama provider, but no test, CI job or eval run has used a local model.
 
@@ -88,7 +106,7 @@ The agent, guardrails, memory and the streaming JSON/SSE API live under `/assist
   - Every lookup is scoped to `request.user`, and another user's object returns 404.
 - **Stream events:** `meta` (ids), `tool` (a status label such as "Searching articles…"), `delta` (text), `citations`, `done` (sanitized HTML plus usage) and `error` (a stable `code`). The response is `text/event-stream` with `Cache-Control: no-cache, no-store` and `X-Accel-Buffering: no`. A live run through Daphne showed each event arriving as its own chunk.
 - **Order of checks before the model is called:**
-  1. Input cleaning: NFKC normalization, control and zero-width characters removed, newline runs collapsed, length capped at `ASSISTANT_MAX_INPUT_CHARS`.
+  1. Input cleaning: NFKC normalization, control and zero-width characters removed, newline runs collapsed, length capped at `ASSISTANT_MAX_INPUT_CHARS` (a text of more than four times that is refused before it is normalized).
   2. Escalated conversations are rejected with 409.
   3. Per-user rate limits per minute and per day (429 with `Retry-After`).
   4. The daily token budget.
@@ -231,7 +249,8 @@ Phase 5 adds an offline eval suite, a load test, a percentage rollout and daily 
 #### Rollout runbook
 
 1. **Before switching on:**
-   - Set the provider keys, `ASSISTANT_MODEL`, `ASSISTANT_EMBEDDING_MODEL` and prices.
+   - Set the provider keys, `ASSISTANT_MODEL`, `ASSISTANT_EMBEDDING_MODEL` and prices, and a spending limit in the provider's own console.
+   - Decide how long conversations are kept (`ASSISTANT_RETENTION_DAYS`), and say so in the privacy page.
    - Run `reindex_posts --all`.
    - Run `run_assistant_evals --model <the production model> --judge-model <a strong model>` and keep its `--output` JSON as the baseline. Do not continue unless the gates pass (≥90% overall, 100% injection).
    - Run the load test against staging with the offline model and size the number of Daphne processes from the turns/s figure.

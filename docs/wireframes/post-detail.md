@@ -2,7 +2,7 @@
 
 **Template:** `templates/blog/post_detail.html` + `templates/partials/post_engagement.html` (included as `#ig-engagement`)
 **Route:** `/post/<slug>/` (`blog.views.posts.post_detail`, name=`post_detail`)
-**Users/roles:** Public for published posts; the author or anyone with `blog.change_post` may view an unpublished post via this same URL (`blog.services.posts.can_view_post`); anyone else gets `HttpResponseForbidden`.
+**Users/roles:** Public for published posts; the author or anyone with `blog.change_post` may view an unpublished post via this same URL (`blog.permissions.can_view_post`); anyone else gets the same 404 as for a post that does not exist.
 
 ## Wireframe
 
@@ -27,7 +27,7 @@
 |  |------------------------------------------------------------|   |
 |  |  Excerpt (caption style)                                       ||
 |  |                                                                | |
-|  |  Full body content (CKEditor HTML, rendered |safe)              |
+|  |  Full body content (sanitised on save and on output)            |
 |  +--------------------------------------------------------+       |
 |                                                                    |
 |  #ig-comments                                                      |
@@ -68,16 +68,12 @@
 
 **On submit:** anonymous users are redirected to login rather than seeing a form-level error (the form is simply not rendered for them). On success, redirects back to `post_detail` (POST-redirect-GET pattern), so the page reloads with the new comment visible.
 
-**No delete-comment control exists in this template** — even though `blog.views.comments.delete_comment` exists in the codebase, it has no URL registered in `blog/urls.py` and nothing links to it. This should be treated as dead/incomplete functionality, not a documented feature.
+One's own comments have a "Delete" button (POST to `delete_comment`). Comments are shown 50 per page.
 
 ## View counting
 
-Every request to this view increments `Post.views` atomically (`F("views") + 1`), with no deduplication (e.g. no per-session/per-IP throttling) — reloading the page repeatedly increments the count every time.
+`Post.views` is increased atomically (`F("views") + 1`), at most once per reader (account or source address) and post in a time window, and only for published posts. Previews and `HEAD` requests do not count.
 
 ## SEO
 
 This template overrides `base.html`'s SEO blocks with post-specific Open Graph/Twitter Card meta tags, a canonical URL, and a dynamic OG image sourced from `post.featured_image` when present.
-
-## Status badge caveat
-
-The template includes a badge branch for a `"pending"` status value that does not appear in `Post.STATUS` choices anywhere else in the codebase (the real values are `draft`/`in_review`/`needs_changes`/`approved`/`published`) — likely stale, dead conditional code rather than a real state a post can be in.

@@ -115,28 +115,32 @@ class ChatMessagesViewTests(ChatBaseTestCase):
         self.assertEqual(len(data["messages"]), 1)
         self.assertEqual(data["messages"][0]["message"], "Hello, need help")
 
-    def test_support_agent_can_view_messages(self):
+    def test_assigned_support_agent_can_view_messages(self):
+        ChatSession.objects.filter(pk=self.session.pk).update(agent=self.agent)
         _login_and_verify(self.client, "agent", "Password123!", self.agent_device)
         response = self.client.get(
             reverse("chat_messages", kwargs={"session_id": self.session.id})
         )
         self.assertEqual(response.status_code, 200)
 
-    def test_unrelated_user_forbidden(self):
+    # A chat of somebody else and one that does not exist (below) give the
+    # same answer (OBS-01).
+
+    def test_unrelated_user_gets_404(self):
         self.client.login(username="other", password="Password123!")
         response = self.client.get(
             reverse("chat_messages", kwargs={"session_id": self.session.id})
         )
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
 
-    def test_anonymous_forbidden_even_for_a_visitorless_chat(self):
+    def test_anonymous_gets_404_even_for_a_visitorless_chat(self):
         # Chats from the retired anonymous widget have no visitor; an
         # anonymous browser must not match them.
         orphan = ChatSession.objects.create(visitor_name="Anon Visitor")
 
         for session in (self.session, orphan):
             response = self.client.get(reverse("chat_messages", kwargs={"session_id": session.id}))
-            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.status_code, 404)
 
     def test_missing_session_404(self):
         response = self.client.get(reverse("chat_messages", kwargs={"session_id": 999999}))
@@ -164,15 +168,18 @@ class CloseChatViewTests(ChatBaseTestCase):
         self.session.refresh_from_db()
         self.assertEqual(self.session.status, "closed")
 
-    def test_unrelated_user_and_anonymous_forbidden(self):
+    def test_unrelated_user_and_anonymous_get_404(self):
         self.assertEqual(
-            self.client.post(reverse("chat_close", kwargs={"session_id": self.session.id})).status_code, 403,
+            self.client.post(reverse("chat_close", kwargs={"session_id": self.session.id})).status_code, 404,
         )
         self.client.login(username="other", password="Password123!")
         response = self.client.post(reverse("chat_close", kwargs={"session_id": self.session.id}))
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 404)
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.status, "open")
 
-    def test_agent_can_close_session(self):
+    def test_assigned_agent_can_close_session(self):
+        ChatSession.objects.filter(pk=self.session.pk).update(agent=self.agent)
         _login_and_verify(self.client, "agent", "Password123!", self.agent_device)
         response = self.client.post(reverse("chat_close", kwargs={"session_id": self.session.id}))
         self.assertEqual(response.status_code, 200)
@@ -220,13 +227,21 @@ class SupportChatRoomViewTests(ChatBaseTestCase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_agent_can_view_room_and_messages_marked_read(self):
+    def test_assigned_agent_can_view_room_and_mark_messages_read(self):
+        ChatSession.objects.filter(pk=self.session.pk).update(agent=self.agent)
         _login_and_verify(self.client, "agent", "Password123!", self.agent_device)
         response = self.client.get(
             reverse("support_chat_room", kwargs={"session_id": self.session.id})
         )
         self.assertEqual(response.status_code, 200)
         message = ChatMessage.objects.get(session=self.session)
+        self.assertFalse(message.is_read)  # a GET changes nothing (N-08)
+
+        response = self.client.post(
+            reverse("support_chat_read", kwargs={"session_id": self.session.id})
+        )
+        self.assertEqual(response.json(), {"marked": 1})
+        message.refresh_from_db()
         self.assertTrue(message.is_read)
 
     def test_missing_session_404(self):
@@ -244,7 +259,7 @@ class SocketAuthorisationTests(TransactionTestCase):
         self.visitor = User.objects.create_user(username="visitor", password="Password123!")
         self.agent = User.objects.create_user(username="agent", password="Password123!", role="editor")
         self.device = TOTPDevice.objects.create(user=self.agent, name="test-device", confirmed=True)
-        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="visitor")
+        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="visitor", agent=self.agent)
         self.room = f"/ws/chat/{self.chat.id}/"
 
     async def assert_rejected(self, session):

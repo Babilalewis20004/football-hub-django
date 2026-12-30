@@ -19,8 +19,7 @@
 |   | Title    |  | Title    |  | Title    |                        |
 |   | [ Read ] |  | [ Read ] |  | [ Read ] |                        |
 |   +----------+  +----------+  +----------+                        |
-|   ... (paginated, 10 per page — pagination controls presence not   |
-|        independently confirmed in the template markup itself)     |
+|   ... (paginated, 10 per page)                                     |
 | {% else %}                                                        |
 |   "No results found."                                              |
 | {% endif %}                                                       |
@@ -39,8 +38,9 @@ Only published posts are searchable; draft/in-review/unapproved content never ap
 
 ## Validation / logging
 
-- An empty query renders the page with no results (not an error) and logs the empty submission.
-- Search terms containing SQL-injection-style keywords (`drop`, `delete`, `union`, `sql`, `--`, `;`) trigger a **security log entry only** (`logs/security.log`) — this is purely observational logging, not a WAF or input filter; the query itself is always safely parameterized through the Django ORM regardless of these terms, so this has no effect on search results.
+- An empty query renders the page with no results (not an error).
+- Queries are cut to 100 characters, and limited per minute and address (429 above that).
+- The text of a query is not logged, only its length and the number of results. It always reaches the database as a parameter, through the Django ORM.
 
 ## Robots
 

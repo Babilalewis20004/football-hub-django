@@ -4,6 +4,8 @@ verification, recovery codes, the mandatory-for-privileged-roles gate
 (users.twofactor / users.middleware.TwoFactorEnforcementMiddleware), and
 the related admin/profile management surfaces.
 """
+import time
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
@@ -13,6 +15,7 @@ from django_otp.oath import totp as raw_totp
 from django_otp.plugins.otp_static.models import StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
+from . import fresh_mfa, grants
 from .tests import _solved_captcha
 from .twofactor import generate_recovery_codes, user_has_2fa_enabled
 
@@ -35,6 +38,10 @@ def _mark_session_verified(client, device):
     """
     session = client.session
     session[DEVICE_ID_SESSION_KEY] = device.persistent_id
+    # A real verification also stamps the time (users.fresh_mfa); the
+    # simulated one does the same, so privileged admin actions in tests see
+    # a just-verified session, as they would right after a real sign-in.
+    session[fresh_mfa.SESSION_KEY] = int(time.time())
     session.save()
 
 
@@ -61,6 +68,20 @@ class TwoFactorEnrollmentTests(TestCase):
             },
         )
 
+    def _authorise(self):
+        """
+        W1-B (TM-26): a password-only session no longer reaches the secret.
+        An administrator issues a one-time enrollment code (the
+        `mfa_enrollment issue` command calls grants.issue the same way) and
+        the user redeems it in this session before setup is shown.
+        """
+        _, token = grants.issue(
+            self.user, grants.ENROLL_MFA, grants.Grant.CHANNEL_OPERATOR,
+            minutes=grants.enrollment_minutes(), operator="operator:test", reason="test enrollment",
+        )
+        response = self.client.post(self.setup_url, {"enrollment_code": token})
+        self.assertRedirects(response, self.setup_url, fetch_redirect_response=False)
+
     def test_privileged_login_redirects_to_setup(self):
         response = self._login()
         self.assertRedirects(response, self.setup_url)
@@ -80,6 +101,7 @@ class TwoFactorEnrollmentTests(TestCase):
 
     def test_setup_page_renders_qr_code_and_manual_key(self):
         self._login()
+        self._authorise()
         # The pending device is created lazily, the first time the setup
         # page itself is loaded - a bare login redirect doesn't create it.
         response = self.client.get(self.setup_url)
@@ -98,6 +120,7 @@ class TwoFactorEnrollmentTests(TestCase):
 
     def test_valid_code_confirms_device_and_issues_recovery_codes(self):
         self._login()
+        self._authorise()
         self.client.get(self.setup_url)
         device = TOTPDevice.objects.get(user=self.user, confirmed=False)
         code = _code_for(device)
@@ -115,6 +138,7 @@ class TwoFactorEnrollmentTests(TestCase):
 
     def test_enrollment_unblocks_access_to_other_pages(self):
         self._login()
+        self._authorise()
         self.client.get(self.setup_url)
         device = TOTPDevice.objects.get(user=self.user, confirmed=False)
         self.client.post(self.setup_url, {"code": _code_for(device)})
@@ -124,6 +148,7 @@ class TwoFactorEnrollmentTests(TestCase):
 
     def test_invalid_code_does_not_confirm_device(self):
         self._login()
+        self._authorise()
         response = self.client.post(self.setup_url, {"code": "000000"})
 
         self.assertContains(response, "Incorrect code")
@@ -239,34 +264,37 @@ class VoluntaryTwoFactorManagementTests(TestCase):
         return device
 
     def test_reader_can_disable_2fa_with_correct_password(self):
-        self._enable_2fa(self.reader)
+        # W1-B: disabling also needs a current code from the existing
+        # factor (fresh authentication plus the factor being removed).
+        device = self._enable_2fa(self.reader)
 
-        response = self.client.post(self.disable_url, {"password": PASSWORD})
+        response = self.client.post(self.disable_url, {"password": PASSWORD, "code": _code_for(device)})
 
         self.assertRedirects(response, self.profile_url)
         self.assertFalse(user_has_2fa_enabled(self.reader))
 
     def test_disable_requires_correct_password(self):
-        self._enable_2fa(self.reader)
+        device = self._enable_2fa(self.reader)
 
-        self.client.post(self.disable_url, {"password": "wrong-password"})
+        self.client.post(self.disable_url, {"password": "wrong-password", "code": _code_for(device)})
 
         self.assertTrue(user_has_2fa_enabled(self.reader))
 
     def test_privileged_role_cannot_disable_2fa(self):
-        self._enable_2fa(self.editor)
+        device = self._enable_2fa(self.editor)
 
-        self.client.post(self.disable_url, {"password": PASSWORD})
+        self.client.post(self.disable_url, {"password": PASSWORD, "code": _code_for(device)})
 
         self.assertTrue(user_has_2fa_enabled(self.editor))
 
     def test_regenerate_recovery_codes_invalidates_old_ones(self):
-        self._enable_2fa(self.reader)
+        # W1-B: regeneration also needs a current authenticator code.
+        device = self._enable_2fa(self.reader)
         old_codes = set(
             StaticToken.objects.filter(device__user=self.reader).values_list("token", flat=True)
         )
 
-        response = self.client.post(self.regenerate_url, {"password": PASSWORD})
+        response = self.client.post(self.regenerate_url, {"password": PASSWORD, "code": _code_for(device)})
 
         self.assertEqual(response.status_code, 200)
         new_codes = set(response.context["recovery_codes"])
@@ -277,12 +305,12 @@ class VoluntaryTwoFactorManagementTests(TestCase):
         )
 
     def test_regenerate_requires_correct_password(self):
-        self._enable_2fa(self.reader)
+        device = self._enable_2fa(self.reader)
         old_codes = set(
             StaticToken.objects.filter(device__user=self.reader).values_list("token", flat=True)
         )
 
-        self.client.post(self.regenerate_url, {"password": "wrong-password"})
+        self.client.post(self.regenerate_url, {"password": "wrong-password", "code": _code_for(device)})
 
         current_codes = set(
             StaticToken.objects.filter(device__user=self.reader).values_list("token", flat=True)
@@ -294,11 +322,16 @@ class AdminTwoFactorManagementTests(TestCase):
     """Django-admin visibility into, and control over, users' 2FA state."""
 
     def setUp(self):
-        # role='reader' keeps this acting account itself outside the
-        # mandatory-2FA gate, so the test can focus purely on the admin
-        # action's effect on the *managed* user's devices.
+        # W1-B: is_superuser is now inside the mandatory-2FA gate whatever
+        # the role field says (before W1-B a role='reader' superuser was
+        # exempt, which is what this fixture used to rely on). The acting
+        # account therefore has its own confirmed device and a verified
+        # session, exactly as a real administrator would.
         self.superuser = User.objects.create_superuser(
             username="superadmin", email="admin@example.com", password=PASSWORD, role="reader"
+        )
+        self.superuser_device = TOTPDevice.objects.create(
+            user=self.superuser, name="admin-authenticator", confirmed=True
         )
         self.editor = User.objects.create_user(
             username="editoruser", password=PASSWORD, role="editor"
@@ -306,19 +339,32 @@ class AdminTwoFactorManagementTests(TestCase):
         TOTPDevice.objects.create(user=self.editor, confirmed=True)
         generate_recovery_codes(self.editor)
 
-    def test_changelist_shows_2fa_columns(self):
+    def _login_verified(self):
         self.client.login(username="superadmin", password=PASSWORD)
+        _mark_session_verified(self.client, self.superuser_device)
+
+    def test_changelist_shows_2fa_columns(self):
+        self._login_verified()
         response = self.client.get(reverse("admin:users_customuser_changelist"))
         self.assertEqual(response.status_code, 200)
 
-    def test_reset_action_wipes_totp_and_recovery_devices(self):
+    def test_unverified_superuser_is_sent_to_verify_before_the_admin(self):
         self.client.login(username="superadmin", password=PASSWORD)
+        response = self.client.get(reverse("admin:users_customuser_changelist"))
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response["Location"].startswith(reverse("two_factor_verify")))
+
+    def test_reset_view_wipes_totp_and_recovery_devices(self):
+        # The unaudited bulk action was replaced (W1-B) by a per-account view
+        # that needs a reason and the acting superuser's password and code.
+        self._login_verified()
 
         response = self.client.post(
-            reverse("admin:users_customuser_changelist"),
+            reverse("admin:users_customuser_reset_mfa", args=[self.editor.pk]),
             {
-                "action": "reset_two_factor_enrollment",
-                "_selected_action": [str(self.editor.pk)],
+                "reason": "Lost phone, identity confirmed by video call",
+                "password": PASSWORD,
+                "code": _code_for(self.superuser_device),
             },
             follow=True,
         )
@@ -327,4 +373,21 @@ class AdminTwoFactorManagementTests(TestCase):
         self.assertFalse(user_has_2fa_enabled(self.editor))
         self.assertEqual(
             StaticToken.objects.filter(device__user=self.editor).count(), 0
+        )
+
+    def test_removed_bulk_action_no_longer_resets(self):
+        self._login_verified()
+
+        self.client.post(
+            reverse("admin:users_customuser_changelist"),
+            {
+                "action": "reset_two_factor_enrollment",
+                "_selected_action": [str(self.editor.pk)],
+            },
+            follow=True,
+        )
+
+        self.assertTrue(user_has_2fa_enabled(self.editor))
+        self.assertEqual(
+            StaticToken.objects.filter(device__user=self.editor).count(), 10
         )

@@ -63,7 +63,7 @@
             addRow(data.session_id, data.visitor_name, { fromAssistant: true, preview: data.reason });
         } else if (data.type === 'chat.notify') {
             bumpRow(data.session_id);
-        } else if (data.type === 'session.closed') {
+        } else if (data.type === 'session.closed' || (data.type === 'session.claimed' && !data.visible)) {
             const row = list.querySelector(`[data-session-id="${data.session_id}"]`);
             if (row) row.remove();
         }

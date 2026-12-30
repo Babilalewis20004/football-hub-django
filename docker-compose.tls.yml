@@ -1,0 +1,51 @@
+# Hardened start, part 3 of 3: HTTPS on this host (consolidated brief J). See
+# docker-compose.prod.yml for the whole command.
+#
+# Expects ./.tls/fullchain.pem and ./.tls/privkey.pem (never commit them:
+# .tls/ is git-ignored) and, in .env, ACCOUNT_EMAIL_ORIGIN=https://<host> and
+# the host in ALLOWED_HOSTS. docs/docker.md shows how to make a certificate
+# for this machine only.
+#
+# The settings here are the application's own defaults; naming them keeps a
+# leftover False in .env or in the shell from switching one off. If something
+# is still wrong or missing (DEBUG, key files, HSTS, the origin), the
+# containers refuse to start and say what (core.checks, `manage.py
+# preflight`).
+
+x-https: &https
+  TRUST_X_FORWARDED_PROTO: "True"
+  SECURE_SSL_REDIRECT: "True"
+  SESSION_COOKIE_SECURE: "True"
+  CSRF_COOKIE_SECURE: "True"
+  # Five minutes to begin with; 31536000 once HTTPS is known to work. Sent on
+  # HTTPS responses only. Browsers apply it to every port of the host name.
+  SECURE_HSTS_SECONDS: ${SECURE_HSTS_SECONDS:-300}
+
+# The database connection is encrypted too, or refused. A data volume older
+# than docker/postgres/initdb/20-tls.sh needs that script once: see there.
+x-db-tls: &db-tls
+  DB_SSLMODE: require
+
+services:
+  web:
+    environment:
+      <<: [*https, *db-tls]
+      SECURE_HSTS_INCLUDE_SUBDOMAINS:
+      SECURE_HSTS_PRELOAD:
+  worker:
+    environment:
+      <<: [*https, *db-tls]
+  migrate:
+    environment:
+      <<: *db-tls
+  ops:
+    environment:
+      <<: *db-tls
+  nginx:
+    volumes:
+      - ./docker/nginx/tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./.tls:/etc/nginx/tls:ro
+      - media_data:/app/media:ro
+    ports: !override
+      - "${NGINX_HTTP_BIND:-127.0.0.1}:80:80"
+      - "${NGINX_HTTPS_BIND:-127.0.0.1}:443:443"

@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.core.checks import Error, register
 
+from .guardrails import STREAM_LOCK_SECONDS
 from .loadtest import LOADTEST_MODEL
 from .models import EMBEDDING_DIMENSIONS
 
@@ -44,6 +45,16 @@ def check_embedding_settings(app_configs, **kwargs):
             hint='Set ASSISTANT_ALLOW_LOADTEST_MODEL=True for a load-test deployment, '
                  'or configure a real model.',
             id='assistant.E004',
+        ))
+
+    # A reservation must outlive the call it covers, and the stream lock the
+    # stream, or a slow turn is charged as if its process had died (IR-04).
+    longest = max(settings.ASSISTANT_TURN_TIMEOUT_SECONDS, settings.ASSISTANT_REQUEST_TIMEOUT_SECONDS)
+    if not 0 < longest < min(settings.ASSISTANT_RESERVATION_TTL_SECONDS, STREAM_LOCK_SECONDS):
+        errors.append(Error(
+            'ASSISTANT_TURN_TIMEOUT_SECONDS and ASSISTANT_REQUEST_TIMEOUT_SECONDS must be positive and shorter '
+            f'than ASSISTANT_RESERVATION_TTL_SECONDS and the stream lock ({STREAM_LOCK_SECONDS}s).',
+            id='assistant.E006',
         ))
 
     if not 0 <= settings.ASSISTANT_ROLLOUT_PERCENT <= 100:

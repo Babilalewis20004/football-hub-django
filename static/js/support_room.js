@@ -48,6 +48,22 @@
         endBtn.disabled = true;
     }
 
+    // Read receipts are a request of their own: opening the page changes
+    // nothing. Sent while somebody can see the chat, not from a hidden tab.
+    let unread = true;
+
+    function markRead() {
+        if (!unread || document.visibilityState !== 'visible') return;
+        unread = false;
+        fetch(root.dataset.readUrl, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'X-CSRFToken': csrfToken() },
+        }).then((res) => { if (!res.ok) unread = true; }, () => { unread = true; });
+    }
+
+    document.addEventListener('visibilitychange', markRead);
+    markRead();
     scrollToBottom();
 
     const socket = new WebSocket(`${wsScheme}://${window.location.host}/ws/chat/${sessionId}/`);
@@ -55,7 +71,12 @@
     socket.addEventListener('message', (event) => {
         const data = JSON.parse(event.data);
         renderMessage(data);
-        if (data.system) markClosed();
+        if (data.system) {
+            markClosed();
+        } else if (!data.is_staff_message) {
+            unread = true;
+            markRead();
+        }
     });
 
     form.addEventListener('submit', (e) => {
@@ -71,6 +92,9 @@
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'X-CSRFToken': csrfToken() },
-        }).then(() => markClosed());
+        }).then((res) => {
+            if (res.ok) markClosed();
+            else statusEl.textContent = 'The chat could not be closed. Reload the page and try again.';
+        }, () => { statusEl.textContent = 'The chat could not be closed. Check your connection.'; });
     });
 })();

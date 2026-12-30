@@ -14,7 +14,8 @@ from assistant.agent import agent
 from assistant.models import Conversation, Message
 from chat.models import ChatMessage, ChatSession
 from chat.socket_testing import anonymous_session, connect, logged_in_session
-from chat.services import DEFAULT_HANDOFF_MESSAGE, HANDOFF_REASON_MAX, create_handoff
+from chat.permissions import claim_session
+from chat.services import DEFAULT_HANDOFF_MESSAGE, HANDOFF_REASON_MAX, PREVIEW_CHARS, create_handoff
 
 from .agent_helpers import ENABLED, read_stream, reset_cache, tool_returns
 
@@ -62,7 +63,25 @@ class CreateHandoffTests(TestCase):
         self.assertEqual([p['type'] for p in sent], ['handoff.requested', 'unread.count'])
         self.assertEqual(sent[0]['session_id'], session.id)
         self.assertEqual(sent[0]['reason'], 'My account is locked')
-        self.assertEqual(sent[1]['count'], 1)
+        # Each inbox counts for itself what its agent may see.
+        self.assertNotIn('count', sent[1])
+
+    def test_the_inbox_hears_only_the_beginning_of_the_reason(self):
+        with mock.patch('chat.services.notify_support') as notify, \
+                self.captureOnCommitCallbacks(execute=True):
+            session, _ = create_handoff(self.conversation, reason='long ' * 60)
+
+        self.assertEqual(notify.call_args_list[0].args[0]['reason'], ('long ' * 60)[:PREVIEW_CHARS])
+        self.assertGreater(len(session.messages.get().body), PREVIEW_CHARS)
+
+    def test_a_character_the_database_cannot_store_is_dropped(self):
+        session, _ = create_handoff(self.conversation, reason='locked\x00 out')
+        self.assertEqual(session.messages.get().body, 'locked out')
+
+    def test_a_username_may_be_longer_than_a_chat_keeps(self):
+        reader = make_user('u' * 150)
+        session, _ = create_handoff(Conversation.objects.create(user=reader))
+        self.assertEqual((session.visitor_name, session.messages.get().sender_name), ('u' * 100, 'u' * 100))
 
     def test_is_idempotent_while_open(self):
         first, _ = create_handoff(self.conversation)
@@ -195,11 +214,14 @@ class HandoffApiTests(TestCase):
         self.assertIn('Retry-After', response)
 
     @ENABLED
-    async def test_agent_can_hand_off_when_asked(self):
+    async def test_agent_can_only_offer_a_handoff(self):
+        # Consolidated brief G (TM-16): the tool used to open the support
+        # chat itself, so injected article text could page every agent.
+        # It now only offers; the reader confirms through the endpoint.
         conversation = await Conversation.objects.acreate(user=self.reader)
         await self.async_client.aforce_login(self.reader)
 
-        model = handoff_model('Wants to change their email', "I've passed you to our team.")
+        model = handoff_model('Wants to change their email', "Press Talk to a person to reach our team.")
         with agent.override(model=model):
             response = await self.async_client.post(
                 reverse('assistant:messages', args=[conversation.id]),
@@ -211,17 +233,37 @@ class HandoffApiTests(TestCase):
         names = [name for name, _ in events]
         self.assertEqual(names[0], 'meta')
         self.assertIn('tool', names)
-        self.assertLess(names.index('handoff'), names.index('done'))
-        tool = dict(events)['tool']
-        self.assertEqual(tool['label'], 'Connecting you to our team…')
+        self.assertNotIn('handoff', names)
+        self.assertLess(names.index('handoff_offer'), names.index('done'))
+        self.assertEqual(dict(events)['tool']['label'], 'Offering to connect you to our team…')
+        self.assertEqual(dict(events)['handoff_offer']['confirm_url'], self.handoff_url(conversation))
 
-        session = await ChatSession.objects.aget(pk=dict(events)['handoff']['session_id'])
-        self.assertEqual(session.conversation_id, conversation.id)
-        self.assertEqual((await session.messages.aget()).body, 'Wants to change their email')
+        # Nothing was created or escalated by the model.
+        self.assertFalse(await ChatSession.objects.filter(conversation=conversation).aexists())
         await conversation.arefresh_from_db()
-        self.assertEqual(conversation.status, Conversation.STATUS_ESCALATED)
-        reply = await Message.objects.aget(pk=dict(events)['done']['message_id'])
-        self.assertEqual(reply.content, "I've passed you to our team.")
+        self.assertEqual(conversation.status, Conversation.STATUS_ACTIVE)
+
+        # The reader's confirmation opens it, without the model's reason.
+        confirmed = await self.post_handoff(conversation)
+        self.assertEqual(confirmed.status_code, 201)
+        session = await ChatSession.objects.aget(conversation=conversation)
+        self.assertEqual((await session.messages.aget()).body, DEFAULT_HANDOFF_MESSAGE)
+
+    @ENABLED
+    @override_settings(ASSISTANT_HANDOFFS_PER_DAY=2, ASSISTANT_RATE_LIMIT_PER_MINUTE=100)
+    async def test_daily_handoff_cap(self):
+        await self.async_client.aforce_login(self.reader)
+        conversations = [await Conversation.objects.acreate(user=self.reader) for _ in range(3)]
+
+        self.assertEqual((await self.post_handoff(conversations[0])).status_code, 201)
+        # Re-confirming an open handoff is idempotent and not counted.
+        self.assertEqual((await self.post_handoff(conversations[0])).status_code, 200)
+        self.assertEqual((await self.post_handoff(conversations[1])).status_code, 201)
+        refused = await self.post_handoff(conversations[2])
+
+        self.assertEqual((refused.status_code, json.loads(refused.content)['error']), (429, 'handoff_limit'))
+        self.assertIn('Retry-After', refused)
+        self.assertEqual(await ChatSession.objects.filter(visitor=self.reader).acount(), 2)
 
 
 class SupportViewsTests(TestCase):
@@ -241,6 +283,17 @@ class SupportViewsTests(TestCase):
                                status=Message.STATUS_COMPLETE,
                                content='Comments are moderated. <script>alert(1)</script>')
         self.session, _ = create_handoff(self.conversation, reason='Comment hidden')
+        claim_session(self.session.pk, self.agent)
+
+    def test_transcript_is_not_shown_before_the_chat_is_claimed(self):
+        ChatSession.objects.filter(pk=self.session.pk).update(agent=None)
+
+        response = self.client.get(reverse('support_chat_room', args=[self.session.id]))
+
+        self.assertContains(response, 'Claim chat')
+        self.assertContains(response, 'Comment hidden')  # the preview
+        self.assertNotContains(response, 'Why is my comment hidden?')
+        self.assertNotContains(response, 'support-room-transcript')
 
     def test_room_shows_the_assistant_transcript_escaped(self):
         response = self.client.get(reverse('support_chat_room', args=[self.session.id]))
@@ -260,7 +313,8 @@ class SupportViewsTests(TestCase):
         self.assertNotContains(response, 'alert-dismissible')
 
     def test_room_for_a_legacy_chat_has_no_transcript(self):
-        legacy = ChatSession.objects.create(visitor_name='Visitor')  # from the retired widget
+        # from the retired widget
+        legacy = ChatSession.objects.create(visitor_name='Visitor', agent=self.agent)
 
         response = self.client.get(reverse('support_chat_room', args=[legacy.id]))
 
@@ -311,14 +365,18 @@ class HandoffSocketTests(TransactionTestCase):
 
         visitor, connected = await connect(path, self.reader_session)
         self.assertTrue(connected)
+        await sync_to_async(claim_session)(session.pk, self.agent)
         staff, connected = await connect(path, self.agent_session)
         self.assertTrue(connected)
 
         await staff.send_json_to({'message': 'Hi, I can help.'})
-        for communicator in (visitor, staff):
+        for communicator, name in ((visitor, 'Football Hub team'), (staff, 'agent')):
             received = await communicator.receive_json_from()
             self.assertEqual(received['message'], 'Hi, I can help.')
             self.assertTrue(received['is_staff_message'])
+            # The visitor learns that the team answered, not which account.
+            self.assertEqual(received['sender_name'], name)
+            self.assertNotIn('agent_id', received)
 
         await visitor.send_json_to({'message': 'Thanks!', 'sender_name': 'Spoofed'})
         received = await staff.receive_json_from()

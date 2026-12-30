@@ -30,9 +30,9 @@
 +----------------------------------------------------------------+
 ```
 
-Each row is an `<a>` to `support_chat_room` for that session's ID. Only `status='open'` sessions are listed (`chat.views.support_inbox`, `.select_related('agent', 'visitor').prefetch_related('messages')`).
+Each row is an `<a>` to `support_chat_room` for that session's ID. Only open chats are listed: an agent sees their own and the unassigned ones, a supervisor all. The preview is the first 80 characters of the last message.
 
-**Real-time behavior:** `support_inbox.js` opens `ws/chat/support/` and handles three event types without a page reload: `handoff.requested` (prepend a new row with a "From the assistant" badge and the reader's reason, built with `textContent`), `chat.notify` (bump an existing row to top + brief highlight), `session.closed` (remove the row).
+**Real-time behavior:** `support_inbox.js` opens `ws/chat/support/` and handles four event types without a page reload: `handoff.requested` (prepend a new row with a "From the assistant" badge and the reader's reason, built with `textContent`), `chat.notify` (bump an existing row to top + brief highlight), `session.claimed` (another agent took it: remove the row, or show who has it to supervisors), `session.closed` (remove the row).
 
 ## Support Chat Room
 
@@ -61,9 +61,11 @@ Each row is an `<a>` to `support_chat_room` for that session's ID. Only `status=
 +----------------------------------------------------------------+
 ```
 
-**Side effect on page load:** opening this view marks all unread visitor messages in this session as read and broadcasts an updated unread-count to `support_agents` — so opening a chat clears its own unread badge contribution immediately.
+**Claiming:** an unassigned chat shows a claim page first (`support_claim.html`): the visitor's name, the beginning of the last message and a "Claim chat" button. Only after claiming can an agent read the messages and the assistant transcript. One's own request for help cannot be claimed.
 
-**Assignment:** if no agent is yet assigned to this session, connecting to the WebSocket here assigns the current staff user as `ChatSession.agent` (`ChatConsumer.connect()`).
+**Read receipts:** opening the page changes nothing. While the assigned agent has the chat in view, the page sends a POST request that marks the visitor's messages as read and updates the unread badges.
+
+**Supervisors** (role `admin`, or a superuser) can open every chat without claiming it. Looking into one that is assigned to somebody else is recorded and does not mark its messages as read.
 
 ## Unread badge (embedded in the global masthead, staff only)
 
@@ -84,4 +86,4 @@ This badge script opens its own independent WebSocket to `ws/chat/support/` — 
 |---|---|
 | View support inbox / room (HTTP) | `chat.permissions.support_agent_required` → `@login_required` + `role in ('admin', 'editor')`, else `PermissionDenied` (403) |
 | Connect to `ws/chat/support/` | Same role check inside `SupportInboxConsumer.connect()` |
-| Connect to `ws/chat/<id>/` as staff | Any support agent may join any session's room (no per-session assignment restriction on who *can* join, only who gets auto-assigned as `agent`) |
+| Connect to `ws/chat/<id>/` as staff | The agent the chat is assigned to, or a supervisor. `CHAT_SUPPORT_SCOPE=all` opens every chat to every agent |

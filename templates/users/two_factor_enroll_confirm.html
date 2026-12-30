@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+
+{% block title %}Confirm Two-Factor Setup | Football Hub{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+<div class="login-wrapper d-flex justify-content-center align-items-center">
+    <div class="login-box tfa-box">
+        <h2 class="login-title">Continue Two-Factor Setup</h2>
+        {% if has_token %}
+        <p class="login-subtitle">Continue to set up your authenticator in this browser session.</p>
+        <form method="POST">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-login w-100 mt-2">Continue</button>
+        </form>
+        {% else %}
+        <p class="login-subtitle">This setup link has already been used or is not valid. Request a new one.</p>
+        <a href="{% url 'two_factor_setup' %}" class="btn btn-login w-100 mt-2">Back to setup</a>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

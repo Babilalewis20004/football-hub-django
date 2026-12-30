@@ -1,0 +1,52 @@
+{% extends "admin/base_site.html" %}
+{% load i18n admin_urls %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+<a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
+&rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+&rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+&rsaquo; <a href="{% url opts|admin_urlname:'change' target.pk %}">{{ target.username }}</a>
+&rsaquo; Reset MFA
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <p>
+    Resetting MFA for <strong>{{ target.username }}</strong>
+    ({% if target_has_mfa %}has an authenticator{% else %}has no authenticator{% endif %})
+    removes their authenticators and recovery codes, revokes any pending enrollment
+    authorisation, and signs out all of their sessions, including open chat connections.
+  </p>
+  <p>
+    It grants nothing: to use the account again they must enroll a new authenticator with a
+    new enrollment authorisation (an operator code for privileged accounts). The reset is
+    recorded with your account, the reason, and the time.
+  </p>
+
+  {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+
+  <form method="post" autocomplete="off">
+    {% csrf_token %}
+    <fieldset class="module aligned">
+      <div class="form-row">
+        <label class="required" for="reason">Reason (at least {{ min_reason }} characters):</label>
+        <input type="text" name="reason" id="reason" maxlength="200" size="60" required>
+      </div>
+      <div class="form-row">
+        <label class="required" for="password">Your password:</label>
+        <input type="password" name="password" id="password" autocomplete="current-password" required>
+      </div>
+      <div class="form-row">
+        <label class="required" for="code">Your current authentication code:</label>
+        <input type="text" name="code" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="40" required>
+      </div>
+    </fieldset>
+    <div class="submit-row">
+      <input type="submit" class="default" value="Reset MFA">
+      <a href="{% url opts|admin_urlname:'change' target.pk %}" class="closelink">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

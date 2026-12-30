@@ -14,12 +14,15 @@ class Category(models.Model):
     def save(self, *args, **kwargs):
         if not self.slug:
             # Empty for names with no ASCII letters or digits; see Post.save.
-            base_slug = slugify(self.name) or "category"
+            max_length = self._meta.get_field("slug").max_length
+            base_slug = (slugify(self.name) or "category")[:max_length].strip("-") or "category"
             slug = base_slug
             counter = 1
 
             while Category.objects.filter(slug=slug).exists():
-                slug = f"{base_slug}-{counter}"
+                suffix = f"-{counter}"
+                # Names are up to 100 characters, the slug column 50 (OI-5).
+                slug = f"{base_slug[:max_length - len(suffix)].rstrip('-')}{suffix}"
                 counter += 1
 
             self.slug = slug

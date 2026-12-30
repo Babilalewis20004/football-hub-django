@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 
 {% block title %}Posts tagged "{{ tag.name }}" | Football Hub{% endblock %}
-{% block meta_description %}Football Hub articles tagged "{{ tag.name }}".{% endblock %}
+{% block meta_description %}Football Hub articles tagged &quot;{{ tag.name }}&quot;.{% endblock %}
 
 {% block content %}
 
@@ -53,10 +53,10 @@
 
         </div>
     </div>
-    {% empty %}
-        <p class="text-muted">No posts found for this tag.</p>
     {% endfor %}
 
 </div>
+
+{% include "components/pagination.html" with page_obj=posts %}
 
 {% endblock %}

@@ -56,15 +56,17 @@ Every entry below is confirmed either in `requirements.txt`/`requirements-dev.tx
 |---|---|---|
 | Django auth (`django.contrib.auth`) | Bundled with Django | Base authentication/authorization, `Group`/`Permission` model |
 | django-otp | 1.7.0 | TOTP 2FA (`otp_totp` plugin) and recovery codes (`otp_static` plugin) |
+| cryptography | 51.0.1 | AES-256-GCM for the stored authenticator seeds (`users/mfa_secrets.py`) |
+| nh3 | 0.3.6 | HTML allowlist for post content and assistant replies |
 | django-simple-captcha | 0.7.0 | CAPTCHA challenges on login/registration |
-| django-csp | 4.0 | Content-Security-Policy header management (Report-Only mode — see [security-architecture.md](security-architecture.md)) |
+| django-csp | 4.0 | Content-Security-Policy header, enforced unless `DEBUG` is on (see [CSP_NOTES.md](../security/csp/CSP_NOTES.md)) |
 | Django's password hashing | Bundled (PBKDF2 default) | Password storage |
 
 ## Content
 
 | Technology | Version (pinned) | Role |
 |---|---|---|
-| django-ckeditor | 6.7.2 | Rich-text editor widget for `Post.content` (bundles CKEditor 4.22.1 — flagged EOL by `manage.py check`, see [security-architecture.md](security-architecture.md)) |
+| django-prose-editor | 0.32.0 | Rich-text editor widget for `Post.content`; its output is cleaned on the server |
 | django-taggit | 6.1.0 | Free-form post tagging |
 | django-crispy-forms | 2.3 | Form rendering helper (`{{ form\|crispy }}`, used by password-reset templates) |
 | crispy-bootstrap5 | 2025.4 | Bootstrap 5 template pack for crispy-forms |
@@ -73,7 +75,7 @@ Every entry below is confirmed either in `requirements.txt`/`requirements-dev.tx
 
 | Technology | Version (pinned) | Role |
 |---|---|---|
-| python-telegram-bot | 22.8 | Sends a one-way "new post published" announcement to a Telegram channel (`blog/services/telegram.py`); optional, disabled unless `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHANNEL_ID` are set |
+| python-telegram-bot | 22.8 | Sends a one-way "new post published" announcement to a Telegram channel (`blog/services/telegram.py`), from the worker; optional, disabled unless `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHANNEL_ID` are set |
 
 No other external API integrations (no email service beyond Django's console/SMTP backend abstraction, no SMS, no payment gateway, no third-party auth/SSO) exist in the codebase.
 
@@ -91,7 +93,7 @@ No other external API integrations (no email service beyond Django's console/SMT
 | Technology | Version (pinned) | Role |
 |---|---|---|
 | Gunicorn | 23.0.0 | WSGI server dependency — present in `requirements.txt`, retained (not removed) but **not invoked** in the Docker setup; the ASGI production command is `daphne`, run directly by `docker/entrypoint.sh`. See `docs/docker.md` and `deployment-architecture.md`. |
-| Daphne | 4.2.3 | ASGI server — required to serve WebSocket traffic; also listed under Real-time above. Production start command: `daphne -b 0.0.0.0 -p 8000 config.asgi:application` |
+| Daphne | 4.2.3 | ASGI server — required to serve WebSocket traffic; also listed under Real-time above. Production start command: `python -m config.daphne_server -b 0.0.0.0 -p 8000 config.asgi:application` |
 | WhiteNoise | 6.9.0 | Serves static files directly from the Django/ASGI process (`whitenoise.middleware.WhiteNoiseMiddleware`) |
 | Docker | **Used**, as of this Dockerization — `Dockerfile`, `docker-compose.yml`, `docker-compose.override.yml` (dev), `docker-compose.prod.yml`, `docker/entrypoint.sh`, `docker/nginx/default.conf`, `.dockerignore`. See `docs/docker.md`. | n/a |
 | CI | **Security pipeline only** — `.github/workflows/security.yml` (SAST, dependency, secret and container scanning, plus the test suite) and `codeql.yml`. No deploy job; see [docs/security.md](../security.md). | n/a |

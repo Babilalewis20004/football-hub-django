@@ -2,10 +2,14 @@
 .git
 .gitignore
 
-# Secrets — never baked into the image; injected at runtime via
-# docker-compose's env_file/environment instead.
+# Secrets — never baked into the image. At runtime docker-compose.yml hands
+# each service the settings and secret files listed for it.
+# .dockerignore patterns match from the context root only, so the **/
+# forms are what keep nested copies (config/.env, docker/.env) out.
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
 
 # Local virtual environments
@@ -40,6 +44,16 @@ Thumbs.db
 # Docs / non-runtime project files (not needed inside the image)
 docs/
 *.md
+# Security assessment reports describe weaknesses: never ship them.
+*.pdf
 
 # Claude Code project metadata
 .claude/
+
+# Local Compose secrets: mounted at runtime, never baked into an image.
+.secrets/
+# TLS certificate and key for docker-compose.tls.yml
+.tls/
+
+# Database/media backups - never baked into an image
+backups/

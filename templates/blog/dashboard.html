@@ -32,6 +32,7 @@
                         </div>
                     {% endfor %}
                 </div>
+                {% include "components/pagination.html" with page_obj=user_posts page_param="posts" %}
             {% else %}
                 <p class="text-muted">You haven't written any posts yet.</p>
             {% endif %}
@@ -50,6 +51,7 @@
                         </div>
                     {% endfor %}
                 </div>
+                {% include "components/pagination.html" with page_obj=bookmarks page_param="saved" %}
             {% else %}
                 <p class="text-muted">No bookmarks yet.</p>
             {% endif %}

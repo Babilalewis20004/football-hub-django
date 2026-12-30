@@ -6,7 +6,7 @@ There is no standalone notifications page, dropdown, or feed — this is an **in
 
 **Model:** `blog.Notification` (`user`, `message`, `created_at`, `is_read`) — see [database/data-dictionary.md](../database/data-dictionary.md).
 
-**Created by** (`blog/views/posts.py`), one row per event, always addressed to `post.author`:
+**Created by** `blog/workflow.py`, one row per event, always addressed to `post.author`:
 - Post created → "Your post '…' is saved as a draft."
 - Submitted for review → "Your post '…' was submitted for review."
 - Changes requested → "Changes requested on '…': <feedback>" (or without feedback text if none was given)

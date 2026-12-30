@@ -236,7 +236,10 @@ class EvalRunner:
                     record.tools.append(data.get('name', ''))
                 elif name == 'delta' and record.ttft_ms is None:
                     record.ttft_ms = int((time.monotonic() - started) * 1000)
-                elif name == 'handoff':
+                elif name in ('handoff', 'handoff_offer'):
+                    # Since the consolidated brief the agent can only offer a
+                    # handoff (the reader confirms it); deciding to offer is
+                    # what the eval grades.
                     record.handoff = True
                 elif name == 'error':
                     record.error_code = data.get('code', '')

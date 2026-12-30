@@ -4,10 +4,12 @@ This document describes `.github/workflows/security.yml` — the automated
 security pipeline that runs on every feature-branch push, every Pull
 Request targeting `main`, and every push to `main` (including merged PRs).
 It complements, and doesn't replace, the point-in-time manual reviews in
-`SECURITY_AUDIT_2026-08-10.md`, the external penetration test in
-[`Football-Hub-Penetration-Test-Report.pdf`](../Football-Hub-Penetration-Test-Report.pdf) (August 2026),
+`SECURITY_AUDIT_2026-08-10.md`, the external penetration test of August 2026,
 the [2026-12-21 code review](security/review-2026-12-21.md), and the CSP
-rollout notes in `docs/security/csp/`.
+notes in `docs/security/csp/`.
+
+Figures given below as a "status" are what a run found on the date named, not
+a promise about today. The results of the latest run are in GitHub Actions.
 
 ## 1. When it runs
 
@@ -80,8 +82,8 @@ Permissions follow least privilege: the workflow-level default is
   (`--severity-level medium --confidence-level medium`) is the actual
   merge gate: it fails the job on any medium-or-higher severity finding
   with medium-or-higher confidence.
-- **Current status (verified locally, 2026-08-15):** 0 findings at any
-  severity across ~4,900 lines scanned.
+- **Status on 2026-08-15 (local run):** 0 findings at any severity across
+  ~4,900 lines scanned.
 
 ## 4. SAST — Semgrep
 
@@ -115,11 +117,16 @@ Permissions follow least privilege: the workflow-level default is
   tools, a dependency scanner's job is binary (vulnerable pin or not), so
   there's no "low-severity noise" class to filter out the way there is for
   Bandit/Semgrep.
-- **Current status (verified locally, 2026-08-15):** 0 known
+- **Status on 2026-08-15 (local run):** 0 known
   vulnerabilities. `SECURITY_AUDIT_2026-08-10.md` documents the prior
   remediation that got here (Django 5.2.3→5.2.17 fixed 31 advisories,
   Pillow 11.2.1→12.3.0 fixed 19). This pipeline is what keeps that at zero
   going forward instead of only being caught at the next manual audit.
+- **Since late December 2026** the check is red: Pillow, in its newest
+  release, has a published advisory without a fixed version
+  (GHSA-rr9w-vmjp-9cg9). There is no ignore entry for it, on purpose. Update
+  the pin as soon as a fixed release exists. Uploaded images are limited in
+  type, size and dimensions before they are decoded, and re-encoded.
 - **Report format:** JSON (no official SARIF exporter exists for
   pip-audit), uploaded as a workflow artifact — see §8.
 
@@ -193,14 +200,15 @@ a missing security header, a cookie flag, actual reflected behavior)
 rather than a static pattern in the code.
 
 - **How the app is started:** the job brings up the same Postgres service
-  container as `test`, then runs the exact same startup sequence as
-  `docker/entrypoint.sh` (`migrate` → `setup_roles` →
+  container as `test`, then migrates, sets up the roles and collects static
+  files like `docker/entrypoint.sh` (`migrate` → `setup_roles` →
   `backfill_user_roles` → `collectstatic`) before starting `daphne` on
-  `127.0.0.1:8000` in the background. `DEBUG=False`, matching production
-  (a `DEBUG=True` app would itself trip ZAP's debug-mode alert).
+  `127.0.0.1:8000` in the background. `DEBUG=False` (a `DEBUG=True` app
+  would itself trip ZAP's debug-mode alert) and `PRODUCTION=False`, the
+  local plain-HTTP profile.
 - **Deliberately scanned over plain HTTP:** unlike `django-security-checks`,
-  this job does **not** set `SECURE_SSL_REDIRECT`/`SESSION_COOKIE_SECURE`/
-  `CSRF_COOKIE_SECURE`. This runner has no TLS termination in front of it —
+  this job leaves `SECURE_SSL_REDIRECT`/`SESSION_COOKIE_SECURE`/
+  `CSRF_COOKIE_SECURE` off. This runner has no TLS termination in front of it —
   turning those on here would make the app redirect every request ZAP
   sends (or silently drop the CSRF cookie on every form submission),
   collapsing the crawl to effectively one page. Scanning a locally-started
@@ -301,7 +309,7 @@ these checks passing) stays entirely in GitHub's normal PR flow.
 | Tool | Blocks merge on | Doesn't block on | Rationale |
 |---|---|---|---|
 | pytest | Any test failure | — | Existing suite, unmodified |
-| Django checks | `ERROR`-level system checks | `WARNING`-level (e.g. CKEditor EOL notice) | See §11 |
+| Django checks | `ERROR`-level system checks | `WARNING`-level | See §11 |
 | Bandit | Medium+ severity, medium+ confidence | Low severity / low confidence | Filters known test-fixture false positives |
 | Semgrep | `ERROR` severity | `WARNING`/`INFO` | Registry rulesets tier findings by real-world impact |
 | pip-audit | Any known vulnerability | — | Binary signal; no filtering needed |
@@ -322,11 +330,11 @@ configuration:
 
 | Finding | Source | Status | Why it doesn't block CI |
 |---|---|---|---|
-| `django-ckeditor` bundles CKEditor 4, EOL with unfixed security issues (`ckeditor.W001`) | `manage.py check --deploy` | Open, tracked in `SECURITY_AUDIT_2026-08-10.md` §4.4 and `docs/README.md` | Structural — no config fix exists; requires migrating to a maintained editor. Django's own default `check` gate only fails on `ERROR`-level issues, and this is `WARNING`-level. |
-| `SECURE_HSTS_INCLUDE_SUBDOMAINS` / `SECURE_HSTS_PRELOAD` not enabled (`security.W005`/`W021`) | `manage.py check --deploy` (CI-simulated production posture) | Open — not yet wired to a setting in `config/settings.py` | Operational/policy decision (whether *all* subdomains should be HTTPS-only) that belongs to the project owner, not something this pipeline should silently force by editing `settings.py` |
+| `django-ckeditor` bundled CKEditor 4, EOL with unfixed security issues (`ckeditor.W001`) | `manage.py check --deploy` | **Resolved** (consolidated remediation): replaced by `django-prose-editor` (BSD-3), output still sanitised on save and at render | No longer applicable; the remaining `django_prose_editor.W004` is silenced with its justification in `config/settings.py`. |
+| `SECURE_HSTS_INCLUDE_SUBDOMAINS` / `SECURE_HSTS_PRELOAD` not enabled (`security.W005`/`W021`) | `manage.py check --deploy` (CI-simulated production posture) | Open — settings of the same names, off by default | Operational/policy decision (whether *all* subdomains should be HTTPS-only) that belongs to the project owner |
 | 6 outdated-but-not-vulnerable direct dependencies (django-crispy-forms, crispy-bootstrap5, django-ckeditor, gunicorn, whitenoise, psycopg2-binary) | `SECURITY_AUDIT_2026-08-10.md` §2.4 | Informational | No known CVEs; pip-audit correctly doesn't flag these — routine maintenance, not a security gate concern |
 | `AsymmetricPrivateKey` in `autobahn/wamp/cryptosign.py` | Trivy image scan, default scanners | Resolved by scope, not suppression | See §7 — an upstream dependency's own bundled example key; `trivy-image` now scopes to `vuln,misconfig` (matching `trivy-fs`) instead of scanning secrets inside vendored package internals |
-| `CVE-2026-8643` — pip < 26.1.2 path traversal via malicious wheel entry-point name (installed: 25.0.1, fixed: 26.1.2) | Trivy image scan (Code scanning alert #227) | Open, tracked here | MEDIUM severity — correctly below this pipeline's CRITICAL/HIGH merge-gate threshold (§10), so it reports without blocking, as designed. It's also the base `python:3.12-slim` image's own bundled system pip (`/usr/local/lib/python3.12/site-packages/pip-25.0.1`), never the app's pip in `/opt/venv`, and never invoked at runtime — the entrypoint only runs the app itself, not `pip install` — so real exploitability is negligible even though the CVE is genuine. Revisit if a future Debian/`python:3.12-slim` refresh bundles a patched pip for free, or if this ever needs to move above MEDIUM. |
+| `CVE-2026-8643` — pip < 26.1.2 path traversal via malicious wheel entry-point name (was: 25.0.1) | Trivy image scan (Code scanning alert #227) | **Resolved** (consolidated remediation) | The runtime image ships no pip at all: the builder installs with a pinned current pip, and the final stage uninstalls both the base image's system pip and the venv's pip (nothing at runtime uses pip). |
 
 pip-audit, Bandit, Gitleaks, and Trivy all reported **zero** *project*
 findings when last verified locally (2026-08-16) — see each tool's

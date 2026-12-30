@@ -4,8 +4,9 @@
 
 | From | To | On delete | related_name | Nullable | Notes |
 |---|---|---|---|---|---|
-| `Post.author` | `CustomUser` | CASCADE | `posts` | No | Deleting a user deletes all their posts |
-| `Post.category` | `Category` | CASCADE | `posts` | No | Deleting a category deletes all posts in it — **destructive**, see Issues below |
+| `Post.author` | `CustomUser` | **PROTECT** | `posts` | No | An account with posts cannot be deleted |
+| `Post.category` | `Category` | **PROTECT** | `posts` | No | A category with posts cannot be deleted |
+| `Post.approved_by`, `Post.last_edited_by` | `CustomUser` | **SET_NULL** | (none: `+`) | Yes | |
 | `Comment.post` | `Post` | CASCADE | `comments` | No | |
 | `Comment.user` | `CustomUser` | CASCADE | `comments` | No | Deleting a user deletes all their comments |
 | `Comment.parent` | `Comment` (self) | CASCADE | `replies` | Yes | One level of reply-threading is modeled at the schema level; no UI currently exposes replying |
@@ -22,6 +23,8 @@
 | `Conversation.user` | `CustomUser` | CASCADE | `assistant_conversations` | No | Account deletion removes the reader's assistant history |
 | `Message.conversation` | `Conversation` | CASCADE | `messages` | No | Readers can delete their own conversations, and with them every message |
 | `UsageEvent.user` | `CustomUser` | **SET_NULL** | (none: `+`) | Yes | Spend survives conversation and account deletion, so budgets can't be reset by deleting data |
+| `RecoveryCodeDigest.token` | `otp_static.StaticToken` | CASCADE | `recovery_digest` | No | A used or replaced code takes its digest with it |
+| `AccountSecurityEvent.actor` / `.target` | `CustomUser` | **SET_NULL** | (none: `+`) | Yes | `actor_uid` / `target_uid` keep the ids as plain numbers |
 | `LoginAttempt.username` | *(none — plain string)* | n/a | n/a | n/a | Deliberately not a FK; see [schema.md](schema.md) |
 
 ## Many-to-many relationships
@@ -43,18 +46,17 @@
 
 ## Delete-behavior implications (traced from the models, not assumed)
 
-- **Deleting a `Category` cascades to delete every `Post` in it.** There is no `SET_NULL`/`PROTECT` fallback category. This is a real risk if an editor deletes a category from Django admin while it still has published posts attached — flagged in [Issues discovered](../../README.md) at the end of the audit.
-- **Deleting a `CustomUser` who authored posts deletes all of those posts** (`Post.author` is CASCADE, not SET_NULL). Combined with `blog.views.users.delete_account` (self-service account deletion, see `users/views.py`), an author who deletes their own account also silently deletes every post they've ever published — including live, publicly-visible content — with no confirmation step calling this out specifically (the deletion confirmation only asks for a password).
+- **A `Category` or an account with posts cannot be deleted** (`PROTECT`). The admin says which posts are in the way; `delete_account` asks the user to have them reassigned or deleted first.
 - **Chat and feedback data intentionally survive user deletion** (`SET_NULL`), preserving support-history and feedback records for site operators even after an account is gone — this is the one place the schema explicitly favors data retention over cascading cleanup.
 - **Assistant data follows the reader, spend does not.** Deleting a conversation (self-service) or an account cascades to the conversation's messages, but `UsageEvent` rows only lose their user link. This is what keeps the daily token budget and the monthly spend cap honest: before `UsageEvent` existed the budgets were summed from `Message`, and deleting a conversation reset them.
-- **`LoginAttempt` rows are never automatically pruned.** The table grows indefinitely; lockout/CAPTCHA logic only ever reads the most recent `LOGIN_MAX_FAILED_ATTEMPTS` rows per username, so correctness isn't affected, but there is no retention policy or cleanup job in the codebase.
+- **Nothing is deleted by itself.** Old `LoginAttempt`, audit, usage and outbox rows, and conversations if a retention period is set, are removed by the owner's commands `prune_audit_records` and `prune_conversations`, which only report unless told to apply. See [operations-security.md](../security/operations-security.md).
 
 ## Role-derived relationships (not FKs, but structurally important)
 
 `CustomUser.role` (a plain `CharField`, not a relation) drives several cross-cutting behaviors documented in [security-architecture.md](../architecture/security-architecture.md):
 
 - `users.twofactor.TWO_FACTOR_REQUIRED_ROLES = {"admin", "editor", "author"}` — which roles must complete TOTP enrollment.
-- `users.signals.SINGLE_SESSION_ROLES = {"admin", "editor", "author"}` — which roles get their other sessions evicted on a fresh login.
+- `users.signals.SINGLE_SESSION_ROLES = {"admin", "editor", "author"}` — which roles keep a single session. A new one replaces it once it has passed the second factor.
 - `chat.models.SUPPORT_ROLES = ('admin', 'editor')` — which roles can act as live-chat support agents (`chat.permissions.is_support_agent`).
 - `users.views.PUBLIC_LOGIN_ROLES = ("editor", "author", "contributor", "reader")` — which roles are selectable on the public login form (`admin` must use `/admin/`).
 
