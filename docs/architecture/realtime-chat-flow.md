@@ -13,13 +13,13 @@ Sources: `config/asgi.py`, `chat/routing.py`, `chat/consumers.py`, `chat/views.p
 | Component | File | Role |
 |---|---|---|
 | ASGI entrypoint | `config/asgi.py` | Routes the `websocket` scope to `AllowedHostsOriginValidator(AuthMiddlewareStack(URLRouter(chat.routing.websocket_urlpatterns)))`, which checks the origin and knows the session and user. |
-| WebSocket routes | `chat/routing.py` | `ws/chat/support/` → `SupportInboxConsumer`; `ws/chat/<session_id>/` → `ChatConsumer` |
+| WebSocket routes | `chat/routing.py` | `ws/chat/support/` → `SupportInboxConsumer`; `ws/chat/<session_id>/` → `ChatConsumer`; any other path is refused |
 | Handoff service | `chat/services.py` | `create_handoff(conversation, reason=…)` locks the conversation and either returns the open chat or creates a `ChatSession` with the reason as its first message. It marks the conversation `escalated` and, after commit, sends `handoff.requested` plus `unread.count` to the support group. `release_handoff(session)` puts the conversation back to `active` when the chat closes. |
-| Ways into a handoff | `assistant/views.py`, `assistant/agent.py` | The widget's **Talk to a person** button calls `POST /assistant/conversations/<uuid>/handoff/`. The agent's `request_human_handoff(reason)` tool is the other route. Both call `create_handoff`. |
-| Visitor HTTP endpoints | `chat/views.py` | `chat_messages` returns a chat's history (GET). `close_chat` closes it (POST). Both allow only support staff or the chat's own logged-in visitor. |
-| Staff HTTP endpoints | `chat/views.py` | `support_inbox` lists open chats. `support_chat_room` shows one chat's messages plus the **assistant transcript** from before the handoff, rendered as escaped text. |
+| The way into a handoff | `assistant/views.py`, `assistant/agent.py` | The widget's **Talk to a person** button calls `POST /assistant/conversations/<uuid>/handoff/`, which calls `create_handoff`. The agent's `request_human_handoff(reason)` tool creates nothing: it offers the reader that button. |
+| Visitor HTTP endpoints | `chat/views.py` | `chat_messages` returns a chat's newest 500 messages (GET). `close_chat` closes it (POST). For the chat's own visitor, the agent it is assigned to, and supervisors; anybody else gets the 404 of a chat that does not exist. The visitor never receives an agent's name or id. |
+| Staff HTTP endpoints | `chat/views.py` | `support_inbox` lists open chats: one's own and unassigned ones with the first 80 characters of the last message (supervisors: all). `support_chat_room` shows one chat plus the **assistant transcript** from before the handoff, rendered as escaped text; for an unassigned chat it shows a claim page instead. `claim_chat` and `mark_read` are POST requests of their own; opening a page changes nothing. |
 | `ChatConsumer` | `chat/consumers.py` | One room group per chat (`chat_<id>`), used by both the visitor's widget and staff. |
-| `SupportInboxConsumer` | `chat/consumers.py` | One per connected staff member, in the shared `support_agents` group. It pushes `handoff.requested`, `chat.notify`, `session.closed` and `unread.count`. |
+| `SupportInboxConsumer` | `chat/consumers.py` | One per connected staff member, in the shared `support_agents` group. It pushes `handoff.requested`, `session.claimed`, `chat.notify`, `session.closed` and `unread.count`, each only to those who may list the chat it is about. |
 | Channel layer | `config/settings.py: CHANNEL_LAYERS` | `InMemoryChannelLayer` (dev default), or `channels_redis.core.RedisChannelLayer` when `REDIS_URL` is set |
 | Persistence | `chat/models.py` | `ChatSession` (`visitor`, `conversation` → `assistant.Conversation`, `agent`, `status`) and `ChatMessage`. Every message is written to PostgreSQL before it is broadcast. |
 | Client: assistant widget | `static/js/assistant_widget.js` | After a handoff the same panel switches to human mode: it loads history over HTTP, joins the chat socket, reconnects with backoff, keeps an unread badge, and returns to the assistant when staff close the chat. |
@@ -40,27 +40,29 @@ sequenceDiagram
     participant InboxConsumer as SupportInboxConsumer
     participant Agent as Support agent (browser)
 
-    alt "Talk to a person" button
-        Widget->>API: POST /assistant/conversations/<uuid>/handoff/ {reason}
-    else the agent decides the reader needs staff
+    opt the assistant thinks the reader needs staff
         Widget->>API: POST …/messages/ (streamed turn)
-        API->>API: request_human_handoff(reason) tool
+        API-->>Widget: SSE offer: the "Talk to a person" button
     end
+    Widget->>API: the reader presses it: POST /assistant/conversations/<uuid>/handoff/ {reason}
     API->>Service: create_handoff(conversation, reason)
     Service->>Service: Lock conversation; reuse open chat or create ChatSession<br/>+ first ChatMessage (reason); status = escalated
     Service->>Layer: on commit: group_send("support_agents", handoff.requested)
     Layer->>InboxConsumer: handoff.requested
     InboxConsumer-->>Agent: New row "From the assistant" prepended to inbox
-    API-->>Widget: 201 {handoff} or SSE "handoff" event
+    API-->>Widget: 201 {handoff}
 
     Widget->>API: GET /chat/<id>/messages/ (history)
     Widget->>Consumer: WebSocket connect ws/chat/<id>/
-    Consumer->>Consumer: Allow staff or session.visitor == user
+    Consumer->>Consumer: Allow the visitor, the assigned agent or a supervisor
     Consumer->>Layer: group_add("chat_<id>", channel)
 
     Agent->>API: Opens support_chat_room(<id>)
-    API-->>Agent: Chat + assistant transcript; unread marked read
-    Agent->>Consumer: WebSocket connect ws/chat/<id>/ (agent assigned if none)
+    API-->>Agent: Claim page: first 80 characters of the last message
+    Agent->>API: POST …/claim/ (the first agent gets it)
+    API-->>Agent: Chat + assistant transcript
+    Agent->>Consumer: WebSocket connect ws/chat/<id>/
+    Agent->>API: POST …/read/ while the chat is in view
 
     Reader->>Widget: Types a message
     Widget->>Consumer: WS send {message}
@@ -99,8 +101,9 @@ sequenceDiagram
 - **Only a valid inbound message is activity.** It refreshes the session's activity stamp (at most once a minute) with `touch_activity`, which re-reads the session row under a row lock and updates it in place: a concurrent HTTP write to the session is never overwritten, and a session deleted meanwhile is never recreated. In the other direction, an HTTP request that saves its copy of the session keeps the newer of the two stamps (`users.session_store`), so the stamp only ever moves forwards. Connecting, idling, receiving broadcasts and sending invalid or rejected messages never extend a session.
 - **When it is checked:** at connect; before every inbound message; immediately when a revocation event arrives; every `WEBSOCKET_REVALIDATE_SECONDS` (default 30) by a background task that ends with the connection; and before forwarding a broadcast once the last check is older than that interval. A socket that fails is closed with code 4403 and forwards nothing more.
 - **Revocation events** (`users/signals.py`, sent after the change commits): deleting a session (logout, inactivity timeout, single-session eviction, `cycle_key()` after a password change, admin deletion) sends `auth.revoke` to that session's group, `fh-session.<HMAC of the session key>`; a change to a user's password, active flag or role, or to their 2FA devices, sends `auth.revalidate` to `fh-user.<id>`. If the channel layer is unreachable, the logout or change still completes and the periodic check closes the socket within the interval.
-- **`ChatConsumer`** accepts only support staff, or the user whose id equals `session.visitor_id` (re-checked with the role on every check, so a demoted agent loses the room). Messages over `CHAT_MESSAGE_MAX_CHARS` (4000), or more than 20 in 10 seconds on one socket, close it with code 4408. The sender name always comes from the server-side user and never from client data.
-- **`SupportInboxConsumer`** accepts only `chat.permissions.is_support_agent(user)` (`user.role in ('admin', 'editor')`).
+- **`ChatConsumer`** accepts only the chat's visitor, the agent it is assigned to and supervisors (`chat.permissions.can_access_session`; `CHAT_SUPPORT_SCOPE=all` lets every agent in), re-checked with the role every time, so a demoted agent loses the room. Messages over `CHAT_MESSAGE_MAX_CHARS` (4000), more than 20 in 10 seconds on one socket, or more than 60 in a minute from one account over all its sockets, close it with code 4408. The sender name always comes from the server-side user and never from client data.
+- **Open connections** are limited per account (`WEBSOCKET_MAX_PER_USER`, 10) through slots in Redis that are given back on close and expire if the server stops first. While Redis is down, a lower limit per process applies (`chat/socket_slots.py`). Over the limit, the socket closes with code 4429.
+- **`SupportInboxConsumer`** accepts only `chat.permissions.is_support_agent(user)` (`user.role in ('admin', 'editor')`), and forwards an event only to those who may list the chat (`may_receive_event`).
 - `AllowedHostsOriginValidator` rejects foreign `Origin` headers, which is what stands in for CSRF on the socket. The assistant itself runs over HTTP streaming, so it gets the full middleware stack.
 
 ## A structural note

@@ -23,7 +23,7 @@ flowchart TB
         Assistant["assistant app<br/>agent, guardrails, retrieval"]
     end
 
-    Worker["rq worker<br/>(indexing, summaries)"]
+    Worker["rq worker<br/>(indexing, summaries,<br/>announcements)"]
     LLM["Model provider<br/>(Anthropic / OpenAI / Ollama / ...)"]
 
     DB[(PostgreSQL + pgvector)]
@@ -58,7 +58,8 @@ flowchart TB
 
     Consumers --> ChannelLayer
 
-    Blog -- "on post_publish, if configured" --> Telegram
+    Blog -- "publish: outbox entry" --> DB
+    Worker -- "announcement, if configured" --> Telegram
 
     DjangoHTTP --> Static
     DjangoHTTP --> Media
@@ -71,7 +72,7 @@ flowchart TB
 - **Bootstrap 5.3.3** and **Bootstrap Icons** — loaded from `cdn.jsdelivr.net`, used throughout for layout/styling.
 - **HTMX 1.9.12** — loaded from `unpkg.com`, used for exactly four interactions in the live app: the like button, the bookmark button (both `hx-post` + `outerHTML` swap of the post-engagement partial), and the author/editor dashboards' auto-refreshing post lists (`hx-get` with `hx-trigger="load, every 10s"`).
 - **Vanilla JavaScript** (`static/js/`) — no framework, no bundler. Handles the assistant widget (`assistant_widget.js`: SSE stream, and the WebSocket after a handoff to staff), the support inbox and support room WebSocket clients, the password-strength meter, image-dropzone preview, cookie-consent banner and back-button history logic.
-- **django-ckeditor** — rich-text editing widget for post content, rendered client-side inside `post_form.html`.
+- **django-prose-editor** — rich-text editing widget for post content, rendered client-side inside `post_form.html` and the admin. The server cleans the HTML it receives with its own allowlist (`blog/sanitize.py`).
 
 ### Application layer
 Five Django apps, each with a clear responsibility (see [application-architecture.md](application-architecture.md) for the internal structure of each):
@@ -91,20 +92,20 @@ Cross-cutting middleware (`config/settings.py: MIDDLEWARE`) enforces session ina
 
 ### Data layer
 - **PostgreSQL** with the **pgvector** extension — the only configured database engine (`django.db.backends.postgresql`), connected via `psycopg2-binary`. It also holds the assistant's article embeddings. Redis holds only transient data (channel messages, cache entries, queued jobs).
-- **Django ORM** — all data access goes through Django models; no raw SQL was found in the codebase.
-- **Migrations** — schema is fully migration-managed (`blog` 0001–0015, `users` 0001–0005, `chat` 0001–0003, `pages` 0001–0002, `assistant` 0001–0003). See [database/schema.md](../database/schema.md).
+- **Django ORM** — all data access goes through Django models. The few raw SQL statements are advisory locks, ownership checks and the triggers in migrations.
+- **Migrations** — schema is fully migration-managed, one series per app. See [database/schema.md](../database/schema.md).
 
 ### External services
-- **Telegram Bot API** — `blog/services/telegram.py` posts a one-way announcement message when an editor publishes a post, via `python-telegram-bot`. Disabled by default (no-op) unless `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL_ID` are set. Failures are caught and logged, never block publishing. See [TELEGRAM.md](../../TELEGRAM.md) and [data-flow.md](data-flow.md).
+- **Telegram Bot API** — `blog/services/telegram.py` sends a one-way announcement when an editor publishes a post, via `python-telegram-bot`. Disabled by default unless `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHANNEL_ID` are set. Publishing only records an outbox entry; the worker sends it, so Telegram can neither delay nor stop publishing. See [TELEGRAM.md](../../TELEGRAM.md) and [data-flow.md](data-flow.md).
 - **CAPTCHA** — `django-simple-captcha` generates challenge images server-side (stored in `captcha_captchastore`, a local DB table — no external CAPTCHA service like reCAPTCHA is used).
-- **Email** — `EMAIL_BACKEND` defaults to Django's console backend (prints to stdout, does not send real email) unless overridden via the `EMAIL_BACKEND` env var. Used for Django's built-in password-reset flow. Not determinable from the codebase which SMTP provider (if any) is configured in the real production environment, since that's environment-driven and not committed.
+- **Email** — used for password resets, recovery addresses and enrollment links. With `DEBUG` off and no mail server configured, messages are discarded; they are never written to a log or a file (`users.E001`). An SMTP server is set with `EMAIL_BACKEND` and the `EMAIL_*` settings.
 - **LLM provider** — the assistant sends the reader's question, recent conversation history and tool results (published post text, the reader's own profile) to the configured model provider. Hosted (Anthropic/OpenAI/OpenRouter) or local (Ollama), chosen by `ASSISTANT_MODEL`. Nothing is sent while the assistant is disabled.
 - No other external APIs (no payment gateway, no SMS, no third-party OAuth/SSO, no analytics SDK) exist in the codebase.
 
 ### Static/media layer
 - **WhiteNoise** (`whitenoise.middleware.WhiteNoiseMiddleware`) — serves collected static files (`STATIC_ROOT = staticfiles/`) directly from the Django/ASGI process, without a separate static file server like Nginx being required for correctness (though one still sits in front in the Docker production setup, for media — see below).
-- **Media files** — `MEDIA_ROOT = media/`, served by Django's dev server only when `DEBUG=True` (`config/urls.py`'s conditional `static()` pattern). In the Docker production setup (`docker-compose.prod.yml`), this gap is closed at the infrastructure layer: Nginx serves `/media/...` directly from a shared `media_data` Docker volume, not by any code in this repo. This is a single-host volume, not object storage (no CDN/S3 backend is configured in `settings.py`, and none was added — files are still read/written via Django's default `FileSystemStorage`) — see [docker.md](../docker.md) and [deployment-architecture.md](deployment-architecture.md) for what that does and doesn't guarantee.
+- **Media files** — `MEDIA_ROOT = media/`. Every request for one goes through `blog/views/media.py`, which looks up what the file belongs to: pictures of published posts and avatars are public, those of unpublished posts are for whoever may open the post, everything else is a 404. In the hardened start Django only decides and Nginx sends the file from the shared `media_data` volume (`X-Accel-Redirect`, an `internal` location). This is a single-host volume, not object storage — see [docker.md](../docker.md) and [deployment-architecture.md](deployment-architecture.md) for what that does and doesn't guarantee.
 
 ## Logging (cross-cutting, worth noting at the system level)
 
-`config/settings.py`'s `LOGGING` config routes to four separate rotating log files under `logs/` (`errors.log`, `security.log`, `activity.log`, `csp_violations.log`; `LOG_MAX_BYTES` × `LOG_BACKUP_COUNT`), each also mirrored to console. Named loggers (`django`, `security`, `blog`, `users`, `chat`, `csp`) are used consistently across the `users`, `blog`, and `chat` apps' views and security modules to record login attempts, publishing actions, permission denials, and CSP violations.
+`config/settings.py`'s `LOGGING` config routes to four separate rotating log files (`errors.log`, `security.log`, `activity.log`, `csp_violations.log`; `LOG_MAX_BYTES` × `LOG_BACKUP_COUNT`), one set per container under `logs/<service>/`, each also mirrored to the container's own output. Every line passes two filters, also those of the job worker, of libraries and of Daphne: one masks one-time links and secret query values, the other escapes control characters, so that one entry cannot pose as several. Security events (`core/security_events.py`) name who did what, to which id and with what result, never the content. See [operations-security.md](../security/operations-security.md).

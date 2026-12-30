@@ -61,20 +61,23 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `slug` | SlugField | auto-derived | Permalink segment; recomputed only when the title changes. `post`, `post-1`, … for titles with no ASCII letters or digits |
 | `author` | FK(CustomUser) | — | Set to `request.user` on creation; not editable via the form |
 | `category` | FK(Category) | — | Selected by the author/editor |
-| `content` | RichTextField | — | CKEditor 4 HTML content; sanitized with `nh3.clean()` in `Post.save()` on every write path, including the Django admin |
+| `content` | ProseEditorField | — | HTML from the editor; sanitized by `blog.sanitize.clean_html` in `Post.save()` on every write path, including the Django admin |
 | `featured_image` | ImageField | `None` | Stored under `MEDIA_ROOT/posts/` |
 | `excerpt` | TextField | auto-derived | Auto-filled with plain text (tags stripped, entities decoded) from `content`, 200 characters, if left blank. Shown on homepage cards |
 | `tags` | TaggableManager | `[]` | Free-form tags via django-taggit |
-| `views` | PositiveIntegerField | `0` | Incremented once per `post_detail` request (no dedup/throttling) |
+| `views` | PositiveIntegerField | `0` | One per reader and published article in 30 minutes |
 | `likes` | M2M(CustomUser) | `[]` | Toggled via the like button |
 | `created_at` | DateTimeField | now | Set once, at creation |
 | `updated_at` | DateTimeField | now | Updated on every save |
-| `is_published` | BooleanField | `False` | Public-visibility flag, set by `post_publish` |
-| `is_approved` | BooleanField | `False` | Editorial-approval flag, set by `post_approve`/`post_publish` |
+| `is_published` | BooleanField | `False` | Public-visibility flag, set by publishing; always agrees with `status` |
+| `is_approved` | BooleanField | `False` | Editorial-approval flag, set by approving |
+| `revision` | PositiveIntegerField | `1` | Goes up with every change to a reviewed field |
+| `approved_revision` / `approved_by` / `approved_at` | — | `None` | Which revision was approved, by whom and when |
+| `last_edited_by` | FK(CustomUser) | `None` | Who made the current revision; that person may not approve it |
 | `status` | CharField | `draft` | Workflow state — see [data-flow.md](../architecture/data-flow.md) for the full transition diagram |
 | `editor_feedback` | TextField | `""` | Editor's free-text note when requesting changes |
 | `status_changed_at` | DateTimeField | `None` | Timestamp of the most recent `status` transition |
-| `published_at` | DateTimeField | `None` | Set when `post_publish` runs |
+| `published_at` | DateTimeField | `None` | Set when the post is published |
 | `telegram_announced_at` | DateTimeField | `None` | Set only if the Telegram announcement send succeeded |
 | `seo_title` | CharField | `""` | Optional override for `<title>`/OG title |
 | `seo_description` | TextField | `""` | Optional override for meta description/OG description |
@@ -86,7 +89,7 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `post` | FK(Post) | — | Parent post |
 | `user` | FK(CustomUser) | — | Comment author; anonymous users are redirected to login before this is ever set |
 | `parent` | FK(Comment) | `None` | Self-referential; models one level of reply-threading (schema-level only — no UI writes a non-null `parent`) |
-| `content` | TextField | — | Comment body, no length cap and no server-side HTML sanitization applied (rendered as plain text in the template, not `\|safe`) |
+| `content` | TextField | — | Comment body, at most 2000 characters (form); rendered as escaped text in the template, not `\|safe` |
 | `created_at` | DateTimeField | now | |
 
 ## `blog.Bookmark`
@@ -113,7 +116,7 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `visitor` | FK(CustomUser) | `None` | The logged-in reader whose assistant conversation was handed off; null only after account deletion or for chats from the retired anonymous widget |
 | `visitor_name` | CharField | — | Display name shown to staff (the account's full name or username) |
 | `conversation` | FK(assistant.Conversation) | `None` | The assistant conversation this chat continues; its transcript is shown to staff |
-| `agent` | FK(CustomUser) | `None` | Assigned to the first staff member (`admin`/`editor`) who opens the `ChatConsumer` WebSocket for this session |
+| `agent` | FK(CustomUser) | `None` | The staff member (`admin`/`editor`) who claimed this chat |
 | `status` | CharField | `open` | `open` or `closed` |
 | `created_at` | DateTimeField | now | |
 | `updated_at` | DateTimeField | now | Bumped on every new message and status change |
@@ -128,7 +131,7 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `is_staff_message` | BooleanField | `False` | Distinguishes visitor vs. staff messages for styling and unread-count logic |
 | `body` | TextField | — | Message text |
 | `created_at` | DateTimeField | now | |
-| `is_read` | BooleanField | `False` | Only meaningfully tracked for non-staff (visitor) messages; drives `chat.services.get_unread_count` |
+| `is_read` | BooleanField | `False` | Only tracked for non-staff (visitor) messages, set while the assigned agent has the chat open; drives `chat.services.get_unread_count` |
 
 ## `assistant.PostChunk`
 
@@ -185,6 +188,22 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `user_uid` | BigIntegerField | trigger | Account id as a plain number; kept after account deletion |
 | `created_at` | DateTimeField | now | |
 
+## `assistant.UsageReservation`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `reserved_tokens` and the reserved cost | — | — | The most a model call may use, held while it runs |
+| `state` | CharField | `active` | `active`, `settled` or `expired` |
+| `begun_at` | DateTimeField | `None` | Set just before the provider is called. Never begun: no charge |
+
+## `core.OutboxEvent`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `kind` / `key` | CharField | — | What to do, and the name that makes it happen once |
+| `payload` | JSONField | `{}` | Ids only |
+| `state` | CharField | `pending` | `failed` and `unclear` wait for an operator (`manage.py outbox_dispatch --list`) |
+
 ## `pages.Feedback`
 
 | Field | Type | Default | Description |
@@ -193,7 +212,7 @@ Flat, field-by-field reference across all project-defined models. For type/const
 | `name` | CharField | `""` | Falls back to the user's full name/username if authenticated and left blank |
 | `email` | EmailField | `""` | Falls back to the user's account email if authenticated and left blank |
 | `rating` | PositiveSmallIntegerField | — | 1–5 star rating, required |
-| `comment` | TextField | `""` | Optional free-text |
+| `comment` | TextField | `""` | Optional free-text, at most 4000 characters (form) |
 | `created_at` | DateTimeField | now | |
 
 ## `pages.Subscriber`

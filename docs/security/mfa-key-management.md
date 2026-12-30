@@ -9,7 +9,7 @@ recovered. This page is the reference; other documents point here.
 |---|---|---|
 | TOTP seed | `otp_totp_totpdevice.key` | AES-256-GCM under a *seed key*, bound to the account and the device row (`enc2:<key id>:…`) |
 | Recovery code | `users_recoverycodedigest` | HMAC-SHA-256 of account, device and code under a *pepper*; the code itself is not stored |
-| Seed keys | file named by `MFA_SEED_KEYS_FILE` | Compose secret, mounted read-only in web, worker and migrate |
+| Seed keys | file named by `MFA_SEED_KEYS_FILE` | Compose secret, mounted read-only in `web` and `ops` only; the worker and the migration job never use it |
 | Peppers | file named by `MFA_CODE_PEPPERS_FILE` | same |
 | Which key is written with | table `users_mfakey` | id, state and a fingerprint; never key bytes |
 
@@ -26,27 +26,46 @@ plaintext seeds, plaintext codes and the earlier 14-character code digests.
 whose codes are not known. Those work once each until used or regenerated;
 their owners see a notice on the profile page.
 
+`python docker/init_local_secrets.py` creates both files for a new
+installation. The containers need them in the local demo as well as in the
+hardened start.
+
 ## 2. Behaviour when a key is missing
 
 * A key file that is missing, empty, malformed or unreadable is never treated
   as "no encryption". New secrets are refused (HTTP 503, nothing stored) and
   existing ones fail closed.
-* With `DEBUG` off, startup needs both files (`users.E011`, `users.E012`).
-  `manage.py preflight`, which the container runs before it serves anything,
-  also fails if a stored record needs a key that is missing, different from
-  the registered one, or retired. It names the key id and the number of
-  records, never a value.
+* Startup needs both files (`users.E011`, `users.E012`).
+  `manage.py preflight`, which the web container runs before it serves
+  anything, also fails if a stored record needs a key that is missing,
+  different from the registered one, or retired. It names the key id and the
+  number of records, never a value.
+* The same check opens every sealed seed once. A seed that does not open under
+  the right key was damaged or altered in the database: that is reported as a
+  warning, and the account it belongs to cannot use its authenticator until it
+  is reset. If nothing opens, the key itself is taken to be wrong and the start
+  is refused.
 * `MFA_ALLOW_PLAINTEXT=True` works only together with `DEBUG=True`
-  and only when no file is configured. It exists for local development.
+  and only when no file is configured. It exists for running `manage.py`
+  directly on a development machine; the containers do not use it.
 
 ## 3. Rotation
 
-Seed key example (`--kind pepper` for peppers). Users can sign in throughout.
+Seed key example (`pepper` instead of `seed` for peppers). Users can sign in
+throughout. Steps 3 to 6 are run as the owner of the database tables, because
+the running application may not change which key is active or retired. In the
+containers that is the `ops` service:
 
-1. **Stage.** `manage.py mfa_secrets generate-key --kind seed --id k2 --output <key file>`
-   appends a key without printing it. Copy the new file to offline custody.
-2. **Restart every web, worker and migrate container**, on every host, so all
-   of them can read `k2`. They still write with `k1`.
+```text
+docker compose run --rm ops python manage.py mfa_secrets <command>
+```
+
+1. **Stage.** `python docker/init_local_secrets.py --add-mfa-key seed k2`
+   appends a key to the file without printing it. (`manage.py mfa_secrets
+   generate-key --kind seed --id k2 --output <key file>` does the same for a
+   file elsewhere.) Copy the new file to offline custody.
+2. **Restart the web container** (every one of them, if there are several), so
+   that all can read `k2`. They still write with `k1`.
 3. **Activate.** `mfa_secrets activate --kind seed --id k2 --all-processes-restarted`.
    A process that missed step 2 can no longer store a secret, and codes for
    seeds already moved to `k2` fail there until it is restarted.
@@ -96,7 +115,11 @@ authenticator again (`manage.py mfa_enrollment --help`).
 
 ## 6. Rolling back the release
 
-Recovery codes issued by this release cannot be read by the previous one.
+A rollback of the Stage 12-E release alone changes nothing about keys, seeds
+or codes: the release before it reads the same formats.
+
+Releases before RFR-1 cannot read `enc2` seeds or the recovery codes issued
+since. To go back that far:
 
 1. Stop web and worker.
 2. `mfa_secrets downgrade --apply` rewrites `enc2` seeds as `enc1`.
@@ -104,7 +127,7 @@ Recovery codes issued by this release cannot be read by the previous one.
    [operations-security.md](operations-security.md) for the whole order). It
    refuses to run while `enc2` seeds exist, and it deletes recovery codes in
    the new format: tell users to generate new ones.
-4. Start the previous image with the same key files. Its active key is the
+4. Start the older image with the same key files. Its active key is the
    first line of the file.
 
 ## 7. Strength of recovery codes

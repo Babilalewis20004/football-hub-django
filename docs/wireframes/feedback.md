@@ -42,7 +42,7 @@
 ## Validation / error states
 
 - `rating` is required (a `PositiveSmallIntegerField` with 1–5 choices) — an unrated submission fails standard Django form validation and re-renders the page with field errors.
-- No rate-limiting or CAPTCHA on this form (unlike login/registration) — it can be submitted repeatedly by anonymous users with no throttling found in the codebase.
+- No CAPTCHA. At most 10 submissions an hour from one source address (`FEEDBACK_RATE_LIMIT_PER_HOUR`); after that the page answers 429 and keeps the text. The comment is limited in length (`pages/forms.py`).
 
 ## Robots
 

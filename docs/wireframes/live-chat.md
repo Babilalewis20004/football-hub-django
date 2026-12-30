@@ -86,7 +86,7 @@ Handed off to staff (same panel):
 
    **Stop** aborts the request, and the server saves the partial reply as cancelled.
 3. **Refused requests:** a question that gets a 429 or 503 is taken out of the thread and put back in the input. The notice shows the server's message and the wait from `Retry-After`.
-4. **Talk to a person**, or the assistant deciding the reader needs staff, opens a handoff chat. The panel then shows the handoff banner, loads the chat history (`GET /chat/<id>/messages/`) and joins `ws/chat/<id>/`. Staff replies show as "Football Hub team" and add to the unread badge while the panel is closed.
+4. **Talk to a person** opens a handoff chat. The assistant can offer that button; only the reader can press it. The panel then shows the handoff banner, loads the chat history (`GET /chat/<id>/messages/`) and joins `ws/chat/<id>/`. Staff replies show as "Football Hub team" and add to the unread badge while the panel is closed.
 5. **When staff close the chat**, a system message arrives, the socket closes and the panel returns to the assistant.
 
 See [architecture/realtime-chat-flow.md](../architecture/realtime-chat-flow.md) for the handoff sequence diagrams and [architecture/ai-football-assistant.md](../architecture/ai-football-assistant.md) for the assistant itself.
@@ -98,7 +98,7 @@ See [architecture/realtime-chat-flow.md](../architecture/realtime-chat-flow.md) 
   - return 401 JSON when logged out;
   - enforce CSRF, 2FA and the inactivity timeout through normal Django middleware;
   - check that the conversation belongs to the visitor.
-- **Chat endpoints and socket:** only support staff or the chat's own logged-in visitor (`chat.views._can_access_session`, `ChatConsumer.connect()`).
+- **Chat endpoints and socket:** the chat's own logged-in visitor, the agent it is assigned to, and supervisors (`chat.permissions.can_access_session`). Everybody else gets a 404.
 
 ## States / error handling
 

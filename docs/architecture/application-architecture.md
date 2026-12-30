@@ -67,19 +67,20 @@ HTTP Response --> Browser
 | Models | `blog/models/` split into `category.py`, `post.py`, `comment.py`, `bookmark.py`, `notification.py`, re-exported via `blog/models/__init__.py` |
 | Forms | `blog/forms.py` — `PostForm`, `CommentForm`. Post HTML is sanitized in `Post.save()`, not the form, so every write path is covered. |
 | Views | Split by concern under `blog/views/`: `home.py` (homepage), `posts.py` (CRUD + editorial workflow + dashboards), `interactions.py` (like/bookmark, HTMX partial responses), `search.py`, `taxonomy.py` (author/category/tag listing pages), `dashboard.py` (generic user dashboard + saved posts), `comments.py` (`delete_comment` — ownership-checked comment deletion, wired to `blog/urls.py`) |
-| Services | `blog/services/posts.py` (`can_view_post`, `get_related_posts`), `blog/services/homepage.py` (`get_homepage_context`), `blog/services/comments.py` (`create_comment`), `blog/services/telegram.py` (`send_new_post_announcement`), `blog/services/search.py` (`search_posts_queryset` — defined but **not called by any view**; `blog/views/search.py` duplicates the same query logic inline instead) |
+| Rules | `blog/permissions.py` (who may do what) and `blog/workflow.py` (every state change of a post, under a row lock), shared by the site and the admin |
+| Services | `blog/services/posts.py` (`get_related_posts`, `engagement_context`), `blog/services/homepage.py` (`get_homepage_context`), `blog/services/comments.py` (`create_comment`), `blog/services/telegram.py` (`announce`, called by the worker), `blog/services/search.py` (`search_posts_queryset`) |
 | URLs | `blog/urls.py`, mounted at the site root (`''`) in `config/urls.py` |
 | Context processors | `blog/context_processors.py` — `sidebar_data` (categories/trending/latest — feeds the orphaned `blog/includes/sidebar.html`, which no template currently includes), `seo_defaults` (canonical URL, site name) |
 | Management commands | `blog/management/commands/setup_roles.py` — creates/refreshes the `Admin`/`Editor`/`Author`/`Contributor`/`Reader` Django Groups and their permissions; `users/management/commands/backfill_user_roles.py` — resets any `CustomUser` with an unrecognized `role` to `reader` and repairs Group membership drift for the rest. Both are idempotent and run automatically on every container start (`docker/entrypoint.sh`), not just once at setup time. |
 | Sitemaps | `blog/sitemaps.py` — `PostSitemap`, `CategorySitemap`, `StaticViewSitemap`, wired into `config/urls.py`'s `sitemap.xml` |
-| Admin | `blog/admin.py` — plain `admin.site.register()` for `Category`, `Post`, `Comment`, `Bookmark` (no custom `ModelAdmin` classes) |
+| Admin | `blog/admin.py` — `PostAdmin` applies the rules of `blog/permissions.py` and `blog/workflow.py`; the workflow fields are read-only |
 
 ### `chat` — live chat & support inbox
 
 | Layer | Files |
 |---|---|
 | Models | `chat/models.py` — `ChatSession`, `ChatMessage` |
-| Views (HTTP) | `chat/views.py` — `chat_messages`, `close_chat` (visitor-facing JSON, used by the assistant widget after a handoff; chats are opened by `chat.services.create_handoff`), `support_inbox`, `support_chat_room` (staff-facing, HTML) |
+| Views (HTTP) | `chat/views.py` — `chat_messages`, `close_chat` (visitor-facing JSON, used by the assistant widget after a handoff; chats are opened by `chat.services.create_handoff`), `support_inbox`, `support_chat_room` (staff-facing, HTML), `claim_chat`, `mark_read` (staff-facing, POST only) |
 | Consumers (WebSocket) | `chat/consumers.py` — `ChatConsumer` (one instance per `ChatSession`, shared by visitor and assigned staff), `SupportInboxConsumer` (live feed of new sessions/messages across all open chats for staff) |
 | Routing | `chat/routing.py` — `websocket_urlpatterns`, included from `config/asgi.py` |
 | Permissions | `chat/permissions.py` — `is_support_agent(user)`, `support_agent_required` decorator, `socket_session_user(session_key)` (re-reads a socket's session through `users.session_policy`: logout, inactivity, 2FA and role checks) |
@@ -128,10 +129,10 @@ HTTP Response --> Browser
 | Mechanism | Where | Purpose |
 |---|---|---|
 | `@login_required` | Most authenticated-only views across `users`/`blog`/`chat` | Redirects anonymous users to `LOGIN_URL` |
-| `@permission_required("blog.<codename>", raise_exception=True)` | `blog/views/posts.py` (`post_create`, `post_publish`, `post_approve`, `editor_dashboard`, `author_dashboard`, etc.) | Enforces Django's `Group`/`Permission` system (see [security-architecture.md](security-architecture.md)) |
+| `@permission_required("blog.<codename>")` | `blog/views/posts.py` (`post_create`, `editor_dashboard`, `author_dashboard` and their refresh fragments) | Enforces Django's `Group`/`Permission` system (see [security-architecture.md](security-architecture.md)): 403 without the permission, except that the editor dashboard sends the visitor to the sign-in page. Actions on one post are checked in `blog/workflow.py` instead, with the row locked and only after `can_view_post`, so a hidden post answers 404 and not 403 |
 | `@require_POST` / `@require_GET` | Many state-changing or JSON-only views across all four apps | Rejects the wrong HTTP method (405) |
-| Inline `request.user.role` / `request.user.has_perm(...)` checks | `blog/views/posts.py: post_update` (object-level "own post" check), `chat/permissions.py: is_support_agent` | Object-level authorization that Django's permission system doesn't express on its own |
-| `chat.permissions.support_agent_required` | `chat/views.py: support_inbox`, `support_chat_room` | Combines `@login_required` with a role check, raising `PermissionDenied` (403) otherwise |
+| Object rules | `blog/permissions.py` (`can_view_post`, `can_edit_post`, `can_delete`, …), used by the views, the workflow and the admin; `chat/permissions.py` for chats | Object-level authorization that Django's permission system doesn't express on its own |
+| `chat.permissions.support_agent_required` | `chat/views.py`: `support_inbox`, `support_chat_room`, `claim_chat`, `mark_read` | Combines `@login_required` with a role check, raising `PermissionDenied` (403) otherwise |
 
 ## Static assets
 

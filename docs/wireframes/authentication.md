@@ -33,7 +33,7 @@
 
 **Validation / error states** (see [architecture/authentication-flow.md](../architecture/authentication-flow.md) for the full flow):
 - Locked account → lockout message with a wait-time estimate (same message whether the account is real or not).
-- CAPTCHA required after 2 recent failures (default) → shown inline, must be solved before credentials are even checked.
+- CAPTCHA required after 2 recent failures (default) → shown inline, must be solved before credentials are even checked. A wrong CAPTCHA does not count towards the lockout.
 - Wrong password, wrong role, or nonexistent username → identical generic "Invalid credentials" message (anti-enumeration).
 - On success with 2FA owed → redirected to `/users/2fa/setup/` or `/users/2fa/verify/` before reaching the app.
 
@@ -63,7 +63,7 @@
 
 **Form:** `UserCreationForm` subclass (`RegisterForm`) — `username`, `email`, `password1`, `password2`, `captcha` (`CaptchaField`, unconditional — every registration requires CAPTCHA, unlike login's progressive threshold). New accounts default to `role="reader"` (the model default; the registration form doesn't expose a role field).
 
-**Behavior:** on success, the user is logged in immediately (`login(request, user)`) and redirected to `/` — no email verification step exists.
+**Behavior:** on success, the user is logged in immediately (`login(request, user)`) and redirected to `/`. The email address is not verified at registration; it cannot be used to reset a password until its owner has confirmed it (Profile → recovery address). A name that differs from an existing one only in letter case is refused. Registrations are limited per source address (`REGISTER_MAX_PER_SOURCE`).
 
 **Validation:** Django's `AUTH_PASSWORD_VALIDATORS` (similarity to username, minimum length, common-password check) enforced server-side; the strength meter is purely a client-side visual aid (`password-strength.js`), not a gate.
 
@@ -92,7 +92,7 @@ Step 2: /password-reset/done/            |   -> request a new one     |
                                           +---------------------------+
 ```
 
-Form rendering uses `django-crispy-forms` (`{{ form|crispy }}`) on the request and confirm steps, rather than the project's hand-styled form markup used elsewhere. Email is sent via `EMAIL_BACKEND` (console backend by default — prints to the server console rather than sending a real email unless configured otherwise in production).
+Form rendering uses `django-crispy-forms` (`{{ form|crispy }}`) on the request and confirm steps, rather than the project's hand-styled form markup used elsewhere. The answer is the same whether or not an account exists, and links go only to a **confirmed recovery address**, with the fixed origin `ACCOUNT_EMAIL_ORIGIN`. A reset request never unlocks an account; a completed reset does. Mail that would print links to a log is refused at start: configure SMTP, or read the first link in development as [docker.md](../docker.md) describes.
 
 ## Cross-cutting error states
 

@@ -56,15 +56,17 @@ Every entry below is confirmed either in `requirements.txt`/`requirements-dev.tx
 |---|---|---|
 | Django auth (`django.contrib.auth`) | Bundled with Django | Base authentication/authorization, `Group`/`Permission` model |
 | django-otp | 1.7.0 | TOTP 2FA (`otp_totp` plugin) and recovery codes (`otp_static` plugin) |
+| cryptography | 51.0.1 | AES-256-GCM for the stored authenticator seeds (`users/mfa_secrets.py`) |
+| nh3 | 0.3.6 | HTML allowlist for post content and assistant replies |
 | django-simple-captcha | 0.7.0 | CAPTCHA challenges on login/registration |
-| django-csp | 4.0 | Content-Security-Policy header management (Report-Only mode — see [security-architecture.md](security-architecture.md)) |
+| django-csp | 4.0 | Content-Security-Policy header, enforced unless `DEBUG` is on (see [CSP_NOTES.md](../security/csp/CSP_NOTES.md)) |
 | Django's password hashing | Bundled (PBKDF2 default) | Password storage |
 
 ## Content
 
 | Technology | Version (pinned) | Role |
 |---|---|---|
-| django-ckeditor | 6.7.2 | Rich-text editor widget for `Post.content` (bundles CKEditor 4.22.1 — flagged EOL by `manage.py check`, see [security-architecture.md](security-architecture.md)) |
+| django-prose-editor | 0.32.0 | Rich-text editor widget for `Post.content`; its output is cleaned on the server |
 | django-taggit | 6.1.0 | Free-form post tagging |
 | django-crispy-forms | 2.3 | Form rendering helper (`{{ form\|crispy }}`, used by password-reset templates) |
 | crispy-bootstrap5 | 2025.4 | Bootstrap 5 template pack for crispy-forms |
@@ -73,7 +75,7 @@ Every entry below is confirmed either in `requirements.txt`/`requirements-dev.tx
 
 | Technology | Version (pinned) | Role |
 |---|---|---|
-| python-telegram-bot | 22.8 | Sends a one-way "new post published" announcement to a Telegram channel (`blog/services/telegram.py`); optional, disabled unless `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHANNEL_ID` are set |
+| python-telegram-bot | 22.8 | Sends a one-way "new post published" announcement to a Telegram channel (`blog/services/telegram.py`), from the worker; optional, disabled unless `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHANNEL_ID` are set |
 
 No other external API integrations (no email service beyond Django's console/SMTP backend abstraction, no SMS, no payment gateway, no third-party auth/SSO) exist in the codebase.
 

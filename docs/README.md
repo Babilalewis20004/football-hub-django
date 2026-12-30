@@ -32,15 +32,19 @@ Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 +
 - [wireframes/home-page.md](wireframes/home-page.md), [authentication.md](wireframes/authentication.md), [blog.md](wireframes/blog.md), [post-detail.md](wireframes/post-detail.md), [search.md](wireframes/search.md), [profile.md](wireframes/profile.md), [comments.md](wireframes/comments.md), [live-chat.md](wireframes/live-chat.md), [support-inbox.md](wireframes/support-inbox.md), [notifications.md](wireframes/notifications.md), [2fa.md](wireframes/2fa.md), [feedback.md](wireframes/feedback.md), [admin.md](wireframes/admin.md)
 
 ### Security reviews
-- [security/review-2026-12-21.md](security/review-2026-12-21.md) — latest code review: findings, fixes, tests, verification and open items
+- [security/operations-security.md](security/operations-security.md) — running the site safely: limits, TLS and cookies, secrets, logs and retention, background jobs, backups, upgrades and rollback, being locked out
+- [security/mfa-key-management.md](security/mfa-key-management.md) — the keys behind authenticator secrets and recovery codes: storage, rotation, custody and loss
+- [security/authorization-matrix.md](security/authorization-matrix.md) — who may do what, for the site, the admin and the chat
+- [security/w0-local-hardening-2026-12-26.md](security/w0-local-hardening-2026-12-26.md) — record of the first local hardening round (separate database and Redis accounts, secret files)
+- [security/review-2026-12-21.md](security/review-2026-12-21.md) — code review of that date: findings, fixes, tests, verification and what was open then
 - [../Football-Hub-Penetration-Test-Report.pdf](../Football-Hub-Penetration-Test-Report.pdf) — penetration test report
 
 ### Existing project documentation (preserved, not duplicated here)
 - [../SECURITY_AUDIT_2026-08-10.md](../SECURITY_AUDIT_2026-08-10.md) — dependency vulnerability audit and Django deployment-check findings
 - [../TELEGRAM.md](../TELEGRAM.md) — Telegram announcement integration setup/behavior
 - [../TESTING.md](../TESTING.md) — pytest setup and test-coverage backlog
-- [security/csp/CSP_NOTES.md](security/csp/CSP_NOTES.md) — CSP Report-Only rollout plan and directive rationale
-- [security/csp/CSP_BROWSER_TESTING.md](security/csp/CSP_BROWSER_TESTING.md) — CSP browser verification walkthrough
+- [security/csp/CSP_NOTES.md](security/csp/CSP_NOTES.md) — the Content Security Policy, directive by directive, and its limits
+- [security/csp/CSP_BROWSER_TESTING.md](security/csp/CSP_BROWSER_TESTING.md) — log of the first CSP browser check, 2026-08-10
 
 ## Issues discovered during this documentation effort
 
@@ -50,23 +54,23 @@ Recorded here because they were surfaced by cross-checking the codebase against 
 |---|---|---|
 | 1 | *(Resolved.)* At the time, `CustomUser.role` and the Django Group/Permission system (created by `setup_roles`) were two separate mechanisms with no code path that assigned a user to their matching Group automatically. `users.signals.sync_role_group` (a `post_save` signal on `CustomUser`) now keeps them in sync on every role change, and `manage.py backfill_user_roles` repairs any pre-existing account whose Group membership had drifted from its `role`. | `users/signals.py`, `users/management/commands/backfill_user_roles.py` |
 | 2 | *(Resolved.)* At the time, the "Contributor" Django Group had no corresponding `CustomUser.role` value (`role` choices were only `admin`/`editor`/`author`/`reader`). `contributor` is now a full `ROLE_CHOICES` value, assignable through the Django admin's role selector and usable to log in via the public `/login/` form. | `users/models.py: CustomUser.ROLE_CHOICES`, `users/admin.py`, `users/views.py: PUBLIC_LOGIN_ROLES` |
-| 3 | *(Open; see [review-2026-12-21](security/review-2026-12-21.md#open-items).)* `Post.category` is `on_delete=CASCADE` — deleting a `Category` from Django admin deletes every post in it, including published, live content, with no confirmation specific to that consequence. | `blog/models/post.py` |
-| 4 | *(Open; see [review-2026-12-21](security/review-2026-12-21.md#open-items).)* `Post.author` is `on_delete=CASCADE` — a user deleting their own account (`delete_account`, self-service) silently deletes every post they've ever authored, including published content, with only a password-confirmation step (no warning about post deletion specifically). | `blog/models/post.py`, `users/views.py: delete_account` |
-| 5 | `blog/views/comments.py: delete_comment` is fully implemented (with a correct ownership check) but has no URL registered and no template links to it — unreachable in the running application. | `blog/urls.py`, `blog/views/comments.py`, `templates/blog/post_detail.html` |
-| 6 | `blog/services/search.py: search_posts_queryset` duplicates logic that `blog/views/search.py` re-implements inline instead of calling — dead code, not a second search path. | `blog/services/search.py`, `blog/views/search.py` |
-| 7 | Several template components are defined but never included by any live page: `article_grid.html` (references a `worldcup_posts` variable no view ever sets — implies an unbuilt "World Cup" content section), `bullet_links.html`, `featured_article.html`, `news_feed.html`, `components/sidebar.html`, `blog/includes/sidebar.html` (a second, also-unused sidebar), `slider.html` (+ its JS/CSS), `pagination.html`. | `templates/components/`, `templates/blog/includes/` |
+| 3 | *(Resolved.)* `Post.category` was `on_delete=CASCADE`, so deleting a `Category` deleted every post in it. It is `PROTECT` now: a category with posts cannot be deleted. | `blog/models/post.py` |
+| 4 | *(Resolved.)* `Post.author` was `on_delete=CASCADE`, so deleting an account deleted every post it had written. It is `PROTECT` now: an account with posts cannot be deleted. | `blog/models/post.py`, `users/views.py: delete_account` |
+| 5 | *(Resolved.)* `blog/views/comments.py: delete_comment` had no URL. It is linked from the post page now, for one's own comments. | `blog/urls.py`, `blog/views/comments.py`, `templates/blog/post_detail.html` |
+| 6 | *(Resolved.)* `blog/views/search.py` repeated the query of `blog/services/search.py: search_posts_queryset` instead of calling it. It calls it now. | `blog/services/search.py`, `blog/views/search.py` |
+| 7 | Several template components are defined but never included by any live page: `article_grid.html` (references a `worldcup_posts` variable no view ever sets — implies an unbuilt "World Cup" content section), `bullet_links.html`, `featured_article.html`, `news_feed.html`, `components/sidebar.html`, `blog/includes/sidebar.html` (a second, also-unused sidebar), `slider.html` (+ its JS/CSS). | `templates/components/`, `templates/blog/includes/` |
 | 8 | Footer "Quick Links" (News/About/Contact) and "Latest News" links (Match Reports/Transfer News/Player Interviews/Match Predictions/**League Standings**) are dead `href="#"` placeholders. "League Standings" implies a feature with zero backend support anywhere in the codebase. The homepage CTA band's "Get notified" button is also a dead link, not wired to the working `/subscribe/` endpoint the footer newsletter form *does* use correctly. | `templates/components/footer.html`, `templates/components/cta_band.html` |
-| 9 | `post_detail.html` has a status-badge branch for a `"pending"` value that isn't part of `Post.status`'s actual choices (`draft`/`in_review`/`needs_changes`/`approved`/`published`) — likely dead conditional code. | `templates/blog/post_detail.html` |
+| 9 | *(Resolved.)* `post_detail.html` had a status-badge branch for a `"pending"` value that `Post.status` does not have. It is gone. | `templates/blog/post_detail.html` |
 | 10 | *(Partially resolved since this table was written.)* At the time, no `Procfile`, deployment script, Dockerfile, or CI/CD configuration existed. A `Dockerfile` + Compose setup now exists (see [architecture/deployment-architecture.md](architecture/deployment-architecture.md)) and resolves the production start command and media-serving gap via Nginx. A CI/CD **security** pipeline now exists (`.github/workflows/security.yml`, see [security.md](security.md)) — but it's scanning/testing only, not deployment automation; there is still no automated build/push/deploy job. | Confirmed by filesystem search; also flagged independently in `SECURITY_AUDIT_2026-08-10.md` §8 |
-| 11 | `docs/security/csp/CSP_NOTES.md` references `blog/services/homepage.py:22-23` hardcoding flag images from `https://flagcdn.com` and a `templates/components/match_block.html` template — **neither exists in the current codebase** (confirmed by direct file read and project-wide grep). This project document is stale relative to the current code; this documentation package reflects the actual current state (no flag images, no match-block feature), not that document's snapshot. | `docs/security/csp/CSP_NOTES.md` vs. current `blog/services/homepage.py` |
-| 12 | CKEditor 4 (bundled by `django-ckeditor`) is end-of-life with unfixed security issues — confirmed by re-running `python manage.py check` for this task, still the one warning present. | `manage.py check` output |
-| 13 | CSP is deployed in Report-Only mode only, not yet enforced (by design, per `CSP_NOTES.md`'s own rollout plan — not treated as a defect here, just recorded for completeness). | `config/settings.py: CONTENT_SECURITY_POLICY_REPORT_ONLY` |
+| 11 | *(Resolved.)* `docs/security/csp/CSP_NOTES.md` described flag images from `https://flagcdn.com` and a `match_block.html` template that no longer existed. It has been rewritten from the current code. | `docs/security/csp/CSP_NOTES.md` |
+| 12 | *(Resolved.)* CKEditor 4 (bundled by `django-ckeditor`) was end-of-life. It was replaced by `django-prose-editor`. | `requirements.txt` |
+| 13 | *(Resolved.)* CSP was sent as Report-Only. It is enforced now whenever `DEBUG` is off. | `config/settings.py: CONTENT_SECURITY_POLICY` |
 
 This table records what the original documentation pass found; items marked *Resolved* were fixed later. Fixes from the 2026-12-21 code review are recorded separately in [security/review-2026-12-21.md](security/review-2026-12-21.md).
 
 ## Validation performed
 
-Latest run, 2026-12-21, after the code-review fixes:
+This is the record of the run on 2026-12-21, after the fixes of that day's code review. Later runs are in GitHub Actions.
 
 ```text
 python manage.py check                        → 0 errors, 1 warning (ckeditor.W001, see issue #12)

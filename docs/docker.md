@@ -1,27 +1,41 @@
 # Docker
 
 Football Hub runs as four long-running containers (`web`, `worker`,
-`postgres`, `redis`) and a one-shot `migrate` container, plus `nginx` in
-production. This document covers day-to-day commands.
-For *why* the architecture looks like this, see
+`postgres`, `redis`) and a one-shot `migrate` container. The hardened start
+adds `nginx`; `ops` runs only when you call it, for tasks that need the
+schema owner. This document covers day-to-day commands. For *why* the
+architecture looks like this, see
 [architecture/deployment-architecture.md](architecture/deployment-architecture.md)
 and [architecture/system-architecture.md](architecture/system-architecture.md).
+
+There are two ways to start it, and no others:
+
+| | Command | Address | For |
+|---|---|---|---|
+| **Local demo** | `docker compose up` | http://localhost:8000 | Trying it out and developing, on this machine |
+| **Hardened start** | four `-f` files, [below](#hardened-start) | https://your-host-name | Everything the application can do to protect itself, still on one machine |
+
+A mixture (for example only `docker-compose.prod.yml`) does not start: the
+containers name what is missing and stop.
 
 ## Prerequisites
 
 - Docker Desktop (or Docker Engine + Compose plugin on Linux)
-- Docker Compose v2 (`docker compose`, not the standalone `docker-compose`)
+- Docker Compose v2.24.4 or newer (`docker compose`, not the standalone
+  `docker-compose`)
+- Python 3 on the host, once, to create the passwords
 
 ## One-time setup
-
-Copy the example env file and fill in real values (a strong `SECRET_KEY`,
-etc.), then create the service passwords (see [Credentials](#credentials)):
 
 ```bash
 cp .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(50))"   # paste as SECRET_KEY=
 python docker/init_local_secrets.py                            # creates ./.secrets
 ```
+
+The second command makes the value for the `SECRET_KEY=` line in `.env`. The
+third creates every password and the authenticator keys (see
+[Credentials](#credentials)).
 
 The app refuses to start with an empty `SECRET_KEY` or a published
 placeholder such as the old `.env.example` value `your-secret-key`, and,
@@ -33,11 +47,11 @@ fall inside a partial assistant rollout (`ASSISTANT_ROLLOUT_PERCENT` below
 everyone out, put the old key in `SECRET_KEY_FALLBACKS`, which the same
 guard checks, and remove it once old sessions have expired.
 
-`.env` is read two ways: Django itself reads it via `python-decouple`, and
-Docker Compose reads it to fill in `${POSTGRES_DB}`-style placeholders and
-to populate each container's environment (`env_file:`). It is never copied
-into the image (see `.dockerignore`) — only injected at container-start
-time, so rebuilding the image doesn't require rebuilding secrets into it.
+`.env` is read by Compose, and by Django when you run it without Docker. No
+container is given the file. `docker-compose.yml` names, service by service,
+which settings it passes on, so a value you add to `.env` has an effect only
+if it is listed there (`.env.example` names all of them). It is never copied
+into the image either (see `.dockerignore`).
 
 `POSTGRES_DB` must equal `DB_NAME`. Compose ignores `DB_USER`/`DB_PASSWORD`
 from `.env`: the containers get their database and Redis credentials from
@@ -45,25 +59,35 @@ from `.env`: the containers get their database and Redis credentials from
 
 ## Credentials
 
-Every service password is a Compose secret: a file in `./.secrets`, which
-git and Docker builds both ignore. `python docker/init_local_secrets.py`
+Every service password and key is a Compose secret: a file in `./.secrets`,
+which git and Docker builds both ignore. `python docker/init_local_secrets.py`
 creates any missing one with a random value; it never overwrites a file and
-never prints a value (`--check` only lists them). Each file is mounted
-read-only at `/run/secrets/<name>`, and only into the services that use it.
-No password is in `.env`, an image layer, a container's environment or a
-process's command line. `SECRET_KEY` is the exception: it still comes from
-`.env` through `env_file`, so it is visible to `docker inspect` and in the
-app containers' process environment, though never in an image or a log.
+never prints a value (`--check` lists missing or unusable ones). Each file is
+mounted read-only at `/run/secrets/<name>`, and only into the services that
+use it. None of them is in `.env`, an image layer, a container's environment
+or a process's command line.
 
 | Secret | Mounted into | Account and what it may do |
 |---|---|---|
-| `postgres_admin_password` | `postgres` | `$POSTGRES_USER` superuser. Used only while initialising an empty data volume. |
-| `postgres_migrator_password` | `migrate` | `football_hub_migrator`: owns the tables and runs migrations. Not a superuser; cannot create roles, databases, schemas or extensions. |
-| `postgres_app_password` | `web`, `worker` | `football_hub_app`: `SELECT`/`INSERT`/`UPDATE`/`DELETE` on tables and use of sequences. No DDL, no `TRUNCATE`, no temporary tables. |
-| `redis_channels_password` | `web` | Redis user `fh_channels`: keys `asgi*` (Channels layer). |
-| `redis_cache_password` | `web`, `worker` | Redis user `fh_cache`: keys `fh:*` (Django cache). |
-| `redis_rq_password` | `web`, `worker` | Redis user `fh_rq`: keys and pub/sub channels `rq:*` (django-rq). |
+| `postgres_admin_password` | `postgres` | `$POSTGRES_USER` superuser, while an empty data volume is initialised. The setup then removes the password from the role: afterwards the superuser can sign in only on the container's own socket (`docker compose exec postgres psql ...`), not over the network. |
+| `postgres_migrator_password` | `migrate`, `ops`, `postgres` (setup) | `football_hub_migrator`: owns the tables, runs migrations and owner tasks. Not a superuser; cannot create roles, databases, schemas or extensions. |
+| `postgres_app_password` | `web`, `worker`, `postgres` (setup) | `football_hub_app`: `SELECT`/`INSERT`/`UPDATE`/`DELETE` on tables and use of sequences. No DDL, no `TRUNCATE`, no temporary tables. Triggers keep it from changing audit, spend and sign-in records, account ids, the state of authenticator keys and the list of applied migrations. |
+| `redis_channels_password` | `web`, `redis` | Redis user `fh_channels`: keys `asgi*` (Channels layer). |
+| `redis_cache_password` | `web`, `worker`, `redis` | Redis user `fh_cache`: keys `fh:*` (Django cache). |
+| `redis_rq_password` | `web`, `worker`, `redis` | Redis user `fh_rq`: keys `rq:*` and RQ's worker channels (django-rq). |
 | `redis_ops_password` | `redis` | Redis user `fh_ops`, for the healthcheck: `PING`, `INFO` and key metadata, never values. |
+| `mfa_seed_keys`, `mfa_code_peppers` | `web`, `ops` | Protect authenticator secrets and recovery codes in the database. **Keep a copy offline**: without them, everyone with an authenticator is locked out ([MFA key management](security/mfa-key-management.md)). |
+| `django_secret_key` | `web`, hardened start only | Django's `SECRET_KEY`. The local demo takes it from `.env` instead, so there it is visible in `docker inspect` of the `web` container. |
+
+`web` and `worker` hold different things on purpose. Only `web` can check a
+password reset link, a session or an authenticator code; only `worker` holds
+the Telegram token. `migrate` gets one database password and nothing else.
+
+Keys of an AI provider, the mail password and the Telegram token are
+settings, not files, by default (`.env.example`). To deliver one as a file,
+add it as a Compose secret and set `ANTHROPIC_API_KEY_FILE`,
+`OPENAI_API_KEY_FILE`, `EMAIL_HOST_PASSWORD_FILE` or
+`TELEGRAM_BOT_TOKEN_FILE` to its path; the file wins over the setting.
 
 The database roles are created by
 `docker/postgres/initdb/10-football-hub-roles.sh`. That script also creates
@@ -75,32 +99,41 @@ administrative commands (`FLUSHALL`, `FLUSHDB`, `CONFIG`, `KEYS`, `DEBUG`,
 `ACL SETUSER`, `FUNCTION`, `SCRIPT FLUSH`, `SHUTDOWN`, ...) or touch
 another consumer's keys.
 
-**Migrations** run in the one-shot `migrate` service, as
-`football_hub_migrator`: `migrate`, `setup_roles` and `backfill_user_roles`,
-then the container exits. `web` and `worker` start only after it succeeds,
-and do not migrate themselves (`DJANGO_MIGRATE=0`).
-
 **Existing `postgres_data` volumes.** The postgres image applies
-`POSTGRES_PASSWORD_FILE` and runs the init script only when the data
-directory is empty. A volume created before these roles existed keeps its
-old superuser password and has neither role, so `migrate`, `web` and
-`worker` cannot log in. Do not delete the volume to get past this. Moving
-an existing database over means creating the two roles and transferring
-ownership of every table and sequence to `football_hub_migrator`. Back it
-up first (`pg_dump`) and plan it as a migration.
+`POSTGRES_PASSWORD_FILE` and runs the init scripts only when the data
+directory is empty. Do not delete a volume to get past an error: back it up
+first ([Backups](security/operations-security.md#7-backups-restore-drill-rtorpo)). Then:
 
-**Rotating a password.** Put the new value in the file (delete the file and
-re-run `init_local_secrets.py`), then:
-
-- Redis: `docker compose up -d --force-recreate redis web worker`. Redis
-  reads the passwords at start-up.
-- Postgres: the cluster keeps the old password until you change it. Recreate
-  the `postgres` container so it mounts the new file, change the role's
-  password from that file without echoing it, then recreate the services
-  that use it:
+- *Created before the two roles existed:* `migrate`, `web` and `worker`
+  cannot log in. Moving such a database over means creating the roles and
+  transferring ownership of every table and sequence to
+  `football_hub_migrator`; plan it as a migration.
+- *Created before the database had a TLS key:* the local demo works as
+  before; the hardened start stops with "offers none". Run the script once,
+  see [Database encryption in transit](#database-encryption-in-transit).
+- *Created before the setup removed the superuser's password:* remove it once
+  with
 
   ```bash
-  docker compose up -d --force-recreate postgres
+  docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE CURRENT_USER PASSWORD NULL"'
+  ```
+
+**Rotating a password.** Write a new value, then tell the service:
+
+- Redis reads the passwords when it starts:
+
+  ```bash
+  python docker/init_local_secrets.py --rotate redis_cache_password
+  docker compose up -d --force-recreate redis web worker
+  ```
+
+- PostgreSQL keeps the old password until you change it. Recreate the
+  `postgres` container so it mounts the new file, change the role's password
+  from that file without echoing it, then recreate the services that use it:
+
+  ```bash
+  python docker/init_local_secrets.py --rotate postgres_app_password
+  docker compose up -d --wait --force-recreate postgres
   docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
   \set pw `cat /run/secrets/postgres_app_password`
   SET log_statement = 'none';
@@ -109,125 +142,204 @@ re-run `init_local_secrets.py`), then:
   docker compose up -d --force-recreate web worker
   ```
 
-  Use `postgres_migrator_password` / `football_hub_migrator` for the
-  migrator, and `postgres_admin_password` / `CURRENT_USER` (psql connects
-  as the superuser) for the superuser.
+  Use `postgres_migrator_password` / `football_hub_migrator` for the migrator;
+  only `migrate` and `ops` use it.
 
-## Development
+- Authenticator keys are never replaced, only added to:
+  [MFA key management](security/mfa-key-management.md).
+
+In the hardened start, use its four `-f` files in these commands too.
+
+## Local demo
 
 ```bash
 docker compose up
 ```
 
 This merges `docker-compose.yml` (services) with `docker-compose.override.yml`
-(dev-only settings) automatically — no flags needed. What you get:
+(local settings) automatically — no flags needed. What you get:
 
-- The whole project directory bind-mounted into the container, so edits on
-  the host are picked up immediately.
-- `python manage.py runserver 0.0.0.0:8000`, Channels/WebSocket-capable
-  because `daphne` is registered in `INSTALLED_APPS` (see
-  `config/settings.py`) — this is the same dev server behavior the project
-  already had outside Docker.
-- `DEBUG=True` (from `.env`), so static files are served by
-  `django.contrib.staticfiles` directly from `static/` — no `collectstatic`
-  step, and media uploads land in `./media` on the host, same as running
-  natively.
-- App reachable at **http://localhost:8000**.
-- Postgres and Redis are present but **not** published to the host — only
-  reachable from other containers, at `postgres:5432` / `redis:6379`.
+- The app at **http://localhost:8000**, published on this machine's loopback
+  address only. Traffic is plain HTTP, and the cookies are sent without the
+  `Secure` flag: this start is declared as local (`PRODUCTION=False` in the
+  override file) and must not be put on a network.
+- Everything else as in the hardened start: the Content-Security-Policy is
+  enforced, authenticator secrets are encrypted, every service has its own
+  credentials.
+- The project directory mounted into the containers, so edits on the host are
+  picked up at once (`python manage.py runserver`, Channels/WebSocket-capable
+  because `daphne` is in `INSTALLED_APPS`). `.env`, `./.secrets` and write
+  access to `.git` are hidden from them.
+- Static files straight from `static/`, without `collectstatic`; uploads in
+  `./media` and logs in `./logs` on the host.
+- Uploaded images are sent by Django itself, which first checks who may see
+  them (`blog/views/media.py`).
+- No debug pages. Set `DEBUG=True` in `.env` while you debug: errors then show
+  tracebacks and settings, and account emails (password reset, address
+  confirmation) are printed to `docker compose logs web`. Without it such
+  emails are discarded unless a mail server is configured (`EMAIL_*`), and the
+  start says so.
+- Postgres and Redis are **not** published to the host — only reachable from
+  other containers, at `postgres:5432` / `redis:6379`.
 
-Run in the background:
+Run in the background, follow the logs, stop:
 
 ```bash
 docker compose up -d
-```
-
-View logs:
-
-```bash
 docker compose logs -f          # all services
 docker compose logs -f web      # just the app
-```
-
-Stop:
-
-```bash
 docker compose down
 ```
 
 **`docker compose down -v` deletes the named volumes** — this destroys the
-Postgres database (`postgres_data`) permanently. In dev, media lives in the
-bind-mounted `./media` on the host, so it survives `-v`; in production it
-would also be destroyed, since production keeps media in a named volume
-(`media_data`). Never run `-v` against a database you care about without a
-backup.
+Postgres database (`postgres_data`) permanently. In the local demo, media and
+logs live in the project directory, so they survive `-v`; the hardened start
+keeps them in named volumes too (`media_data`, `web_logs`, `worker_logs`,
+`ops_logs`), so there `-v` deletes everything. Never run `-v` against a
+database you care about without a backup.
 
-## Production
-
-Explicitly combine the base file with the production overrides:
+## Hardened start
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.prod.yml build
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+               -f docker-compose.secrets.yml -f docker-compose.tls.yml up -d --build
 ```
 
-(`docker-compose.override.yml` is only auto-merged when no `-f` flags are
-given, so this command does not pick it up.)
+(`docker-compose.override.yml` is only merged when no `-f` is given.) All four
+are needed; with fewer, `web` and `worker` stop and say what is missing.
 
-What's different from dev:
+Before the first start:
 
-- No source bind mount — the image is immutable; a code change requires a
-  rebuild.
-- The container's own `ENTRYPOINT` (see `docker/entrypoint.sh`) runs
-  `collectstatic` on every start, then execs `python -m config.daphne_server
-  -b 0.0.0.0 -p 8000 config.asgi:application` — Daphne (a real ASGI server,
-  not the dev server) with an access log that masks one-time account-recovery
-  tokens.
-- `web` publishes no host port. **Nginx** is the only container with a
-  published port, `:80`, bound to `127.0.0.1` by default. That port is plain
-  HTTP, so on any other interface session cookies would cross the network
-  unencrypted. Once TLS terminates in front of this host (a load balancer,
-  or a `listen 443 ssl` block), set `NGINX_HTTP_BIND` in `.env` to the
-  address that proxy connects to (for example `0.0.0.0`). Nginx
-  reverse-proxies everything to `web:8000`
-  (including `/ws/...` WebSocket upgrades) and serves `/media/...` directly
-  from the `media_data` volume, because nothing in the Django codebase
-  itself serves media once `DEBUG=False` (see deployment-architecture.md).
-- Media persists in the `media_data` named volume, shared read/write by
-  `web` and read-only by `nginx`.
-- All services restart automatically (`restart: unless-stopped`) unless
-  you stop them explicitly.
+1. **Host name.** Choose the name you will open, and set it in `.env`. For
+   this machine only, a name under `.localhost` always points to it and keeps
+   the browser from applying the HTTPS rule below to `http://localhost:8000`:
 
-`web` and `worker` run `python manage.py preflight` before they start. It
-exits with status 2, and the container does not start, if a check fails, a
-migration is missing, or the MFA key files are missing or wrong. Create the
-secret and key files first with `docker/init_local_secrets.py` (see
-[MFA key management](security/mfa-key-management.md)). `docker-compose.tls.yml`
-sets `PRODUCTION=True`, which also turns `DEBUG`, missing HSTS, insecure
-cookies and a missing HTTPS origin into startup errors.
+   ```
+   ALLOWED_HOSTS=127.0.0.1,localhost,football-hub.localhost
+   ACCOUNT_EMAIL_ORIGIN=https://football-hub.localhost
+   ```
 
-Set `DEBUG=False` and a strong, unique `SECRET_KEY` in `.env` before running
-this. See "Before enabling HTTPS" below before setting
-`SECURE_SSL_REDIRECT=True`.
+   An `.env` made for an earlier release also has `SECURE_HSTS_SECONDS=0`.
+   Delete that line: the hardened start refuses it.
+
+2. **Certificate** in `./.tls` (ignored by git and Docker builds):
+   `fullchain.pem` and `privkey.pem`. For this machine only, a self-signed one
+   (PowerShell or a Linux shell; in Git Bash put `MSYS_NO_PATHCONV=1` in front):
+
+   ```bash
+   mkdir .tls
+   docker run --rm -v "${PWD}/.tls:/tls" --entrypoint openssl pgvector/pgvector:pg16 req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 -subj "/CN=football-hub.localhost" -addext "subjectAltName=DNS:football-hub.localhost" -keyout /tls/privkey.pem -out /tls/fullchain.pem
+   ```
+
+   Browsers warn about a self-signed certificate; that is expected here. Never
+   use one, or this key, for a site other people open.
+
+3. **`SECRET_KEY`** now comes from `./.secrets/django_secret_key`
+   (created with the others). You can remove it from `.env`; a leftover is
+   ignored.
+
+What it does differently from the local demo:
+
+- **Unsafe settings stop the start.** Before serving, `python manage.py
+  preflight` runs in `web` and `worker` and exits with status 2 if debug is
+  on, a cookie or HTTPS setting is weakened, HSTS is off, the HTTPS origin is
+  missing, a migration is missing, or a key file is missing, damaged or does
+  not fit the database. `up` then only says that a container failed or is
+  unhealthy; `docker compose … logs migrate web` names each problem. The same
+  checks run when the application is loaded without the entrypoint
+  (`config/asgi.py`, `config/wsgi.py`).
+- **HTTPS only.** Nginx is the only container with published ports, `:443` and
+  a `:80` that redirects to it, both on `127.0.0.1` unless `NGINX_HTTPS_BIND`
+  and `NGINX_HTTP_BIND` say otherwise. Cookies carry `Secure`, WebSockets use
+  `wss:`. HSTS starts at five minutes; set `SECURE_HSTS_SECONDS=31536000` once
+  HTTPS is known to work. Browsers apply HSTS to a host name on *every* port,
+  which is why the example uses a name of its own.
+- **Immutable image.** No source mount, read-only root filesystem; a code
+  change requires a rebuild. The entrypoint runs `collectstatic` into memory,
+  then `python -m config.daphne_server` — Daphne (a real ASGI server) with an
+  access log that masks one-time account-recovery tokens.
+- **Uploaded images** are stored in the `media_data` volume. Django decides
+  who may see one, and nginx sends it (`X-Accel-Redirect`); nginx serves none
+  by itself.
+- **Logs** in `web_logs`, `worker_logs` and `ops_logs` outlive their
+  containers ([Logs](security/operations-security.md#5-logs-audit-records-and-retention)).
+- **The database connection is encrypted**, or refused (next section).
+- The long-running services restart by themselves (`restart: unless-stopped`).
+
+Neither start makes this a production system: see
+[Limitations](#limitations).
+
+## Database encryption in transit
+
+A new data volume gets its own TLS key when it is initialised
+(`docker/postgres/initdb/20-tls.sh`). The application then uses an encrypted
+connection whenever the database offers one, and the hardened start accepts
+nothing else (`DB_SSLMODE=require`). For a volume from before that script, run
+it once; it changes no data:
+
+```bash
+docker compose exec -u postgres postgres sh /docker-entrypoint-initdb.d/20-tls.sh
+docker compose restart postgres
+```
+
+The certificate is self-signed and not verified by the clients. That stops
+traffic from being read on the internal network; it does not prove which
+server answered.
+
+**What is not encrypted:** traffic between nginx and `web`, and between the
+containers and Redis. Both stay on Docker's internal network on this machine,
+which keeps other hosts out but is not encryption. For a Redis on another
+host, use a `rediss://` address in `REDIS_URL`. The volumes (database, media,
+logs, Redis' data) are ordinary files on this machine's disk: use full-disk
+encryption (BitLocker, LUKS) if the disk could be lost. Backups are encrypted
+by the backup script.
 
 ## Database migrations
 
-Migrations run automatically on every `docker compose up`, in both dev and
-production: the one-shot `migrate` service runs
-`python manage.py migrate --noinput` as the schema-owner role before `web`
-and `worker` start (see [Credentials](#credentials)). `web` runs as a role
-that cannot change the schema, so `docker compose exec web python manage.py
-migrate` fails with a permission error. To apply new migrations without
+Migrations run automatically on every `up`, in both starts: the one-shot
+`migrate` service runs `python manage.py migrate --noinput`, `setup_roles` and
+`backfill_user_roles` as `football_hub_migrator`, then exits. `web` and
+`worker` start only after it succeeds and do not migrate themselves
+(`DJANGO_MIGRATE=0`). Their role cannot change the schema:
+`docker compose exec web python manage.py migrate` stops with a permission
+error as soon as there is something to apply. To apply new migrations without
 restarting everything:
 
 ```bash
 docker compose run --rm migrate
 ```
 
+Going back to an older version: see "Rollback" in
+[operations-security.md](security/operations-security.md).
+
+## Owner tasks
+
+The running site's database role cannot delete audit records or change which
+authenticator key is in use. The `ops` service can; `up` never starts it, and
+it has no route to the internet:
+
+```bash
+docker compose run --rm ops python manage.py prune_audit_records     # report only
+docker compose run --rm ops python manage.py prune_conversations     # report only
+docker compose run --rm ops python manage.py mfa_secrets status
+```
+
+What to run how often: "Scheduled maintenance" in
+[operations-security.md](security/operations-security.md). Nothing here installs a
+schedule.
+
 ## Create a superuser
 
 ```bash
 docker compose exec web python manage.py createsuperuser
+```
+
+Staff and superusers must use an authenticator app. Before the first sign-in,
+issue the enrollment code that lets the new account set one up, and hand it
+over in person or by phone:
+
+```bash
+docker compose exec web python manage.py mfa_enrollment issue --user <name> --reason "first administrator"
 ```
 
 `createsuperuser` only sets Django's own `is_superuser`/`is_staff` flags —
@@ -293,8 +405,8 @@ python -m pytest --cov=blog --cov-report=term-missing
 
 ## Rebuild
 
-After changing `requirements.txt`, the `Dockerfile`, or (in production)
-application code:
+After changing `requirements.txt`, the `Dockerfile`, or (in the hardened
+start) application code:
 
 ```bash
 docker compose build
@@ -311,16 +423,6 @@ Force a clean rebuild ignoring the layer cache:
 docker compose build --no-cache
 ```
 
-## Remove volumes (destructive)
-
-```bash
-docker compose down -v
-```
-
-**Warning:** this deletes `postgres_data` (the entire database) and, in
-production, `media_data` (every uploaded avatar/post image) permanently.
-There is no confirmation prompt. Back up first if the data matters.
-
 ## Networking
 
 Every inter-container hostname is a Compose service name, resolved via
@@ -329,7 +431,7 @@ Docker's internal DNS — never `localhost`:
 ```
 web  --> postgres:5432   (DB_HOST=postgres, set in docker-compose.yml)
 web  --> redis:6379      (REDIS_URL=redis://redis:6379/0, set in docker-compose.yml)
-nginx --> web:8000        (production only)
+nginx --> web:8000        (hardened start only)
 ```
 
 Inside a container, `localhost` refers to *that container itself*, not the
@@ -340,27 +442,31 @@ that port), not to the `postgres` container. This is why `DB_HOST` and
 whatever `.env` has (which stays `localhost`/blank, correct for running
 the app natively outside Docker).
 
-Only `web` (dev) and `nginx` (production) publish a port to the host.
-Postgres and Redis never do, in either environment — nothing outside the
+Only `web` (local demo) and `nginx` (hardened start) publish a port to the
+host, on `127.0.0.1`. Postgres and Redis never do — nothing outside the
 `backend` Docker network can reach them directly.
 
-In development `web` publishes `127.0.0.1:8000`, so the `DEBUG=True` dev
-server is reachable from this machine only, not from the LAN. To test from
-another device on purpose, change the binding locally and don't commit it.
+The local demo speaks plain HTTP, so keep its binding as it is. To open the
+site from another device, use the hardened start with a certificate that
+device trusts.
 
 ## Container isolation
 
 | Control | Where | Effect |
 |---|---|---|
-| `backend` network is `internal: true` | all services | Postgres and Redis sit only on it, so they have no route to the internet and cannot publish a port. `web` and `worker` also join `egress` for outbound calls (model provider, Telegram); in production `nginx` joins it to publish `:80`. |
-| `no-new-privileges:true` | every service, `nginx` included | setuid binaries can't raise privileges inside a container. |
-| `cap_drop: [ALL]` | every service, `nginx` included | `web`/`worker` run as the non-root `appuser` and add nothing back. `postgres` adds back `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`; `redis` adds back `SETGID`, `SETUID`; `nginx` adds back `CHOWN`, `NET_BIND_SERVICE`, `SETGID`, `SETUID`. Each set was tested as the minimum its image needs to set up its directories (and, for nginx, bind `:80`) before switching to its own unprivileged user. |
-| `./.git:/app/.git:ro` | dev `web`/`worker` | The source bind mount stays writable for live editing, but a compromised dev container can't plant git hooks that would run on the host. |
+| `backend` network is `internal: true` | all services | Postgres, Redis, `migrate` and `ops` sit only on it, so they have no route to the internet and cannot publish a port. `web` and `worker` also join `egress` for outbound calls (model provider, Telegram, mail); `nginx` joins it to publish its ports. |
+| `no-new-privileges:true` | every service | setuid binaries can't raise privileges inside a container. |
+| `cap_drop: [ALL]` | every service | `web`/`worker`/`migrate`/`ops` run as the non-root `appuser` and add nothing back. `postgres` adds back `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`; `redis` adds back `SETGID`, `SETUID`; `nginx` adds back `CHOWN`, `NET_BIND_SERVICE`, `SETGID`, `SETUID`. Each set was tested as the minimum its image needs to set up its directories (and, for nginx, bind its ports) before switching to its own unprivileged user. |
+| `pids_limit`, `mem_limit` | every service | One runaway container cannot take the machine down. The limits are far above what the demo uses. |
+| `read_only: true` | every service, hardened start | A container cannot change the files it runs from. What it writes goes to a volume or to memory (`tmpfs`). |
+| Bounded output | every service | At most 5 × 10 MB of `docker logs` per container. |
+| `./.git:/app/.git:ro`, empty `.env`, hidden `.secrets` | local demo, all app containers | The source mount stays writable for live editing, but a compromised container can't plant git hooks that would run on the host, and does not see settings or passwords meant for others. |
 
-`config/test_w0_hardening.py` asserts these, and the host port bindings,
-so a change that loosens them fails the test suite.
+`config/test_w0_hardening.py` and `config/test_stage12e_deploy.py` assert
+these, and the host port bindings, so a change that loosens them fails the
+test suite.
 
-`host.docker.internal` stays reachable from `web`/`worker` in development
+`host.docker.internal` stays reachable from `web`/`worker` in the local demo
 (for a local Ollama). Any service on the host is reachable through it too,
 so don't run host services you wouldn't expose to the dev containers.
 
@@ -382,9 +488,10 @@ service_healthy`, which only means those healthchecks are passing — it
 does not guarantee Django's specific credentials/database are ready the
 instant Postgres starts accepting TCP connections. `docker/entrypoint.sh`
 adds a second line of defense: it polls the actual Django database
-connection (via `psycopg2`, up to 30 attempts, 2s apart) before running
-`migrate`, so a slow Postgres start can't race the app into crashing on
-boot.
+connection (via `psycopg2`, up to 30 attempts, 2s apart) before anything
+else, so a slow Postgres start can't race the app into crashing on boot. A
+wrong password or a refused encrypted connection ends the start at once, with
+the section of this document that helps.
 
 ## Deployment platform compatibility
 
@@ -400,12 +507,17 @@ compatibility notes below are what those two guides build on.
   Railway) are handled automatically; platforms that don't (a plain VM) get
   `8000`.
 - **Startup command**: the image's `ENTRYPOINT` already runs
-  migrate → collectstatic → `python -m config.daphne_server -b 0.0.0.0 -p $PORT config.asgi:application`
+  migrate → preflight → collectstatic → `python -m config.daphne_server -b 0.0.0.0 -p $PORT config.asgi:application`
   with no arguments needed — deploy the image as-is.
-- **Required environment variables**: `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS`,
-  `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` (all required —
-  no defaults, the app refuses to start without them). See `.env.example`
-  for the full list including optional settings.
+- **Required settings**: `SECRET_KEY`, `ALLOWED_HOSTS`, `DB_NAME`, `DB_USER`,
+  `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, the two authenticator key files
+  (`MFA_SEED_KEYS_FILE`, `MFA_CODE_PEPPERS_FILE`) and
+  `ACCOUNT_EMAIL_ORIGIN=https://<host>`. Outside this repository's local demo
+  the app takes itself to be in production (`PRODUCTION` is on unless `DEBUG`
+  is, or it is switched off by name) and expects HTTPS:
+  `TRUST_X_FORWARDED_PROTO=True` if the platform's proxy terminates TLS and
+  sets that header itself. Anything missing stops the start with a message.
+  See `.env.example` for the full list.
 - **PostgreSQL**: any reachable Postgres instance works — managed (RDS,
   Cloud SQL, Neon, etc.) or self-hosted. Point `DB_HOST`/`DB_PORT` at it.
 - **Redis**: required for the chat feature to work correctly the moment
@@ -422,59 +534,22 @@ compatibility notes below are what those two guides build on.
   before relying on it). No separate configuration is needed on the Django
   side — `config/asgi.py` already routes `websocket` scope traffic.
 
-## Before enabling HTTPS (`SECURE_SSL_REDIRECT=True`)
+## Limitations
 
-If you terminate TLS in front of this stack (a managed load balancer, or
-extending `docker/nginx/default.conf` with a `listen 443 ssl` block), set
-`SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")` in
-`config/settings.py` and make sure whatever proxy sits in front sets
-`X-Forwarded-Proto` correctly (the bundled `docker/nginx/default.conf`
-already does). Without this, Django can't tell the original request was
-HTTPS — it sees plain HTTP from Nginx — and turning on
-`SECURE_SSL_REDIRECT` would redirect-loop every request. This setting was
-**not** added automatically as part of this Dockerization (it's a
-behavior change to `config/settings.py`, and `SECURE_SSL_REDIRECT` stays
-off by default, so nothing breaks today) — add it deliberately when you
-actually put TLS in front of the stack.
-
-## Scheduled maintenance (proposed, not installed)
-
-Nothing in this repository schedules jobs on the host, and the stack does
-not run cron. One job is recommended: pruning stale login-throttle
-counters, hourly.
-
-```sh
-# Proposed host crontab entry (an owner installs it; adjust the path):
-17 * * * *  cd /srv/football-hub && docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T web python manage.py login_throttle prune >> /var/log/football-hub/login-throttle-prune.log 2>&1
-```
-
-- **What it does:** deletes `LoginThrottle` counters that are unlocked and
-  have not changed for longer than every window that could still read
-  them (at least 2 days). Active locks and the `LoginAttempt` audit trail
-  are never deleted, and running it twice in a row deletes nothing the
-  second time. It runs as the application database role, which already
-  has `DELETE` on application tables; no extra privilege is needed.
-- **Why hourly:** the table only grows with failed logins, so hourly keeps
-  it small during a spraying attack without load worth measuring. A
-  missed run is harmless; the next one catches up.
-- **Output:** one line, `Pruned N stale login throttle counter(s).`, also
-  logged at INFO. Alert if the job fails, not on N.
-- A systemd timer (`OnCalendar=hourly`, `Persistent=true`) running the same
-  command is equivalent. `LoginAttempt` rows are still never pruned; see
-  [docs/database/relationships.md](database/relationships.md).
-
-## Limitations (read before calling this "production ready")
+Read this before calling it "production ready"; nothing here claims that.
 
 - **Media storage is a single-host Docker volume, not object storage.** It
   persists across container restarts/redeploys on the *same* Docker host,
-  but does not survive migrating to a different host, does not scale
-  beyond one host, and has no built-in backup/replication. This is
-  appropriate for a single-VM deployment; it is not equivalent to S3 or
-  similar, and nothing here implements that.
-- **No TLS is configured.** `docker/nginx/default.conf` serves plain HTTP
-  on `:80`. A real deployment needs TLS termination — either put this
-  stack behind a managed load balancer that terminates TLS, or extend the
-  Nginx config with real certificates.
-- **No CI/CD.** Deployment is manual (`docker compose build && up -d` on
+  but does not survive migrating to a different host and does not scale
+  beyond one host.
+- **One machine.** No failover, no offsite copy of the backups, no monitoring
+  or alerting. Backups and maintenance are commands somebody has to run
+  ([operations-security.md](security/operations-security.md)).
+- **HTTPS with your own certificate.** The hardened start expects a
+  certificate; it does not obtain or renew one.
+- **Whoever controls the machine controls the data.** Files on the host, the
+  Docker socket and the schema owner's password are outside what the
+  application can protect.
+- **No CI/CD.** Deployment is manual (`docker compose ... build && up -d` on
   the target host, or pushing the image to whatever registry/platform you
-  use). None was added, per the task scope.
+  use).

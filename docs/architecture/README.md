@@ -28,7 +28,7 @@ Documented only where the codebase (comments, docstrings, or the project's own `
 | WhiteNoise for static files | The implementation does not explicitly document the rationale, but its effect (serving static files from the app process without a separate static file server) is a common, low-operational-overhead choice for a self-contained deployment. |
 | TOTP (django-otp) for 2FA | The implementation does not explicitly document why TOTP specifically (vs. SMS or WebAuthn) was chosen, beyond `users/twofactor.py`'s docstring noting it's built on django-otp's existing primitives rather than a custom implementation — i.e. "use the standard library for this app framework" rather than a security-driven comparison of 2FA methods. |
 | Role-based permissions (dual system: `CustomUser.role` + Django Groups) | The implementation does not explicitly document why two separate authorization mechanisms coexist. `blog/management/commands/setup_roles.py` has an inline comment explaining *one specific design choice within it* (Author's Group permissions deliberately exclude `change_post` so object-level ownership checks in the view handle per-post editing instead of a blanket permission) — but not why the `role` field and Group system exist as two parallel systems rather than one. |
-| django-csp Report-Only mode (not enforced) | **Explicitly documented** in `docs/security/csp/CSP_NOTES.md`: the policy is being run in Report-Only mode deliberately, to observe real traffic and close known gaps (e.g. a since-removed flag-image CDN reference) before enforcing. |
+| CSP enforced whenever `DEBUG` is off | **Explicitly documented** in `docs/security/csp/CSP_NOTES.md`: the policy ran in Report-Only mode first, to find its gaps, and has been enforced since. |
 | `django-csp` package instead of Django's built-in CSP middleware | **Explicitly documented** in `CSP_NOTES.md`: Django's own CSP middleware only shipped in Django 6.0; this project runs Django 5.2, so the third-party package was used instead, deliberately chosen to mirror the Django 6 settings shape for an easy future migration. |
 | Lockout/CAPTCHA keyed on submitted username, not account existence | **Explicitly documented** in `users/security.py`'s module docstring: prevents the login form from being usable as a username-enumeration oracle. |
 | Single-session enforcement only for privileged roles | Inferred from the code (`users/signals.py`'s docstring explains the *mechanism*, and the role set matches `TWO_FACTOR_REQUIRED_ROLES`), but no comment explicitly states *why* readers are exempt — reasonably read as "elevated-privilege accounts carry more risk if session-hijacked, so are held to a stricter single-session policy," but that inference is not stated in the code itself.
@@ -105,9 +105,9 @@ Telegram Announcements
   |
   +--> blog app
   |
-  +--> Trigger: blog/views/posts.py: post_publish only
+  +--> Trigger: blog/workflow.py: publish only (an entry in core.OutboxEvent)
   |
-  +--> Service: blog/services/telegram.py: send_new_post_announcement
+  +--> Worker: core/outbox.py, then blog/services/telegram.py: announce
   |
   +--> External API: Telegram Bot API (python-telegram-bot)
   |

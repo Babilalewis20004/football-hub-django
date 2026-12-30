@@ -63,6 +63,3 @@ These template components and JS files exist in the repository but are not inclu
 - `templates/components/news_feed.html`
 - `templates/components/sidebar.html` and `templates/blog/includes/sidebar.html` (two separate, both-unused sidebar implementations)
 - `templates/components/slider.html` + `static/js/slider.js` (a full carousel component with no page including it)
-- `templates/components/pagination.html` (a generic pager, not included by any paginated-looking page)
-- `blog/views/comments.py: delete_comment` (a view with no URL and no template link to it)
-- `blog/services/search.py: search_posts_queryset` (duplicated by inline logic in `blog/views/search.py`, never actually called)

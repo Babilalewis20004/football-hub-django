@@ -41,12 +41,14 @@ Standard Django admin, with these registered models and customizations confirmed
 | App | Model | Customization |
 |---|---|---|
 | `users` | `CustomUser` | `CustomUserAdmin(UserAdmin)` — list view shows username/email/role/active/staff/date joined plus two computed columns, "2FA enabled" (`has_2fa_enabled`) and "2FA required" (`requires_2fa`); filterable by role (and the stock is_staff/is_superuser/is_active); adds a "Reset 2FA enrollment for selected users" bulk action. The change form has a single "Application role" dropdown (Reader/Contributor/Author/Editor — "Admin" only appears for Django superusers) that drives Group membership automatically; the raw `groups` multi-select is intentionally removed from this form so there's exactly one place to change a user's role, not two that could disagree (see [security-architecture.md](../architecture/security-architecture.md)). |
-| `users` | `LoginAttempt` | Read-only (`has_add_permission`/`has_change_permission` return `False`); list/filter/search on `username`, `successful`, `reason`, `ip_address`, `timestamp` |
-| `blog` | `Category`, `Post`, `Comment`, `Bookmark` | Plain `admin.site.register()` — default Django admin UI, no custom `ModelAdmin` classes, no custom list displays/filters |
-| `chat` | `ChatSession` | `ChatSessionAdmin` — list display incl. status/agent/timestamps, inline read-only `ChatMessage` list |
-| `chat` | `ChatMessage` | `ChatMessageAdmin` — list display, filter by `is_staff_message` |
-| `pages` | `Feedback` | `FeedbackAdmin` — filterable by rating/date, searchable |
-| `pages` | `Subscriber` | `SubscriberAdmin` — searchable by email |
+| `users` | `LoginAttempt` | Read-only and for superusers only; list/filter/search on `username`, `successful`, `reason`, `ip_address`, `timestamp`. The rows are append-only for the application's database role as well |
+| `users` | `AccountSecurityEvent` | Read-only: the append-only record of account and 2FA actions |
+| `blog` | `Post` | `PostAdmin` — the same object rules as the site: only posts the account may see are listed, the workflow fields are read-only (they change only through `blog/workflow.py`), an edit from a stale form is refused, and the author can be set only by a superuser |
+| `blog` | `Category`, `Comment`, `Bookmark` | Small `ModelAdmin` classes; a comment cannot be added here and its relations are read-only, and a bookmark cannot be changed |
+| `taggit` | `Tag` | Read-only list, for superusers only (`TagAdmin` in `blog/admin.py`). It replaces the page that comes with `django-taggit`, which could rename and merge the tags of published posts without the editorial workflow |
+| `chat` | `ChatSession`, `ChatMessage` | Read-only, for superusers only (`core.admin_mixins.SuperuserReadOnlyAdmin`) |
+| `pages` | `Feedback`, `Subscriber` | Read-only list, for superusers only; a superuser can delete a row (recorded as `admin.record_delete`) |
+| `core` | `OutboxEvent` | Read-only, for superusers only: what was announced or queued, and what failed |
 
 **Also registered indirectly by third-party apps** (not this project's own admin.py files, but visible in the admin site since those apps are in `INSTALLED_APPS`): `Group`/`Permission` (`django.contrib.auth`), `TOTPDevice` (`django_otp.plugins.otp_totp`, with `OTP_ADMIN_HIDE_SENSITIVE_DATA = True` hiding raw secrets), `StaticDevice`/`StaticToken` (`django_otp.plugins.otp_static`, same secret-hiding setting).
 

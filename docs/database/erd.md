@@ -69,7 +69,7 @@ erDiagram
         string slug UK
         bigint author_id FK
         bigint category_id FK
-        text content "RichTextField (CKEditor)"
+        text content "sanitized HTML"
         string featured_image
         text excerpt
         int views
@@ -82,6 +82,10 @@ erDiagram
         datetime status_changed_at
         datetime published_at
         datetime telegram_announced_at
+        int revision
+        int approved_revision
+        bigint approved_by_id FK "nullable"
+        bigint last_edited_by_id FK "nullable"
         string seo_title
         text seo_description
     }

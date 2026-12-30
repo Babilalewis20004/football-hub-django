@@ -1,5 +1,11 @@
 # Deploying Football Hub to GCP
 
+> **Not tried with the current release.** This guide was written before the
+> security work of December 2026, and Football Hub has not been approved for
+> production use. Read
+> [What has changed since](README.md#what-has-changed-since-the-cloud-guides-were-written)
+> before following it.
+
 A production-oriented deployment of Football Hub to Google Cloud
 Platform, using managed services in place of the sibling containers
 Docker Compose runs locally. Read [README.md](README.md) first for how
@@ -772,23 +778,12 @@ built-in equivalent of ECS's rolling deployment, and is what
 7. **Turn on the HTTPS-only settings**, same as [aws.md](aws.md#10-domain-and-https):
    `SECURE_SSL_REDIRECT=True`, `SESSION_COOKIE_SECURE=True`,
    `CSRF_COOKIE_SECURE=True`, `SECURE_HSTS_SECONDS=31536000`.
-8. **`SECURE_PROXY_SSL_HEADER` is not set in `config/settings.py`.**
-   Cloud Run terminates TLS at its own edge and forwards the request to
-   your container over plain HTTP internally, setting `X-Forwarded-Proto`
-   on the way — exactly the same shape as the ALB in the AWS guide.
-   Without telling Django to trust that header, `SECURE_SSL_REDIRECT=True`
-   causes an infinite redirect loop (Django thinks every request is
-   insecure). This is a **required application-code change** before
-   step 7 above will work at all — add, in `config/settings.py`:
-   ```python
-   SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
-   ```
-   This is safe to add unconditionally, and nginx's `default.conf`
-   already passes `X-Forwarded-Proto` through untouched. This exact note
-   already exists in [../docker.md](../docker.md#before-enabling-https-secure_ssl_redirecttrue)
-   and identically in [aws.md](aws.md#10-domain-and-https) — this isn't a
-   GCP-specific requirement, it's the same underlying gap surfacing at
-   the same point (a proxy in front of the app) on both clouds.
+8. **Tell Django that requests arrived over HTTPS.** Cloud Run ends TLS at its
+   edge and forwards plain HTTP. Set `TRUST_X_FORWARDED_PROTO=True`, under the
+   same conditions as in [aws.md](aws.md#10-domain-and-https): clients must
+   not be able to reach the container directly, and the bundled Nginx
+   configuration must pass on Cloud Run's `X-Forwarded-Proto` instead of
+   overwriting it with its own scheme.
 
 ## 11. Environment Variables and Secrets
 
@@ -1127,7 +1122,7 @@ Verify the full stack end-to-end after any deployment, in this order:
 - [ ] WebSockets tested end-to-end after deployment, including the `--timeout` ceiling understood ([§16](#16-websocket-verification))
 - [ ] Static files verified (CSS/JS/admin assets load correctly) ([§8](#8-static-and-media-files--cloud-storage))
 - [ ] Media uploads verified (avatar/post-image upload round-trips through the mounted bucket and is servable via nginx) ([§8](#8-static-and-media-files--cloud-storage))
-- [ ] `python manage.py check --deploy` passes — run it against the production-shaped environment before going live; this repo's CI already runs this check on every push (`django-security-checks` job, see [../security.md §11](../security.md#11-existing--pre-existing-findings-as-of-2026-08-16)), and it currently reports the pre-existing, tracked `django-ckeditor` EOL warning plus the two HSTS-subdomain warnings — nothing new should appear from this deployment itself
+- [ ] `python manage.py check --deploy` passes — run it against the production-shaped environment before going live; this repo's CI already runs this check on every push (`django-security-checks` job, see [../security.md §11](../security.md#11-existing--pre-existing-findings-as-of-2026-08-16)), and it currently reports the HSTS sub-domain and preload warnings, and that no mail server is configured — nothing new should appear from this deployment itself
 
 ## 18. Troubleshooting
 
