@@ -4,8 +4,7 @@ This document describes `.github/workflows/security.yml` — the automated
 security pipeline that runs on every feature-branch push, every Pull
 Request targeting `main`, and every push to `main` (including merged PRs).
 It complements, and doesn't replace, the point-in-time manual reviews in
-`SECURITY_AUDIT_2026-08-10.md`, the external penetration test in
-[`Football-Hub-Penetration-Test-Report.pdf`](../Football-Hub-Penetration-Test-Report.pdf) (August 2026),
+`SECURITY_AUDIT_2026-08-10.md`, the external penetration test of August 2026,
 the [2026-12-21 code review](security/review-2026-12-21.md), and the CSP
 notes in `docs/security/csp/`.
 

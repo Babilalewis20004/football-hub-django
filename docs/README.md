@@ -37,7 +37,6 @@ Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 +
 - [security/authorization-matrix.md](security/authorization-matrix.md) — who may do what, for the site, the admin and the chat
 - [security/w0-local-hardening-2026-12-26.md](security/w0-local-hardening-2026-12-26.md) — record of the first local hardening round (separate database and Redis accounts, secret files)
 - [security/review-2026-12-21.md](security/review-2026-12-21.md) — code review of that date: findings, fixes, tests, verification and what was open then
-- [../Football-Hub-Penetration-Test-Report.pdf](../Football-Hub-Penetration-Test-Report.pdf) — penetration test report
 
 ### Existing project documentation (preserved, not duplicated here)
 - [../SECURITY_AUDIT_2026-08-10.md](../SECURITY_AUDIT_2026-08-10.md) — dependency vulnerability audit and Django deployment-check findings

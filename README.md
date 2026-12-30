@@ -148,8 +148,7 @@ Full detail, with file references, is in
   Kali Linux host: reconnaissance, enumeration and scanning (Nmap, Gobuster,
   Nikto, Nessus), then exploitation, verification and remediation with
   Metasploit. The test instance (Docker Compose on Ubuntu 24.04) has since
-  been decommissioned.
-  See the [penetration test report (PDF)](Football-Hub-Penetration-Test-Report.pdf).
+  been decommissioned. The report is not part of this repository.
 - **Dependency audit:** [SECURITY_AUDIT_2026-08-10.md](SECURITY_AUDIT_2026-08-10.md).
 
 ### CI pipeline
@@ -305,7 +304,6 @@ inside Docker.
 | [docs/security/authorization-matrix.md](docs/security/authorization-matrix.md) | Who may do what |
 | [docs/security/review-2026-12-21.md](docs/security/review-2026-12-21.md) | Code review of 2026-12-21: findings, fixes, verification |
 | [docs/security/csp/CSP_NOTES.md](docs/security/csp/CSP_NOTES.md) | CSP directives and why |
-| [Football-Hub-Penetration-Test-Report.pdf](Football-Hub-Penetration-Test-Report.pdf) | Manual penetration test report |
 | [SECURITY_AUDIT_2026-08-10.md](SECURITY_AUDIT_2026-08-10.md) | Dependency and deploy-check audit |
 | [TESTING.md](TESTING.md) | Test setup and coverage history |
 | [TELEGRAM.md](TELEGRAM.md) | Telegram integration |
