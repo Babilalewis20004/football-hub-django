@@ -46,7 +46,7 @@ sequenceDiagram
     end
     Widget->>API: the reader presses it: POST /assistant/conversations/<uuid>/handoff/ {reason}
     API->>Service: create_handoff(conversation, reason)
-    Service->>Service: Lock conversation; reuse open chat or create ChatSession<br/>+ first ChatMessage (reason); status = escalated
+    Service->>Service: Lock conversation, reuse open chat or create ChatSession<br/>+ first ChatMessage (reason), status = escalated
     Service->>Layer: on commit: group_send("support_agents", handoff.requested)
     Layer->>InboxConsumer: handoff.requested
     InboxConsumer-->>Agent: New row "From the assistant" prepended to inbox
