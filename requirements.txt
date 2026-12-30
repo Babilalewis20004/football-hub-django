@@ -1,5 +1,5 @@
 Django==5.2.20
-psycopg2-binary==2.9.10
+psycopg2-binary==2.9.13
 Pillow==13.0.0
 python-decouple==3.8
 django-crispy-forms==2.3
