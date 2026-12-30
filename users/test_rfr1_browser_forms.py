@@ -11,6 +11,8 @@ from django_otp import DEVICE_ID_SESSION_KEY
 from django_otp.plugins.otp_totp.models import TOTPDevice
 from taggit.models import Tag
 
+from blog.models import Category, Post
+
 from .headers import REFERRER_POLICY
 
 FORM_PAGES = ("profile", "two_factor_setup", "two_factor_enroll_confirm", "recovery_address_approve",
@@ -74,7 +76,11 @@ class DescriptionMarkupTests(TestCase):
         self.check(reverse("search") + "?q=x+onfocus%3Dalert(1)+style%3Ddisplay:block")
 
     def test_a_tag_name_cannot_add_attributes(self):
-        Tag.objects.create(name=self.PAYLOAD, slug="rfr1")
+        # A tag has a page once a published article uses it (Stage 12-E, N-30).
+        post = Post.objects.create(
+            title="Match report", content="<p>Goals</p>", author=get_user_model().objects.create_user("rfr1-author"),
+            category=Category.objects.create(name="News"), status="published", is_published=True, is_approved=True)
+        post.tags.add(Tag.objects.create(name=self.PAYLOAD, slug="rfr1"))
         self.check(reverse("tag_posts", args=["rfr1"]))
 
 

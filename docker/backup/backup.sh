@@ -27,8 +27,9 @@
 # write to the backup store: copy SHA256SUMS to a separate place as well.
 #
 # Read-only for the stack: pg_dump takes a consistent snapshot without
-# locking writers. Nothing is stopped, changed or deleted; a failed run can
-# leave a *.partial file behind, which is encrypted like the rest.
+# locking writers. Nothing is stopped or changed. A run that fails removes
+# its own unfinished *.partial files; earlier backups are never touched. Only
+# a run that is killed outright can leave one, encrypted like the rest.
 set -eu
 
 OUT="${1:-./backups}"
@@ -50,6 +51,9 @@ fi
 
 mkdir -p "$OUT"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+# This run's unfinished files, by its own stamp.
+trap 'rm -f "$OUT"/*"$STAMP"*.partial' EXIT
+trap 'exit 130' HUP INT TERM
 
 seal() {
   if [ -n "$CERT" ]; then

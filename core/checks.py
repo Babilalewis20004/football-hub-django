@@ -1,10 +1,14 @@
 """Deployment checks for the consolidated remediation (brief C, D, J).
 
 Run by `manage.py check` (and `check --deploy`); errors stop the process
-from starting under Django's normal startup checks.
+from starting under Django's normal startup checks, `manage.py preflight`
+(which docker/entrypoint.sh runs) and refuse_unsafe_start() below.
 """
 from django.conf import settings
-from django.core.checks import Error, Tags, Warning, register
+from django.core.checks import ERROR, Error, Tags, Warning, register
+from django.core.exceptions import ImproperlyConfigured
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1", ".localhost", "testserver"}
 
 
 @register(Tags.security, deploy=True)
@@ -65,25 +69,51 @@ def check_job_queue(app_configs, **kwargs):
 
 @register(Tags.security, deploy=True)
 def check_production_posture(app_configs, **kwargs):
-    """With PRODUCTION=True an insecure setting is an error, so `manage.py
-    preflight` keeps the site from starting with it (RFR-1 workstream F)."""
+    """With PRODUCTION on (the default without DEBUG) an insecure setting is
+    an error, so the site does not start with it (RFR-1 workstream F; FR-02)."""
     if not getattr(settings, "PRODUCTION", False):
-        if settings.DEBUG:
-            return []
-        return [Warning(
-            "DEBUG is off but PRODUCTION is not set, so insecure transport settings are only warned about.",
-            hint="Set PRODUCTION=True on the real deployment (docker-compose.tls.yml does).", id="core.W020",
-        )]
+        problems = []
+        if not settings.DEBUG:
+            problems.append(Warning(
+                "PRODUCTION=False: the local profile. Plain HTTP and cookies without Secure are allowed, and "
+                "insecure transport settings are only warned about.",
+                hint="Use it on this machine only. The hardened start is docker-compose.tls.yml (docs/docker.md).",
+                id="core.W020",
+            ))
+        elsewhere = sorted(set(settings.ALLOWED_HOSTS) - LOOPBACK_HOSTS)
+        if elsewhere:
+            problems.append(Warning(
+                f"PRODUCTION=False is for this machine only, but ALLOWED_HOSTS lists {', '.join(elsewhere)}.",
+                hint="Serve other machines with the hardened files only (docs/docker.md).", id="core.W021",
+            ))
+        return problems
     from users.recovery_address import email_origin
 
+    tls = "Add -f docker-compose.secrets.yml -f docker-compose.tls.yml to the start command (docs/docker.md)"
     rules = (
-        (settings.DEBUG, "DEBUG is on", "core.E020"),
-        (not settings.SECURE_SSL_REDIRECT, "SECURE_SSL_REDIRECT is off", "core.E021"),
-        (not settings.SESSION_COOKIE_SECURE, "SESSION_COOKIE_SECURE is off", "core.E022"),
-        (not settings.CSRF_COOKIE_SECURE, "CSRF_COOKIE_SECURE is off", "core.E023"),
-        (settings.SECURE_HSTS_SECONDS <= 0, "SECURE_HSTS_SECONDS is 0", "core.E024"),
-        (not getattr(settings, "SECURE_PROXY_SSL_HEADER", None), "TRUST_X_FORWARDED_PROTO is off", "core.E025"),
-        ((email_origin() or ("",))[0] != "https", "ACCOUNT_EMAIL_ORIGIN is not an https:// origin",
-         "core.E026"),
+        (settings.DEBUG, "DEBUG is on", "core.E020", "Remove DEBUG=True."),
+        (not settings.SECURE_SSL_REDIRECT, "SECURE_SSL_REDIRECT is off", "core.E021", "Remove the setting."),
+        (not settings.SESSION_COOKIE_SECURE, "SESSION_COOKIE_SECURE is off", "core.E022", "Remove the setting."),
+        (not settings.CSRF_COOKIE_SECURE, "CSRF_COOKIE_SECURE is off", "core.E023", "Remove the setting."),
+        (settings.SECURE_HSTS_SECONDS <= 0, "SECURE_HSTS_SECONDS is 0", "core.E024",
+         "Remove the setting (the default is 300), or give a number of seconds."),
+        (not getattr(settings, "SECURE_PROXY_SSL_HEADER", None), "nothing says that HTTPS is terminated in front "
+         "(TRUST_X_FORWARDED_PROTO is off)", "core.E025",
+         f"{tls}, or set it when another proxy that overwrites X-Forwarded-Proto is the only way in."),
+        ((email_origin() or ("",))[0] != "https", "ACCOUNT_EMAIL_ORIGIN is not an https:// origin", "core.E026",
+         "Set ACCOUNT_EMAIL_ORIGIN=https://<host> in .env."),
+        (not getattr(settings, "CONTENT_SECURITY_POLICY", None), "the Content-Security-Policy is not enforced",
+         "core.E027", "Remove CSP_ENFORCE=False."),
     )
-    return [Error(f"PRODUCTION=True but {what}.", id=check_id) for broken, what, check_id in rules if broken]
+    return [Error(f"PRODUCTION is on but {what}.", hint=hint, id=check_id)
+            for broken, what, check_id, hint in rules if broken]
+
+
+def refuse_unsafe_start():
+    """For config/asgi.py and config/wsgi.py: a server started without
+    `manage.py preflight` does not serve with an unsafe setting either."""
+    problems = [message for message in check_hosts_and_origins(None) + check_production_posture(None)
+                if message.level >= ERROR and not message.is_silenced()]
+    if problems:
+        raise ImproperlyConfigured("Not starting: " + " ".join(f"{m.id}: {m.msg} {m.hint or ''}".strip()
+                                                               for m in problems))

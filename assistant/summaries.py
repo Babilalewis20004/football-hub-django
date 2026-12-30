@@ -10,6 +10,8 @@ from django.db import transaction
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse
 
+from core.text import storable
+
 from . import billing, guardrails, ledger
 from .agent import _quote
 from .memory import HISTORY_TOKEN_BUDGET, estimate_tokens, turns_to_summarize
@@ -46,11 +48,14 @@ def summarize_conversation(conversation_id, *, model=None, budget=HISTORY_TOKEN_
     if not turns:
         return 'nothing-to-do'
 
+    def outgoing(text):
+        return _quote(guardrails.redact_pii(text))
+
     transcript = '\n\n'.join(
-        f'Reader: {_quote(guardrails.redact_pii(t.user.content))}\nAssistant: {_quote(t.assistant.content)}' for t in turns
+        f'Reader: {outgoing(t.user.content)}\nAssistant: {outgoing(t.assistant.content)}' for t in turns
     )
     prompt = (
-        f'Existing summary:\n{_quote(conversation.summary) or "(none)"}\n\n'
+        f'Existing summary:\n{outgoing(conversation.summary) or "(none)"}\n\n'
         f'New turns:\n<turns>\n{transcript}\n</turns>'
     )
     # Reserve worst-case spend first (assistant.ledger): a summary is a
@@ -113,7 +118,7 @@ def summarize_conversation(conversation_id, *, model=None, budget=HISTORY_TOKEN_
         # Only advance: a concurrent job may already have summarised further.
         updated = Conversation.objects.filter(pk=conversation.pk).exclude(
             summarized_through_id__gte=turns[-1].assistant.id,
-        ).update(summary=result.output.strip(), summarized_through_id=turns[-1].assistant.id)
+        ).update(summary=storable(result.output).strip(), summarized_through_id=turns[-1].assistant.id)
 
     logger.info(
         'Summarised %s turns of conversation %s (tokens in=%s out=%s)',

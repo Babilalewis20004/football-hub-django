@@ -134,6 +134,10 @@ class SubscribeViewTests(TestCase):
         )
         self.assertRedirects(response, reverse("home"))
 
+    def test_next_param_that_is_no_address_is_ignored(self):
+        response = self.client.post(reverse("subscribe"), {"email": "fan4@example.com", "next": "no-address"})
+        self.assertRedirects(response, reverse("home"))
+
 
 class SubscribeEnumerationAndLimitTests(TestCase):
     """Consolidated brief C: the newsletter form does not reveal whether an

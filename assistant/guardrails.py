@@ -31,7 +31,9 @@ from django.db.models import Sum
 from django.utils import timezone
 
 from chat.models import SUPPORT_ROLES
+from core.html import as_browsers_read, fail_closed, plain_formatting
 from core.security_events import DENIED, emit
+from core.text import exception_outline
 
 from .models import UsageEvent
 
@@ -39,6 +41,9 @@ logger = logging.getLogger('assistant')
 security_logger = logging.getLogger('security')
 
 STREAM_LOCK_SECONDS = 180  # outlives the longest allowed reply; nginx cuts at 120s
+# From admission to the first byte of the reply. A reader who is gone by then
+# leaves a lock and a reservation behind; both lapse after this (R-08).
+BEGIN_WITHIN_SECONDS = 30
 
 # Refused requests are not in the usage ledger, so they are counted per
 # day and code in the cache for `manage.py assistant_stats`.
@@ -104,6 +109,12 @@ def clean_input(raw) -> str:
     Too-long input is rejected, never silently truncated."""
     if not isinstance(raw, str):
         raise GuardrailError('invalid_message', 'Send your question as text.', 400)
+    limit = settings.ASSISTANT_MAX_INPUT_CHARS
+    too_long = GuardrailError('message_too_long', f'Keep questions under {limit} characters.', 400)
+    # Far too long is refused as it came: one character can become eighteen,
+    # and 2.5 MB of them took 1 GB of memory and seven seconds.
+    if len(raw) > 4 * limit:
+        raise too_long
 
     text = unicodedata.normalize('NFKC', raw)
     text = ''.join(ch for ch in text if ch in '\n\t' or unicodedata.category(ch)[0] != 'C')
@@ -111,12 +122,8 @@ def clean_input(raw) -> str:
 
     if not text:
         raise GuardrailError('empty_message', 'Type a question first.', 400)
-    if len(text) > settings.ASSISTANT_MAX_INPUT_CHARS:
-        raise GuardrailError(
-            'message_too_long',
-            f'Keep questions under {settings.ASSISTANT_MAX_INPUT_CHARS} characters.',
-            400,
-        )
+    if len(text) > limit:
+        raise too_long
     return text
 
 
@@ -194,10 +201,19 @@ def _lock_key(user_id: int) -> str:
 
 
 async def aacquire_stream_lock(user_id: int) -> bool:
+    """Held briefly at first; aextend_stream_lock() when the reply starts."""
     try:
-        return await cache.aadd(_lock_key(user_id), 1, timeout=STREAM_LOCK_SECONDS)
+        return await cache.aadd(_lock_key(user_id), 1, timeout=BEGIN_WITHIN_SECONDS)
     except _cache_errors() as exc:
         raise cache_unavailable(exc) from exc
+
+
+async def aextend_stream_lock(user_id: int) -> None:
+    try:
+        if not await cache.atouch(_lock_key(user_id), STREAM_LOCK_SECONDS):
+            await cache.aadd(_lock_key(user_id), 1, timeout=STREAM_LOCK_SECONDS)
+    except _cache_errors():
+        logger.warning('Could not extend an assistant stream lock; it may end before the reply does')
 
 
 async def arelease_stream_lock(user_id: int) -> None:
@@ -222,8 +238,8 @@ async def arecord_rejection(code: str) -> None:
     try:
         if not await cache.aadd(key, 1, timeout=REJECTION_COUNTER_SECONDS):
             await cache.aincr(key)
-    except Exception:  # noqa: BLE001 - cache down or key expired mid-way
-        logger.warning('Could not record an assistant rejection (%s)', code, exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - cache down or key expired mid-way
+        logger.warning('Could not record an assistant rejection (%s): %s', code, exception_outline(exc))
 
 
 def rejection_counts(day) -> dict[str, int]:
@@ -353,6 +369,7 @@ def admit_turn(user_id: int):
             cost_tokens=turn_cost_tokens(),
             daily_headroom=settings.ASSISTANT_MAX_OUTPUT_TOKENS,
             concurrency=True,
+            begin_within=BEGIN_WITHIN_SECONDS,
         )
     except ledger.Unpriced as exc:
         _warn_unpriced(exc.model_ref or 'unset')
@@ -410,12 +427,13 @@ ALLOWED_TAGS = {'p', 'br', 'ul', 'ol', 'li', 'strong', 'em', 'code', 'pre', 'blo
 
 
 def _href_allowed(href: str) -> bool:
-    href = href.strip()
-    # Site-relative only: "//host" and "/\host" are protocol-relative in browsers.
-    if href.startswith('/') and href[1:2] not in ('/', '\\'):
+    href = as_browsers_read(href)
+    # Site-relative only: "//host" is protocol-relative in browsers.
+    if href.startswith('/') and not href.startswith('//'):
         return True
     parts = urlsplit(href)
-    return parts.scheme == 'https' and (parts.hostname or '') in settings.ASSISTANT_LINK_ALLOWED_HOSTS
+    return (parts.scheme == 'https' and '@' not in parts.netloc
+            and (parts.hostname or '') in settings.ASSISTANT_LINK_ALLOWED_HOSTS)
 
 
 def _site_path(href: str) -> str:
@@ -431,13 +449,14 @@ def _attribute_filter_for(sources):
 
     def attribute_filter(tag, attribute, value):
         if tag == 'a' and attribute == 'href':
+            value = as_browsers_read(value)  # what is checked is what is written
             if not _href_allowed(value):
                 return None
-            if source_paths is not None and value.strip().startswith('/') and _site_path(value) not in source_paths:
+            if source_paths is not None and value.startswith('/') and _site_path(value) not in source_paths:
                 return None
         return value
 
-    return attribute_filter
+    return fail_closed(attribute_filter)
 
 
 _EXTERNAL_LINK = re.compile(r'(<a href="https://([^"/?#]+)[^"]*"[^>]*>.*?</a>)', re.S)
@@ -457,7 +476,7 @@ def render_answer_html(text: str, sources=None) -> str:
     (offline evals) only applies the syntactic link rules."""
     html = markdown.markdown(text or '', extensions=['sane_lists'])
     cleaned = nh3.clean(
-        html,
+        plain_formatting(html),
         tags=ALLOWED_TAGS,
         attributes={'a': {'href'}},
         url_schemes={'https'},

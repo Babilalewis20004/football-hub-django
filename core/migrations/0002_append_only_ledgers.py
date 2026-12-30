@@ -16,8 +16,8 @@ The owner (football_hub_migrator, which runs migrations and the
 owner role and are not restricted. This is protection against the
 application role (a compromised web process, an admin-site bug, a stray
 `.update()`), NOT immutability against a privileged database operator: the
-owner can drop the trigger. See DEPLOYMENT-SECURITY-GUIDE for off-host log
-shipping, which is what protects against that.
+owner can drop the trigger. Only a copy of the security log on another
+machine protects against that (docs/security/operations-security.md, section 5).
 
 PostgreSQL only; on any other backend this migration does nothing.
 """

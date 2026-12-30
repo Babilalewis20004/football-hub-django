@@ -37,7 +37,7 @@ class R1SocketTestCase(TransactionTestCase):
         self.visitor = User.objects.create_user(username="r1-visitor", password="Synthetic-R1-v!")
         self.agent = User.objects.create_user(username="r1-agent", password="Synthetic-R1-a!", role="editor")
         self.device = TOTPDevice.objects.create(user=self.agent, name="r1", confirmed=True)
-        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="r1-visitor")
+        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="r1-visitor", agent=self.agent)
         self.room = f"/ws/chat/{self.chat.id}/"
 
     async def open_agent_room(self):

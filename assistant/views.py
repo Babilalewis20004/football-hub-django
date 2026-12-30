@@ -24,6 +24,8 @@ from .models import Conversation, Message
 from .streaming import prepare_turn, release_reservation, stream_turn
 
 CONVERSATION_LIST_LIMIT = 50
+# The newest messages of one conversation that the widget shows.
+MESSAGE_LIST_LIMIT = 200
 
 
 def _error(code: str, message: str, status: int, retry_after: int | None = None) -> JsonResponse:
@@ -36,7 +38,9 @@ def _error(code: str, message: str, status: int, retry_after: int | None = None)
 def _json_body(request) -> dict:
     try:
         data = json.loads(request.body or b'{}')
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError: bad JSON, bad UTF-8, an over-long number. RecursionError:
+        # brackets nested thousands deep.
         raise GuardrailError('invalid_json', 'Request body must be JSON.', 400) from exc
     if not isinstance(data, dict):
         raise GuardrailError('invalid_json', 'Request body must be a JSON object.', 400)
@@ -112,8 +116,13 @@ def _message_json(message: Message) -> dict:
 @require_http_methods(['GET', 'POST'])
 async def conversations(request, user):
     if request.method == 'POST':
-        conversation = await Conversation.objects.acreate(user=user)
-        return JsonResponse(_conversation_json(conversation), status=201)
+        # One without messages is used again, so that asking for new ones
+        # does not fill the table: only questions do, and those are limited.
+        unused = await Conversation.objects.filter(
+            user=user, status=Conversation.STATUS_ACTIVE, messages__isnull=True,
+        ).order_by('-created_at').afirst()
+        conversation = unused or await Conversation.objects.acreate(user=user)
+        return JsonResponse(_conversation_json(conversation), status=200 if unused else 201)
 
     items = [
         _conversation_json(c)
@@ -136,10 +145,8 @@ async def conversation_messages(request, user, conversation_id):
     conversation = await _own_conversation(user, conversation_id)
 
     if request.method == 'GET':
-        messages = [
-            _message_json(m)
-            async for m in Message.objects.filter(conversation=conversation).order_by('created_at', 'id')
-        ]
+        newest = Message.objects.filter(conversation=conversation).order_by('-created_at', '-id')[:MESSAGE_LIST_LIMIT]
+        messages = [_message_json(m) async for m in newest][::-1]
         handoff = await sync_to_async(open_handoff)(conversation)
         return JsonResponse({
             'conversation': _conversation_json(conversation),
@@ -166,7 +173,9 @@ async def conversation_messages(request, user, conversation_id):
         await guardrails.arelease_stream_lock(user.id)
         raise
 
-    # From here stream_turn owns the lock and releases it on every exit.
+    # From here stream_turn owns the lock and releases it on every exit. If
+    # it never runs (the reader left meanwhile), lock and reservation lapse
+    # after guardrails.BEGIN_WITHIN_SECONDS.
     response = StreamingHttpResponse(stream_turn(turn), content_type='text/event-stream; charset=utf-8')
     response['Cache-Control'] = 'no-cache, no-store'
     response['X-Accel-Buffering'] = 'no'

@@ -152,7 +152,9 @@ class OutboxTests(TestCase):
         from io import StringIO
 
         out = StringIO()
-        call_command("outbox_dispatch", stdout=out)
+        # Stage 12-E: without --direct the command hands events to the worker
+        # (core/tests/test_stage12e_jobs.py).
+        call_command("outbox_dispatch", "--direct", stdout=out)
         self.assertIn("delivered: 1", out.getvalue())
 
 
@@ -175,7 +177,7 @@ class RedisQueueTests(TransactionTestCase):
             self.skipTest("needs Redis (redis test mode)")
         import django_rq
 
-        self.connection = django_rq.get_connection("default")
+        self.connection = django_rq.get_connection(jobs.job_queue_name())
         self.legacy = f"fh_test_legacy_{uuid.uuid4().hex[:8]}"
         self.target = f"fh_test_json_{uuid.uuid4().hex[:8]}"
         self.addCleanup(self._cleanup)
@@ -211,6 +213,21 @@ class RedisQueueTests(TransactionTestCase):
         self.assertTrue(self.connection.exists(f"rq:job:{good}"), "the legacy hash is kept")
         self.assertEqual(self.connection.llen(f"rq:queue:{self.target}"), 1)
         self.assertIn("moved 1", out.getvalue())
+
+    def test_interrupted_migration_is_finished_without_a_second_job(self):
+        from io import StringIO
+
+        legacy = self._legacy_job(zlib.compress(pickle.dumps(("assistant.tasks.index_post_job", None, (7,), {}))))
+        command = ("migrate_legacy_jobs", "--queue", self.legacy, "--target", self.target, "--apply")
+        call_command(*command, stdout=StringIO())
+        # As if the first run had stopped after queueing the new job, before
+        # it took the old one off its list.
+        self.connection.rpush(f"rq:queue:{self.legacy}", legacy)
+
+        call_command(*command, stdout=StringIO())
+
+        self.assertEqual(self.connection.llen(f"rq:queue:{self.legacy}"), 0)
+        self.assertEqual(self.connection.llen(f"rq:queue:{self.target}"), 1)
 
     def test_worker_runs_allowlisted_json_jobs_and_refuses_others(self):
         from rq import Queue, SimpleWorker

@@ -33,7 +33,9 @@ MIN_UNIQUE_CHARACTERS = 5
 
 GENERATE_HINT = (
     'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(50))" '
-    'and put it in .env as SECRET_KEY=...'
+    'and put it in .env as SECRET_KEY=... (The hardened Docker start takes it from a file instead: run '
+    'python docker/init_local_secrets.py and add -f docker-compose.secrets.yml -f docker-compose.tls.yml '
+    'to the start command.)'
 )
 
 

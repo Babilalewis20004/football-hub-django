@@ -99,7 +99,7 @@ class SocketTestCase(TransactionTestCase):
         self.visitor = User.objects.create_user(username="w1a-visitor", password="Synthetic-Visitor-1!")
         self.agent = User.objects.create_user(username="w1a-agent", password="Synthetic-Agent-1!", role="editor")
         self.device = TOTPDevice.objects.create(user=self.agent, name="w1a", confirmed=True)
-        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="w1a-visitor")
+        self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="w1a-visitor", agent=self.agent)
         self.room = f"/ws/chat/{self.chat.id}/"
 
     async def open_visitor(self):
@@ -184,6 +184,9 @@ class ImmediateRevocationTests(SocketTestCase):
 
     async def test_single_session_replacement(self):
         inbox, _ = await self.open_agent()
+        # The password alone, entered elsewhere, does not close it (12-E).
+        await sync_to_async(logged_in_session)(self.agent)
+        self.assertTrue(await stays_open(inbox, 1.0))
         # A fresh login of this editor elsewhere evicts the old session.
         await sync_to_async(logged_in_session)(self.agent, otp_device=self.device)
         await self.assert_closed_now(inbox)

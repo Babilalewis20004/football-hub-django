@@ -14,7 +14,10 @@ class OutboxEvent(models.Model):
     per successful attempt. Delivery (core.outbox) claims the row with a
     short lease, calls the provider outside any transaction with a bounded
     timeout, and records the outcome; failures retry with backoff up to
-    `max_attempts`, then stop in state `failed` for an operator.
+    `max_attempts`, then stop in state `failed`. A delivery that may have
+    arrived although nothing confirmed it, and that must not be repeated,
+    stops in state `unclear`. Stopped events wait for an operator
+    (`manage.py outbox_dispatch --list`).
 
     `payload` holds identifiers only, never message text or secrets: the
     handler reads current data when it runs.
@@ -25,13 +28,21 @@ class OutboxEvent(models.Model):
     STATE_DELIVERED = "delivered"
     STATE_SKIPPED = "skipped"
     STATE_FAILED = "failed"
+    STATE_UNCLEAR = "unclear"
+    STATE_SETTLED = "settled"
     STATE_CHOICES = [
         (STATE_PENDING, "Pending"),
         (STATE_DELIVERING, "Delivering"),
         (STATE_DELIVERED, "Delivered"),
         (STATE_SKIPPED, "Skipped (no longer applicable)"),
         (STATE_FAILED, "Failed (attempts exhausted)"),
+        (STATE_UNCLEAR, "Unclear (may have arrived)"),
+        (STATE_SETTLED, "Settled by an operator"),
     ]
+    # Wait for an operator; nothing moves them on automatically.
+    STOPPED_STATES = (STATE_FAILED, STATE_UNCLEAR)
+    # Done with; `prune_audit_records` deletes old ones.
+    FINISHED_STATES = (STATE_DELIVERED, STATE_SKIPPED, STATE_SETTLED)
 
     kind = models.CharField(max_length=48, db_index=True)
     key = models.CharField(max_length=200, unique=True)

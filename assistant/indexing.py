@@ -1,8 +1,7 @@
 """Turns published posts into PostChunk rows (text + embedding + FTS).
 
-Only posts with is_published=True are indexed: the same rule the rest of
-the site uses for what readers can see, so the assistant can never cite a
-draft. Unpublishing or deleting a post removes its chunks.
+Only posts every reader may see are indexed (Post.objects.published(), the
+rule the rest of the site uses), so the assistant can never cite a draft. Unpublishing or deleting a post removes its chunks.
 """
 import hashlib
 import html
@@ -125,7 +124,7 @@ def index_post(post_id: int, *, force: bool = False, embedder=None) -> IndexResu
     if missing:
         # Network call: done before taking any lock.
         new_vectors = embedder.embed_documents(list(missing.values()))
-        vectors.update(zip(missing.keys(), new_vectors))
+        vectors.update(zip(missing.keys(), new_vectors, strict=True))
 
     with transaction.atomic():
         # Lock the post and re-check it: the embedding call above took
@@ -175,12 +174,12 @@ def _locked_state(post_id: int):
 def stale_index_post_ids():
     """Published posts whose chunks are missing or from another revision,
     and unpublished/deleted posts that still have chunks."""
-    published = Post.objects.filter(is_published=True)
+    published = Post.objects.published()
     missing = published.exclude(assistant_chunks__isnull=False).values_list('pk', flat=True)
     outdated = (
-        PostChunk.objects.filter(post__is_published=True)
+        PostChunk.objects.filter(post__in=published)
         .exclude(post_revision=F('post__revision'))
         .values_list('post_id', flat=True)
     )
-    orphaned = PostChunk.objects.filter(post__is_published=False).values_list('post_id', flat=True)
+    orphaned = PostChunk.objects.exclude(post__in=published).values_list('post_id', flat=True)
     return sorted(set(missing) | set(outdated) | set(orphaned))

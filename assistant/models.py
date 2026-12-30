@@ -165,7 +165,8 @@ class UsageReservation(models.Model):
     reservation, so concurrent requests cannot all pass the same check.
     Settlement turns it into exactly one UsageEvent (UsageEvent.reservation
     is unique). A reservation whose process died is settled at its full
-    reserved amount by `manage.py assistant_reconcile` once it expires."""
+    reserved amount by `manage.py assistant_reconcile` once it expires; one
+    whose call never began, at nothing."""
 
     STATE_ACTIVE = 'active'
     STATE_SETTLED = 'settled'
@@ -190,6 +191,9 @@ class UsageReservation(models.Model):
     reserved_usd = models.DecimalField(max_digits=12, decimal_places=6)
     state = models.CharField(max_length=8, choices=STATE_CHOICES, default=STATE_ACTIVE)
     created_at = models.DateTimeField(default=timezone.now)
+    # When the provider was about to be asked (assistant.ledger.begin).
+    # Empty: admitted only, so nothing can have been billed.
+    begun_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField()
     settled_at = models.DateTimeField(null=True, blank=True)
 

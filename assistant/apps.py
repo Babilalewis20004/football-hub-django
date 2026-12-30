@@ -3,11 +3,7 @@ from django.apps import AppConfig
 
 class AssistantConfig(AppConfig):
     """AI Football Assistant (docs/architecture/ai-football-assistant.md).
-
-    Phase 1 provides only the knowledge base: published posts are chunked,
-    embedded and stored in PostChunk for retrieval. Nothing here is exposed
-    to users yet.
-    """
+    Its endpoints answer 404 unless ASSISTANT_ENABLED is set."""
 
     default_auto_field = 'django.db.models.BigAutoField'
     name = 'assistant'

@@ -4,6 +4,7 @@ Account-recovery maintenance and operator-assisted recovery (W1-B, W1-B-R1).
   manage.py account_recovery prune [--grant-days N]
   manage.py account_recovery approve-address --user U --email E --reason R
   manage.py account_recovery send-reset --user U --reason R --confirm U
+  manage.py account_recovery set-password --user U --reason R --confirm U
 
 prune
     Deletes recovery rate-limit counters whose windows have ended (users.
@@ -25,29 +26,38 @@ send-reset
     default): after verifying the holder independently, the operator sends
     one standard reset link to the registration address (or to the usable
     recovery address, if there is one). Refused for privileged accounts:
-    they recover with `changepassword` after identity verification, and
-    their MFA requirement is unchanged. Audited.
+    they recover with `set-password`. Audited.
+
+set-password
+    For a staff or superuser account, or one no email can reach: after
+    verifying the holder, the operator types a new password at the prompt.
+    Ends the account's sessions and outstanding links. MFA is unchanged: the
+    next login still needs the authenticator. Audited. Django's own
+    `changepassword` sets a password too, but leaves no record.
 """
 import getpass
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
-from django.core.validators import validate_email
+from django.db import transaction
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 
+from core.service import require_site_key
 from users import audit, grants, recovery_limits
 from users.models import AccountSecurityGrant
 from users.password_reset import recovery_token_generator
 from users.recovery_address import (
+    checked_address,
     email_origin,
     send_account_email,
     usable_recovery_address,
     verification_link,
 )
-from users.twofactor import is_privileged
+from users.twofactor import end_sessions, is_privileged, lock_account
 
 MIN_REASON = 10
 
@@ -71,10 +81,11 @@ class Command(BaseCommand):
         approve.add_argument("--user", required=True)
         approve.add_argument("--email", required=True)
         approve.add_argument("--reason", required=True)
-        reset = sub.add_parser("send-reset")
-        reset.add_argument("--user", required=True)
-        reset.add_argument("--reason", required=True)
-        reset.add_argument("--confirm", required=True, help="Repeat the username to confirm.")
+        for name in ("send-reset", "set-password"):
+            reset = sub.add_parser(name)
+            reset.add_argument("--user", required=True)
+            reset.add_argument("--reason", required=True)
+            reset.add_argument("--confirm", required=True, help="Repeat the username to confirm.")
 
     def handle(self, *args, action, **options):
         if action == "prune":
@@ -82,15 +93,20 @@ class Command(BaseCommand):
             old_grants = grants.prune(options["grant_days"])
             self.stdout.write(f"Pruned {counters} recovery counter(s) and {old_grants} grant(s).")
             return
-        if email_origin() is None:
+        require_site_key()
+        if action != "set-password" and email_origin() is None:
             raise CommandError("ACCOUNT_EMAIL_ORIGIN is not configured, so no account email can be sent.")
         user = self._user(options["user"])
         reason = audit.clean_text(options["reason"])
         if len(reason) < MIN_REASON:
             raise CommandError(f"Give a reason of at least {MIN_REASON} characters.")
         if action == "approve-address":
-            return self._approve_address(user, options["email"].strip(), reason)
-        return self._send_reset(user, reason, options["confirm"])
+            return self._approve_address(user, options["email"], reason)
+        if options["confirm"] != user.username:
+            raise CommandError("--confirm must repeat the username exactly.")
+        if action == "set-password":
+            return self._set_password(user, reason)
+        return self._send_reset(user, reason)
 
     def _user(self, username):
         try:
@@ -103,7 +119,7 @@ class Command(BaseCommand):
 
     def _approve_address(self, user, email, reason):
         try:
-            validate_email(email)
+            email = checked_address(email)
         except ValidationError:
             raise CommandError("Not a valid email address.")
         operator = operator_label()
@@ -126,15 +142,40 @@ class Command(BaseCommand):
             "The account holder must open it while signed in and confirm."
         )
 
-    def _send_reset(self, user, reason, confirm):
+    def _new_password(self, user):
+        """Typed at the prompt, never an argument: those stay in the shell's
+        history and show in the process list."""
+        password = getpass.getpass("New password: ")
+        if getpass.getpass("New password (again): ") != password:
+            raise CommandError("The passwords do not match. Nothing was changed.")
+        try:
+            validate_password(password, user)
+        except ValidationError as error:
+            raise CommandError(f"{' '.join(error.messages)} Nothing was changed.")
+        return password
+
+    def _set_password(self, user, reason):
+        password = self._new_password(user)
+        with transaction.atomic():
+            account = lock_account(user)
+            account.set_password(password)
+            account.save(update_fields=["password"])
+            revoked = grants.revoke_all(account)
+            ended = end_sessions(account)
+            audit.record("password_set_operator", audit.SUCCESS, actor_label=operator_label(), target=account,
+                         reason=reason, grants_revoked=revoked, sessions_ended=ended)
+        self.stdout.write(
+            f"Password changed for '{user.username}'; {ended} session(s) ended. "
+            "If the account has an authenticator, signing in still needs it."
+        )
+
+    def _send_reset(self, user, reason):
         operator = operator_label()
-        if confirm != user.username:
-            raise CommandError("--confirm must repeat the username exactly.")
         if is_privileged(user):
             audit.record("password_reset_operator", audit.DENIED, actor_label=operator, target=user,
                          reason=reason, reason_code="privileged")
             raise CommandError(
-                "Refused for a privileged account. Verify the holder, then use `manage.py changepassword`; "
+                "Refused for a privileged account. Verify the holder, then use `account_recovery set-password`; "
                 "the account's MFA requirement still applies."
             )
         if not user.has_usable_password():

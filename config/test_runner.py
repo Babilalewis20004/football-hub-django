@@ -1,8 +1,11 @@
-"""Test-only MFA key files (used by conftest.py and by `manage.py test`).
+"""What every test run needs (used by conftest.py and by `manage.py test`).
 
-Authenticator secrets cannot be stored without key files (users.E012), so
-every test run gets its own random ones in a temporary directory, unless the
-environment already names some.
+* MFA key files. Authenticator secrets cannot be stored without them
+  (users.E012), so every run gets its own random ones in a temporary
+  directory, unless the environment already names some.
+* The local profile. The test client speaks plain HTTP, and outside DEBUG
+  the defaults are those of an HTTPS deployment (config/settings.py,
+  PRODUCTION). Tests about the hardened profile set it themselves.
 """
 import atexit
 import base64
@@ -27,7 +30,18 @@ def provision_keyrings():
         setattr(settings, name, path)
 
 
+def use_local_profile():
+    from django.conf import settings
+
+    settings.PRODUCTION = False
+    settings.SECURE_SSL_REDIRECT = False
+    settings.SESSION_COOKIE_SECURE = False
+    settings.CSRF_COOKIE_SECURE = False
+    settings.SECURE_HSTS_SECONDS = 0
+
+
 class KeyringRunner(DiscoverRunner):
     def setup_test_environment(self, **kwargs):
         provision_keyrings()
+        use_local_profile()
         super().setup_test_environment(**kwargs)

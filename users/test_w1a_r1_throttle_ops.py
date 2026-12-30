@@ -76,9 +76,16 @@ class UsernameNormalisationTests(TestCase):
         User.objects.create_user(username="r1reader", password=PASSWORD, role="reader")
 
     def test_variants_share_one_account_counter(self):
-        for name in ("R1Reader", " r1reader ", "R1READER", "ｒ１ｒｅａｄｅｒ", "r1reader"):
+        # Every form the login accepts for this account. Letter case is not
+        # one of them (Stage 12-E, FR-01): see the next test.
+        for name in ("r1reader ", " r1reader ", "ｒ１ｒｅａｄｅｒ", "r1ｒeader", "r1reader"):
             post_login(self.client, name, WRONG)
         self.assertContains(post_login(self.client, "r1reader", PASSWORD), "temporarily locked")
+
+    def test_another_letter_case_is_another_name(self):
+        for name in ("R1Reader", "R1READER", "R1reader", "r1READER", "r1Reader"):
+            self.assertFalse(logged_in(post_login(self.client, name, PASSWORD)))
+        self.assertTrue(logged_in(post_login(self.client, "r1reader", PASSWORD)))
 
     def test_admin_form_counts_nfkc_variants_against_the_real_account(self):
         User.objects.create_user(username="r1staff", password=PASSWORD, role="admin", is_staff=True)
@@ -182,13 +189,17 @@ class OperatorUnlockTests(TestCase):
         return out.getvalue(), "\n".join(r.getMessage() for r in logs.records)
 
     def test_account_unlock_is_scoped_to_that_account(self):
-        _, log = self.unlock("--username", "R1-Alice", "--reason", "TICKET-1")
+        # Stage 12-E (FR-01): the name is taken in its exact letter case.
+        other, _ = self.unlock("--username", "R1-Alice", "--reason", "TICKET-0")
+        self.assertIn("Letter case counts", other)
+        self.assertTrue(throttle.status("r1-alice").locked)
+        _, log = self.unlock("--username", "r1-alice", "--reason", "TICKET-1")
         self.assertFalse(throttle.status("r1-alice").locked)
         self.assertTrue(throttle.status("r1-bob").locked)
         self.assertTrue(throttle.status("x", "198.51.100.40").locked)
         self.assertIn("TICKET-1", log)
-        self.assertIn("R1-Alice", log)
-        self.assertTrue(LoginAttempt.objects.filter(reason="operator_unlock_account", username="R1-Alice").exists())
+        self.assertIn("r1-alice", log)
+        self.assertTrue(LoginAttempt.objects.filter(reason="operator_unlock_account", username="r1-alice").exists())
 
     def test_source_unlock_is_scoped_to_that_source(self):
         _, log = self.unlock("--ip", "198.51.100.40", "--reason", "TICKET-2")

@@ -6,6 +6,11 @@ have only one active session at a time: a fresh login evicts any other
 sessions that account already holds. Readers are unprivileged and may
 stay logged in on multiple devices/browsers simultaneously.
 
+A session that has passed the second factor is evicted only by another one
+that has passed it too (users.views.two_factor_verify). The password alone
+evicts sessions that are still waiting for theirs, and nothing more:
+otherwise whoever knows the password could keep its owner signed out.
+
 Sessions are DB-backed (django.contrib.sessions.backends.db) and the
 Session model has no user_id column, so the only way to find a user's
 other sessions is to decode each active row and check its
@@ -20,6 +25,7 @@ form, which the public login view's role gate never touches.
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_in
 from django.contrib.sessions.models import Session
+from django.db import transaction
 from django.db.models.signals import m2m_changed, post_delete, post_save
 from django.dispatch import receiver
 from django.utils import timezone
@@ -28,7 +34,8 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 
 from .models import CustomUser
 from .session_policy import notify_sessions_revoked, notify_user_changed
-from .throttle import clear_account_throttle
+from .throttle import clear_for_account
+from .twofactor import end_sessions, lock_account
 
 SINGLE_SESSION_ROLES = {"admin", "editor", "author"}
 
@@ -49,21 +56,18 @@ VALID_ROLES = frozenset(ROLE_GROUP_NAMES)
 
 @receiver(user_logged_in)
 def enforce_single_session(sender, request, user, **kwargs):
+    """The newest sign-in wins, also when two arrive together. The account
+    row is locked and this session is stored as signed in before the others
+    are looked up: otherwise each of two simultaneous sign-ins would see the
+    other's session while it still looked anonymous, and both would stay.
+    A verified session stays until this one is verified as well."""
     if not holds_single_session(user):
         return
 
-    current_session_key = request.session.session_key
-    other_sessions = Session.objects.filter(expire_date__gte=timezone.now())
-    if current_session_key:
-        other_sessions = other_sessions.exclude(session_key=current_session_key)
-
-    stale_keys = [
-        session.session_key
-        for session in other_sessions
-        if session.get_decoded().get("_auth_user_id") == str(user.pk)
-    ]
-    if stale_keys:
-        Session.objects.filter(session_key__in=stale_keys).delete()
+    with transaction.atomic():
+        lock_account(user)
+        request.session.save()
+        end_sessions(user, keep_session_key=request.session.session_key, include_verified=False)
 
 
 def apply_role_group(user):
@@ -163,7 +167,7 @@ def revalidate_sockets_on_auth_change(sender, instance, created, raw, **kwargs):
 
     notify_user_changed(instance.pk)
     if before[0] != after[0]:
-        clear_account_throttle(instance.username)
+        clear_for_account(instance)
 
 
 @receiver(post_delete, sender=CustomUser)

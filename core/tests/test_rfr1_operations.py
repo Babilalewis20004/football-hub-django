@@ -74,7 +74,8 @@ class SearchLimitTests(TestCase):
 
 GOOD = dict(DEBUG=False, PRODUCTION=True, SECURE_SSL_REDIRECT=True, SESSION_COOKIE_SECURE=True,
             CSRF_COOKIE_SECURE=True, SECURE_HSTS_SECONDS=300, ACCOUNT_EMAIL_ORIGIN='https://hub.example.test',
-            SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'), ALLOWED_HOSTS=['hub.example.test'])
+            SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'), ALLOWED_HOSTS=['hub.example.test'],
+            CONTENT_SECURITY_POLICY={'DIRECTIVES': {'default-src': ["'self'"]}})
 
 
 class ProductionPostureTests(SimpleTestCase):
@@ -91,12 +92,13 @@ class ProductionPostureTests(SimpleTestCase):
             'core.E022': {'SESSION_COOKIE_SECURE': False}, 'core.E023': {'CSRF_COOKIE_SECURE': False},
             'core.E024': {'SECURE_HSTS_SECONDS': 0}, 'core.E025': {'SECURE_PROXY_SSL_HEADER': None},
             'core.E026': {'ACCOUNT_EMAIL_ORIGIN': 'http://hub.example.test'},
+            'core.E027': {'CONTENT_SECURITY_POLICY': None},
         }.items():
             with self.subTest(check_id):
                 self.assertIn(check_id, self.ids(**overrides))
         self.assertIn('core.E026', self.ids(ACCOUNT_EMAIL_ORIGIN=''))
 
-    def test_undeclared_production_warns(self):
+    def test_the_local_profile_warns(self):
         self.assertIn('core.W020', self.ids(PRODUCTION=False))
 
 
@@ -155,6 +157,8 @@ class MaintenanceTests(TestCase):
         self.assertNotIn('retention', out.getvalue())
 
     def test_all_tasks_run_for_real(self):
+        # Stage 12-E: the task `roles` compares the groups with their manifest.
+        call_command('setup_roles', stdout=StringIO())
         for role in ('app', 'owner'):
             out = StringIO()
             call_command('run_maintenance', '--apply', '--role', role, stdout=out)
@@ -197,9 +201,10 @@ class DeploymentFileTests(SimpleTestCase):
         self.assertLess(dequeue, Worker.connection_timeout.fget(worker))
         self.assertLessEqual(Worker.connection_timeout.fget(worker), 90)
 
-    def test_plaintext_mode_only_in_the_development_file(self):
-        for name in ('docker-compose.yml', 'docker-compose.prod.yml', 'docker-compose.tls.yml',
-                     'docker-compose.secrets.yml'):
+    def test_no_container_may_store_authenticator_secrets_in_plaintext(self):
+        # Until Stage 12-E the development file switched this on by default.
+        for name in ('docker-compose.yml', 'docker-compose.override.yml', 'docker-compose.prod.yml',
+                     'docker-compose.tls.yml', 'docker-compose.secrets.yml'):
             self.assertNotIn('MFA_ALLOW_PLAINTEXT', self.read(name))
 
     def test_backup_refuses_plaintext_by_default(self):

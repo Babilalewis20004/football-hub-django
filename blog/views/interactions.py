@@ -1,24 +1,47 @@
-from django.http import Http404, HttpResponse
-from django.shortcuts import get_object_or_404
-from django.contrib.auth.decorators import login_required
-from django.views.decorators.http import require_POST
-from django.template.loader import render_to_string
 import logging
+
+from django.conf import settings
+from django.contrib.auth.decorators import login_required
+from django.http import HttpResponse
+from django.shortcuts import render
+from django.views.decorators.http import require_POST
+
+from blog import workflow
+from blog.models import Bookmark
+from blog.services.posts import engagement_context
+from core import ratelimit
+from core.security_events import DENIED, emit
 
 logger = logging.getLogger("blog")
 
-from blog.models import Post, Bookmark
-from blog.permissions import can_view_post
+
+def _too_many(request):
+    """Likes and bookmarks per account and minute (N-07); 429 over the limit."""
+    limit = int(getattr(settings, "ENGAGEMENT_RATE_LIMIT_PER_MINUTE", 60))
+    if not ratelimit.exceeded("engagement", request.user.pk, limit=limit, window=60):
+        return None
+    emit("request.rate_limited", DENIED, request=request, scope="engagement")
+    return HttpResponse("Too many clicks. Please wait a minute.", status=429, content_type="text/plain",
+                        headers={"Retry-After": "60"})
+
+
+def _engagement(request, post):
+    # Re-render the whole engagement block (like/comment/share/bookmark icons
+    # + the likes/views count line) so the count stays in sync with the icon
+    # state in a single HTMX swap, instead of drifting out of sync with a
+    # narrower partial that only covered the button itself.
+    return render(request, "partials/post_engagement.html",
+                  {"post": post, **engagement_context(request.user, post)})
 
 
 @require_POST
 @login_required
 def like_post(request, slug):
-    post = get_object_or_404(Post, slug=slug)
-
-    if not can_view_post(request.user, post):
-        # Same 404 as a missing slug: no oracle for unpublished titles.
-        raise Http404("No post matches the given query.")
+    # Same 404 for a hidden post as for a missing one.
+    post = workflow.find(request.user, slug=slug)
+    refused = _too_many(request)
+    if refused is not None:
+        return refused
 
     # Toggle like
     if post.likes.filter(pk=request.user.pk).exists():
@@ -28,28 +51,16 @@ def like_post(request, slug):
         post.likes.add(request.user)
         logger.info("User %s liked post %s", request.user.pk, post.pk)
 
-    is_bookmarked = Bookmark.objects.filter(user=request.user, post=post).exists()
+    return _engagement(request, post)
 
-    # Re-render the whole engagement block (like/comment/share/bookmark icons
-    # + the likes/views count line) so the count stays in sync with the icon
-    # state in a single HTMX swap, instead of drifting out of sync with a
-    # narrower partial that only covered the button itself.
-    html = render_to_string(
-        "partials/post_engagement.html",
-        {"post": post, "user": request.user, "is_bookmarked": is_bookmarked},
-        request=request,
-    )
-
-    return HttpResponse(html)
 
 @require_POST
 @login_required
 def bookmark_post(request, slug):
-    post = get_object_or_404(Post, slug=slug)
-
-    if not can_view_post(request.user, post):
-        # Same 404 as a missing slug: no oracle for unpublished titles.
-        raise Http404("No post matches the given query.")
+    post = workflow.find(request.user, slug=slug)
+    refused = _too_many(request)
+    if refused is not None:
+        return refused
 
     bookmark, created = Bookmark.objects.get_or_create(user=request.user, post=post)
     if created:
@@ -58,10 +69,4 @@ def bookmark_post(request, slug):
         bookmark.delete()
         logger.info("User %s removed bookmark from post %s", request.user.pk, post.pk)
 
-    html = render_to_string(
-        "partials/post_engagement.html",
-        {"post": post, "user": request.user, "is_bookmarked": created},
-        request=request,
-    )
-
-    return HttpResponse(html)
+    return _engagement(request, post)

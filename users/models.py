@@ -1,8 +1,13 @@
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.db import models
-from django.db.models.functions import Lower
+from django.db.models.functions import Lower, Upper
 from django.utils import timezone
+
+from core.media import UploadedImageField
+
+# What the column holds until a picture is uploaded. There is no such file.
+NO_AVATAR = 'avatars/default.jpg'
 
 
 class CustomUser(AbstractUser):
@@ -11,9 +16,10 @@ class CustomUser(AbstractUser):
         null=True
     )
 
-    avatar = models.ImageField(
+    avatar = UploadedImageField(
         upload_to='avatars/',
-        default='avatars/default.jpg',
+        prefix='avatar',
+        default=NO_AVATAR,
         blank=True
     )
 
@@ -36,6 +42,12 @@ class CustomUser(AbstractUser):
         default='reader'
     )
 
+    class Meta(AbstractUser.Meta):
+        # For the "same name in other letter case" checks: Django's `iexact`
+        # and the trigger of migration 0009 both compare upper(username).
+        # Not unique: accounts that already differ only in case stay.
+        indexes = [models.Index(Upper("username"), name="users_username_upper")]
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Captured on both load-from-DB and in-memory construction, so the
@@ -56,19 +68,22 @@ class CustomUser(AbstractUser):
         return tuple(self.__dict__.get(name) for name in
                      ("password", "is_active", "role", "is_staff", "is_superuser"))
 
+    @property
+    def avatar_url(self):
+        """The uploaded picture's address, or "" when there is none and the
+        page should show its placeholder."""
+        return self.avatar.url if self.avatar and self.avatar.name != NO_AVATAR else ""
+
     def __str__(self):
         return self.username
 
 
 class LoginAttempt(models.Model):
     """
-    Audit trail of login attempts, also used to derive account lockout
-    state. Stores the raw submitted username (not a FK) so attempts against
-    usernames that don't map to a real account are recorded and counted the
-    same way as attempts against real ones - this keeps the lockout
-    response indistinguishable regardless of whether the account exists,
-    which avoids turning "account locked" into a username-enumeration
-    oracle.
+    Audit trail of login attempts. Evidence only: lockouts are decided from
+    LoginThrottle, so this table can be append-only for the application
+    (core migration 0004). Stores the submitted username (not a FK), so
+    attempts against names without an account are recorded like the others.
     """
 
     username = models.CharField(max_length=150, db_index=True)
@@ -91,8 +106,8 @@ class LoginThrottle(models.Model):
     (users.throttle, TM-03). Separate from the LoginAttempt audit trail so it
     can be updated atomically: rows are read and written under a row lock.
 
-    `key` is a SHA-256 of the scope and the normalised username or source
-    network, so neither appears here in clear.
+    `key` is a SHA-256 of the scope and the canonical username
+    (users.usernames) or source network, so neither appears here in clear.
     """
 
     SCOPE_ACCOUNT = "account"

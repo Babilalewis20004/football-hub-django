@@ -17,6 +17,7 @@
 
     <form method="POST">
         {% csrf_token %}
+        <input type="hidden" name="expected_revision" value="{{ post.revision }}">
         <button class="btn btn-danger">Yes, delete</button>
         <a href="{{ post.get_absolute_url }}" class="btn btn-secondary">Cancel</a>
     </form>

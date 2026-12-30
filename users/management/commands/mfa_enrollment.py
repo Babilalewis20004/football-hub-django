@@ -39,6 +39,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from core.service import require_site_key
 from users import audit, grants
 from users.models import AccountSecurityGrant
 from users.twofactor import (
@@ -103,6 +104,7 @@ class Command(BaseCommand):
         user = self._user(options["user"])
         if action == "status":
             return self._status(user)
+        require_site_key()
         reason = self._reason(options["reason"])
         operator = operator_label()
 

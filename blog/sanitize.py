@@ -18,10 +18,20 @@ Images may only come from this site or over https. Links get
 rel="noopener noreferrer nofollow".
 
 Changing the policy only ever needs this module: both points import it.
+
+A text can cost far more to clean than its length suggests: the time grows
+with the square of the nesting. Beyond MAX_ELEMENTS or MAX_DEPTH it is refused
+(TooComplex); articles from the editor are far below both.
 """
+import re
 from urllib.parse import urlsplit
 
 import nh3
+
+from core.html import as_browsers_read, fail_closed, plain_formatting
+
+MAX_ELEMENTS = 10_000  # a table with all matches of a season has about 5,000
+MAX_DEPTH = 100
 
 ALLOWED_TAGS = {
     "p", "br", "hr", "h2", "h3", "h4", "h5", "h6",
@@ -49,13 +59,14 @@ LINK_REL = "noopener noreferrer nofollow"
 
 
 def _relative(url):
-    """Site-relative, not protocol-relative ("//host", "/\\host")."""
-    return url.startswith("/") and url[1:2] not in ("/", "\\")
+    """Site-relative, not protocol-relative ("//host")."""
+    return url.startswith("/") and not url.startswith("//")
 
 
 def _attribute_filter(tag, attribute, value):
     value = (value or "").strip()
     if tag == "img" and attribute == "src":
+        value = as_browsers_read(value)
         if _relative(value):
             return value
         return value if urlsplit(value).scheme.lower() in IMAGE_SCHEMES else None
@@ -64,14 +75,46 @@ def _attribute_filter(tag, attribute, value):
     return value
 
 
+_OPENING_TAG = re.compile(r"<[a-zA-Z]")
+# nh3 writes every tag in this form, and closes every element in order.
+_CLEANED_TAG = re.compile(r'<(/?)([a-z0-9]+)(?: [^\s=]+="[^"]*")*>')
+_NEVER_CLOSED = {"br", "hr", "img"}
+
+
+class TooComplex(ValueError):
+    """Too many elements, or nested too deeply. The message is for the author."""
+
+
+def _check_count(html):
+    if max(html.count("</"), len(_OPENING_TAG.findall(html))) > MAX_ELEMENTS:
+        raise TooComplex(f"The text has more than {MAX_ELEMENTS} paragraphs, links, table cells and other elements.")
+
+
+def _depth(cleaned):
+    level = deepest = 0
+    for end, tag in _CLEANED_TAG.findall(cleaned):
+        if end:
+            level -= 1
+        elif tag not in _NEVER_CLOSED:
+            level += 1
+            deepest = max(deepest, level)
+    return deepest
+
+
 def clean_html(html):
-    return nh3.clean(
-        html or "",
+    html = plain_formatting(html or "")
+    _check_count(html)
+    cleaned = nh3.clean(
+        html,
         tags=ALLOWED_TAGS,
         clean_content_tags={"script", "style"},
         attributes=ALLOWED_ATTRIBUTES,
-        attribute_filter=_attribute_filter,
+        attribute_filter=fail_closed(_attribute_filter),
         url_schemes=URL_SCHEMES,
         link_rel=LINK_REL,
         strip_comments=True,
     )
+    _check_count(cleaned)  # it can have more than the text had, and has to pass when it is read
+    if _depth(cleaned) > MAX_DEPTH:
+        raise TooComplex(f"Lists, quotes or tables in the text are nested more than {MAX_DEPTH} levels deep.")
+    return cleaned

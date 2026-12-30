@@ -23,8 +23,8 @@
 
     <!-- Account-style header -->
     <div class="ig-post-header">
-        {% if post.author.avatar %}
-            <img src="{{ post.author.avatar.url }}" alt="" class="ig-avatar">
+        {% if post.author.avatar_url %}
+            <img src="{{ post.author.avatar_url }}" alt="" class="ig-avatar">
         {% else %}
             <span class="ig-avatar ig-avatar-fallback" aria-hidden="true"><i class="bi bi-person-fill"></i></span>
         {% endif %}
@@ -38,13 +38,7 @@
             </span>
         </div>
 
-        {% if post.status == "draft" %}
-            <span class="badge bg-secondary ms-auto">Draft</span>
-        {% elif post.status == "pending" %}
-            <span class="badge bg-warning text-dark ms-auto">Pending Approval</span>
-        {% elif post.status == "published" %}
-            <span class="badge bg-success ms-auto">Published</span>
-        {% endif %}
+        <span class="badge ms-auto {% if post.is_published %}bg-success{% elif post.status == 'draft' %}bg-secondary{% else %}bg-warning text-dark{% endif %}">{{ post.get_status_display }}</span>
     </div>
 
     <!-- Headline -->
@@ -82,8 +76,8 @@
 
     {% for comment in comments %}
         <div class="ig-comment">
-            {% if comment.user.avatar %}
-                <img src="{{ comment.user.avatar.url }}" alt="" class="ig-avatar-sm">
+            {% if comment.user.avatar_url %}
+                <img src="{{ comment.user.avatar_url }}" alt="" class="ig-avatar-sm">
             {% else %}
                 <span class="ig-avatar-sm ig-avatar-fallback" aria-hidden="true"><i class="bi bi-person-fill"></i></span>
             {% endif %}

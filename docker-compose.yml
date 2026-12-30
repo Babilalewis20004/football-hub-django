@@ -1,18 +1,25 @@
-# Base service definitions, shared by both development and production.
+# Base service definitions, shared by every way of starting the stack.
 #
 # Plain `docker compose up` merges this file with docker-compose.override.yml
-# automatically -> local development.
-# Production explicitly combines this file with docker-compose.prod.yml
-# instead (see docs/docker.md) -> that combination does NOT pick up
-# docker-compose.override.yml.
+# automatically -> the local demo and development, plain HTTP on
+# 127.0.0.1:8000 only.
+# The hardened start names its files explicitly (docker-compose.prod.yml,
+# .secrets.yml and .tls.yml, see docs/docker.md) -> that combination does NOT
+# pick up docker-compose.override.yml.
+#
+# This file is hardened by default: on its own, or with only some of the
+# others, the containers refuse to start and say what is missing
+# (`manage.py preflight`).
 #
 # Before the first `up`, create the secrets: python docker/init_local_secrets.py
 #
 # Container isolation (see docs/docker.md "Container isolation"):
 #   - Every service runs with no-new-privileges and drops all Linux
-#     capabilities. web/worker/migrate run as the image's non-root `appuser`
-#     and need none back. postgres/redis add back only what their entrypoints
-#     use to fix data-dir ownership and then drop to their own user.
+#     capabilities. web/worker/migrate/ops run as the image's non-root
+#     `appuser` and need none back. postgres/redis add back only what their
+#     entrypoints use to fix data-dir ownership and then drop to their own user.
+#   - Every service has a process and a memory limit; the hardened start
+#     also makes their root filesystems read-only.
 #   - `backend` is an internal network: postgres and redis sit only on it,
 #     so they have no route to the internet and cannot publish host ports.
 #     web/worker also join `egress` for outbound calls (AI model provider,
@@ -22,21 +29,170 @@
 #   - Every password is a Compose secret: a file in ./.secrets (git- and
 #     docker-ignored), mounted read-only at /run/secrets/<name> into only the
 #     services that use it. None is in .env, an image layer or a command line.
-#   - Postgres: the superuser is used only to initialise the cluster.
+#   - Postgres: the superuser is used only to initialise the cluster, and
+#     has no password afterwards.
 #     `football_hub_migrator` owns the schema and runs migrations (the
-#     one-shot `migrate` service); the app runs as `football_hub_app`, which
-#     has DML privileges only (docker/postgres/initdb/10-football-hub-roles.sh).
+#     one-shot `migrate` service) and owner tasks (`ops`); the app runs as
+#     `football_hub_app`, which has DML privileges only
+#     (docker/postgres/initdb/10-football-hub-roles.sh).
 #   - Redis: the unauthenticated `default` user is off. Channels, the cache
 #     and RQ each use their own ACL user limited to their key prefix
 #     (docker/redis/start.sh).
-# config/test_w0_hardening.py asserts all of this.
+#   - Authenticator keys (mfa_*): only web, which checks codes, and ops,
+#     which rotates the keys.
+#
+# Settings: .env is read by Compose and mounted into no container. A setting
+# reaches a service only if one of the lists below names it. `NAME:` without
+# a value passes NAME on from .env (or the shell) when it is set there, and
+# leaves it out otherwise, so the application's own default applies.
+# config/test_w0_hardening.py and config/test_stage12e_deploy.py assert all
+# of this.
 
-# Applied to the application containers (web, worker, migrate).
+x-env-app: &env-app
+  DEBUG: "False"
+  ALLOWED_HOSTS:
+  DB_NAME:
+  # Container-network hostnames. These intentionally override whatever
+  # DB_HOST/DB_PORT/REDIS_URL are set to in .env, because inside Docker
+  # "localhost" would mean the container itself, not the postgres/redis
+  # containers (see docs/docker.md).
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_SSLMODE:
+  DB_CONNECT_TIMEOUT:
+  LOG_MAX_BYTES:
+  LOG_BACKUP_COUNT:
+
+# Web and worker: caches, the job queue, account links, the assistant.
+x-env-runtime: &env-runtime
+  DB_USER: football_hub_app
+  DB_PASSWORD_FILE: /run/secrets/postgres_app_password
+  DB_STATEMENT_TIMEOUT_MS:
+  REDIS_URL: redis://redis:6379/0
+  REDIS_CACHE_PASSWORD_FILE: /run/secrets/redis_cache_password
+  REDIS_RQ_PASSWORD_FILE: /run/secrets/redis_rq_password
+  REDIS_CACHE_SOCKET_TIMEOUT:
+  REDIS_RQ_SOCKET_TIMEOUT:
+  OUTBOX_MAX_ATTEMPTS:
+  ACCOUNT_EMAIL_ORIGIN:
+  # Migrations are the `migrate` service's job.
+  DJANGO_MIGRATE: "0"
+  ASSISTANT_ENABLED:
+  ASSISTANT_MODEL:
+  ASSISTANT_FALLBACK_MODEL:
+  ASSISTANT_EMBEDDING_MODEL:
+  ASSISTANT_EMBEDDING_DIMS:
+  ASSISTANT_RATE_LIMIT_PER_MINUTE:
+  ASSISTANT_RATE_LIMIT_PER_DAY:
+  ASSISTANT_DAILY_TOKEN_BUDGET:
+  ASSISTANT_MONTHLY_BUDGET_USD:
+  ASSISTANT_MAX_OUTPUT_TOKENS:
+  ASSISTANT_MAX_INPUT_CHARS:
+  ASSISTANT_STAFF_ONLY:
+  ASSISTANT_ROLLOUT_PERCENT:
+  ASSISTANT_ALLOW_LOADTEST_MODEL:
+  ASSISTANT_TURN_TOKEN_LIMIT:
+  ASSISTANT_INPUT_PRICE_PER_MTOK:
+  ASSISTANT_OUTPUT_PRICE_PER_MTOK:
+  ASSISTANT_EMBEDDING_PRICE_PER_MTOK:
+  ASSISTANT_ALLOW_ZERO_PRICE:
+  ASSISTANT_MAX_CONCURRENT_TURNS:
+  ASSISTANT_RESERVATION_TTL_SECONDS:
+  ASSISTANT_TURN_TIMEOUT_SECONDS:
+  ASSISTANT_REQUEST_TIMEOUT_SECONDS:
+  ASSISTANT_HANDOFFS_PER_DAY:
+  ASSISTANT_REDACT_PII:
+  ASSISTANT_LINK_ALLOWED_HOSTS:
+  # The model provider's own variables. Prefer a file: add a secret and set
+  # e.g. ANTHROPIC_API_KEY_FILE here instead.
+  ANTHROPIC_API_KEY:
+  OPENAI_API_KEY:
+  OPENROUTER_API_KEY:
+  OLLAMA_API_KEY:
+  OLLAMA_BASE_URL:
+
+# Web only: signing in, sessions, sockets, email, request limits.
+x-env-web: &env-web
+  SECRET_KEY:
+  SECRET_KEY_FALLBACKS:
+  REDIS_CHANNELS_PASSWORD_FILE: /run/secrets/redis_channels_password
+  MFA_SEED_KEYS_FILE: /run/secrets/mfa_seed_keys
+  MFA_CODE_PEPPERS_FILE: /run/secrets/mfa_code_peppers
+  CSRF_TRUSTED_ORIGINS:
+  CLIENT_IP_HEADER:
+  TRUSTED_PROXY_IPS:
+  CSP_VIOLATION_REPORT_PATH:
+  EMAIL_BACKEND:
+  EMAIL_HOST:
+  EMAIL_PORT:
+  EMAIL_USE_TLS:
+  EMAIL_USE_SSL:
+  EMAIL_HOST_USER:
+  EMAIL_HOST_PASSWORD:
+  EMAIL_TIMEOUT:
+  DEFAULT_FROM_EMAIL:
+  PASSWORD_RESET_MAX_PER_ADDRESS:
+  PASSWORD_RESET_MAX_PER_SOURCE:
+  PASSWORD_RESET_WINDOW_MINUTES:
+  PASSWORD_RESET_MIN_RESPONSE_SECONDS:
+  PASSWORD_RESET_LEGACY_EMAIL_FALLBACK:
+  RECOVERY_ADDRESS_VERIFY_MINUTES:
+  RECOVERY_ADDRESS_SETTLE_HOURS:
+  MFA_ENROLLMENT_GRANT_MINUTES:
+  MFA_STEP_UP_MAX_FAILURES:
+  MFA_VERIFY_MAX_FAILURES:
+  MFA_ENROLLMENT_CODE_MAX_FAILURES:
+  MFA_ATTEMPT_WINDOW_MINUTES:
+  ADMIN_FRESH_MFA_MINUTES:
+  LOGIN_MAX_FAILED_ATTEMPTS:
+  LOGIN_FAILURE_WINDOW_MINUTES:
+  LOGIN_LOCKOUT_MINUTES:
+  LOGIN_LOCKOUT_MAX_MINUTES:
+  LOGIN_LOCKOUT_RESET_HOURS:
+  LOGIN_SOURCE_MAX_FAILURES:
+  LOGIN_SOURCE_WINDOW_MINUTES:
+  LOGIN_SOURCE_LOCKOUT_MINUTES:
+  LOGIN_SOURCE_IPV6_PREFIX:
+  LOGIN_CAPTCHA_AFTER_ATTEMPTS:
+  REGISTER_MAX_PER_SOURCE:
+  REGISTER_WINDOW_MINUTES:
+  SEARCH_RATE_LIMIT_PER_MINUTE:
+  SESSION_INACTIVITY_TIMEOUT:
+  WEBSOCKET_REVALIDATE_SECONDS:
+  WEBSOCKET_MAX_PER_USER:
+  WEBSOCKET_DEGRADED_MAX_PER_USER:
+  WEBSOCKET_DEGRADED_MAX_TOTAL:
+  WEBSOCKET_MAX_MESSAGE_BYTES:
+
+# The schema owner: migrations and the tasks the running site may not do.
+x-env-owner: &env-owner
+  DB_USER: football_hub_migrator
+  DB_PASSWORD_FILE: /run/secrets/postgres_migrator_password
+  # Schema changes and retention may legitimately run longer than the
+  # application's per-statement cap.
+  DB_STATEMENT_TIMEOUT_MS: "0"
+  REDIS_URL: ""
+  DJANGO_COLLECTSTATIC: "0"
+
+# Applied to the application containers (web, worker, migrate, ops). The
+# process and memory limits, here and below, are far above what the demo
+# uses: they keep one runaway container from taking the whole machine down.
 x-app-hardening: &app-hardening
   security_opt:
     - no-new-privileges:true
   cap_drop:
     - ALL
+  pids_limit: 256
+  mem_limit: 1g
+
+# Container output is kept in bounded files (Docker's default is unlimited).
+# It is deleted with the container: what must outlive one is in the database
+# and in the log volumes (docs/security/operations-security.md, section 5).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
 
 services:
   postgres:
@@ -88,8 +244,11 @@ services:
       - FOWNER
       - SETGID
       - SETUID
+    pids_limit: 256
+    mem_limit: 1g
     networks:
       - backend
+    logging: *logging
     # No host port published: only the app containers reach Postgres, over
     # the internal `backend` network at hostname `postgres`.
 
@@ -120,32 +279,26 @@ services:
     cap_add:
       - SETGID
       - SETUID
+    pids_limit: 64
+    mem_limit: 256m
     networks:
       - backend
+    logging: *logging
     # No host port published, same reasoning as postgres above.
 
   # One-shot: applies migrations and role setup as the schema-owning
   # migrator role, then exits. web and worker start only after it succeeds,
-  # and never hold the migrator's credentials themselves.
+  # and never hold the migrator's credentials themselves. It is given the
+  # database password and nothing else.
   migrate:
     <<: *app-hardening
     build:
       context: .
     command: ["true"]
-    env_file:
-      - .env
     environment:
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_USER: football_hub_migrator
-      DB_PASSWORD_FILE: /run/secrets/postgres_migrator_password
+      <<: [*env-app, *env-owner]
+      FH_SERVICE: migrate
       DJANGO_MIGRATE: "1"
-      DJANGO_COLLECTSTATIC: "0"
-      # Schema changes may legitimately run longer than the application's
-      # per-statement cap (DB_STATEMENT_TIMEOUT_MS, config/settings.py).
-      DB_STATEMENT_TIMEOUT_MS: "0"
-      # Migrations need no Redis.
-      REDIS_URL: ""
     secrets:
       - postgres_migrator_password
     depends_on:
@@ -153,33 +306,55 @@ services:
         condition: service_healthy
     networks:
       - backend
+    logging: *logging
+
+  # Owner tasks, on request only (`up` never starts it):
+  #   docker compose run --rm ops python manage.py prune_audit_records
+  #   docker compose run --rm ops python manage.py mfa_secrets status
+  # The running site's database role may not delete audit records or change
+  # which MFA key is in use; this one may. It cannot reach the internet.
+  ops:
+    <<: *app-hardening
+    profiles: ["ops"]
+    build:
+      context: .
+    command: ["python", "manage.py", "run_maintenance", "--role", "owner"]
+    environment:
+      <<: [*env-app, *env-owner]
+      FH_SERVICE: ops
+      DJANGO_MIGRATE: "0"
+      MFA_SEED_KEYS_FILE: /run/secrets/mfa_seed_keys
+      MFA_CODE_PEPPERS_FILE: /run/secrets/mfa_code_peppers
+      AUDIT_RETENTION_DAYS:
+      USAGE_RETENTION_DAYS:
+      LOGIN_ATTEMPT_RETENTION_DAYS:
+      CHAT_RETENTION_DAYS:
+      ASSISTANT_RETENTION_DAYS:
+    secrets:
+      - postgres_migrator_password
+      - mfa_seed_keys
+      - mfa_code_peppers
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    logging: *logging
 
   web:
     <<: *app-hardening
     build:
       context: .
-    env_file:
-      - .env
     environment:
-      # Container-network hostnames. These intentionally override
-      # whatever DB_HOST/DB_PORT/REDIS_URL are set to in .env, because
-      # inside Docker "localhost" would mean the web container itself,
-      # not the postgres/redis containers (see docs/docker.md).
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_USER: football_hub_app
-      DB_PASSWORD_FILE: /run/secrets/postgres_app_password
-      REDIS_URL: redis://redis:6379/0
-      REDIS_CHANNELS_PASSWORD_FILE: /run/secrets/redis_channels_password
-      REDIS_CACHE_PASSWORD_FILE: /run/secrets/redis_cache_password
-      REDIS_RQ_PASSWORD_FILE: /run/secrets/redis_rq_password
-      # Migrations are the `migrate` service's job.
-      DJANGO_MIGRATE: "0"
+      <<: [*env-app, *env-runtime, *env-web]
+      FH_SERVICE: web
     secrets:
       - postgres_app_password
       - redis_channels_password
       - redis_cache_password
       - redis_rq_password
+      - mfa_seed_keys
+      - mfa_code_peppers
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -199,10 +374,12 @@ services:
     networks:
       - backend
       - egress
+    logging: *logging
 
-  # Background job worker (django-rq) for the AI assistant: article
-  # embedding and conversation summarisation. Same image as `web`; it needs
-  # the queue and the cache, not the Channels layer.
+  # Background job worker (django-rq): article embedding, conversation
+  # summaries and announcements. Same image as `web`; it needs the queue and
+  # the cache, not the Channels layer, the site's SECRET_KEY or the MFA keys.
+  # The only holder of the Telegram token.
   worker:
     <<: *app-hardening
     # On stop, RQ finishes the running job first (one provider request takes
@@ -213,8 +390,10 @@ services:
     # JSON-serialized jobs, run only through core.jobs.AllowlistedJob (an
     # allowlist of functions and validated arguments), with RQ's scheduler
     # so retries and delayed jobs actually run (consolidated brief D). The
-    # legacy pickle queue `default` has no worker: drain it with
-    # `manage.py migrate_legacy_jobs` (docs, MIGRATION-AND-ROLLBACK-GUIDE).
+    # project's own rqworker command refuses to start with anything else
+    # (core/management/commands/rqworker.py). The legacy pickle queue
+    # `default` has no worker: drain it with `manage.py migrate_legacy_jobs`
+    # (docs/security/operations-security.md, section 6).
     # --worker-ttl 90: the worker waits for a job in 75 s blocking reads with
     # an 85 s socket timeout. RQ derives both from it; its default of 420 s
     # left a worker hanging for minutes on a dead Redis connection (R2-3).
@@ -223,19 +402,12 @@ services:
       --job-class core.jobs.AllowlistedJob
       --serializer rq.serializers.JSONSerializer
       fh_jobs
-    env_file:
-      - .env
     environment:
-      # Same container-network overrides as `web` (see above).
-      DB_HOST: postgres
-      DB_PORT: "5432"
-      DB_USER: football_hub_app
-      DB_PASSWORD_FILE: /run/secrets/postgres_app_password
-      REDIS_URL: redis://redis:6379/0
-      REDIS_CACHE_PASSWORD_FILE: /run/secrets/redis_cache_password
-      REDIS_RQ_PASSWORD_FILE: /run/secrets/redis_rq_password
-      DJANGO_MIGRATE: "0"
+      <<: [*env-app, *env-runtime]
+      FH_SERVICE: worker
       DJANGO_COLLECTSTATIC: "0"
+      TELEGRAM_BOT_TOKEN:
+      TELEGRAM_CHANNEL_ID:
     secrets:
       - postgres_app_password
       - redis_cache_password
@@ -251,6 +423,7 @@ services:
       - backend
       # Embedding jobs call the model provider.
       - egress
+    logging: *logging
 
 networks:
   # Data stores only. internal: no internet route, no published ports.
@@ -275,6 +448,10 @@ secrets:
     file: ./.secrets/redis_rq_password
   redis_ops_password:
     file: ./.secrets/redis_ops_password
+  mfa_seed_keys:
+    file: ./.secrets/mfa_seed_keys
+  mfa_code_peppers:
+    file: ./.secrets/mfa_code_peppers
 
 volumes:
   postgres_data:

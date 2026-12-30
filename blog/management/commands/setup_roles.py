@@ -12,7 +12,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 
 from blog.roles import ADVISORY_LOCK_KEY, ROLE_PERMISSIONS
-from core.security_events import SUCCESS, emit
+from core.security_events import FAILED, SUCCESS, emit
 
 
 def _lock():
@@ -78,7 +78,8 @@ class Command(BaseCommand):
         for name, (added, removed) in sorted(drift.items()):
             verb = "would change" if check else "changed"
             self.stdout.write(f"{name}: {verb}: +{added or '[]'} -{removed or '[]'}")
-        emit("roles.reconcile", SUCCESS, actor=None, check=check, groups_differing=len(drift))
+        emit("roles.reconcile", FAILED if check and drift else SUCCESS, actor=None, check=check,
+             groups_differing=len(drift))
         if check and drift:
             raise CommandError(f"Role permission drift in {len(drift)} group(s).", returncode=1)
         if not drift:

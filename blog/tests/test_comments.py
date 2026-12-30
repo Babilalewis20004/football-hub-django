@@ -29,6 +29,7 @@ class DeleteCommentViewTests(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
         self.comment = Comment.objects.create(
             post=self.post, user=self.commenter, content="Great win!"

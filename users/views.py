@@ -14,9 +14,12 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from .models import RecoveryAddress
+from .models import CustomUser, RecoveryAddress
 from .forms import RegisterForm, ProfileUpdateForm, LoginCaptchaForm, TwoFactorCodeForm
 from . import fresh_mfa, throttle
+from .session_store import end_session
+from .signals import holds_single_session
+from .usernames import canonical_username, possible_username
 from .security import (
     audit_name,
     get_client_ip,
@@ -44,6 +47,8 @@ from .twofactor import (
     RECOVERY_DEVICE_NAME,
 )
 from . import audit, grants, mfa_secrets, recovery_limits, superusers
+from core import ratelimit
+from core.security_events import DENIED, SUCCESS, emit
 from .headers import mark_recovery_response, recovery_page
 from .recovery_address import (
     ROUTE_APPROVE,
@@ -52,6 +57,7 @@ from .recovery_address import (
     ROUTE_REGISTRATION,
     approval_link,
     change_route,
+    checked_address,
     record_verified_address,
     send_account_email,
     settle_hours,
@@ -61,8 +67,8 @@ from .recovery_address import (
 )
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.core.validators import validate_email
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.http import HttpResponse
 from django.views.decorators.cache import never_cache
 from django_otp import DEVICE_ID_SESSION_KEY
 from django_otp.plugins.otp_totp.models import TOTPDevice
@@ -131,24 +137,27 @@ def register(request):
             recovery_limits.REGISTER_SOURCE, recovery_limits.source_value(get_client_ip(request)),
             settings.REGISTER_MAX_PER_SOURCE, settings.REGISTER_WINDOW_MINUTES,
         ):
-            from core.security_events import DENIED, emit
-
             emit("request.rate_limited", DENIED, request=request, scope="register")
             messages.error(request, "Too many registrations from your network. Please try again later.")
             return render(request, 'users/register.html', {'form': RegisterForm()}, status=429)
 
+        user = None
         if form.is_valid():
-            user = form.save()
-            logger.info(f"New user registered: {user.username}")
+            try:
+                with transaction.atomic():
+                    user = form.save()
+            except IntegrityError:
+                # Somebody took the name, or the same name in other letter
+                # case, after the form looked (users migration 0009).
+                form.add_error("username", form.instance.unique_error_message(CustomUser, ["username"]))
+        if user is not None:
+            logger.info("New user registered: %s", audit_name(user.username))
 
             login(request, user)
-            logger.info(f"User logged in immediately after registration: {user.username}")
+            logger.info("User logged in immediately after registration: %s", audit_name(user.username))
 
             return redirect('/')
-        else:
-            security_logger.warning(
-                f"Failed registration attempt from IP {request.META.get('REMOTE_ADDR')}"
-            )
+        security_logger.warning("Failed registration attempt from IP %s", get_client_ip(request))
     else:
         form = RegisterForm()
 
@@ -161,14 +170,27 @@ def register(request):
 PUBLIC_LOGIN_ROLES = ("editor", "author", "contributor", "reader")
 
 
+def _check_password(request, username, password):
+    """The account `username` (canonical) signs in to with `password`, or
+    None. A name no account can have is not looked up, but costs the same
+    password hash as an unknown one (django.contrib.auth.backends.
+    ModelBackend), so the two cannot be told apart by timing either."""
+    if not possible_username(username):
+        CustomUser().set_password(password)
+        return None
+    return authenticate(request, username=username, password=password)
+
+
 def login_view(request):
     # `next` can arrive via querystring (GET, e.g. ?next=/posts/my-slug/)
     # or as a hidden field re-submitted with the POST.
     next_url = request.POST.get("next") or request.GET.get("next")
 
     if request.method == "POST":
-        username = request.POST.get("username")
-        password = request.POST.get("password")
+        # One spelling for the counters, the password check and the audit
+        # trail, so they all speak of the same account (FR-01).
+        username = canonical_username(request.POST.get("username"))
+        password = request.POST.get("password") or ""
         role = request.POST.get("role")
         ip_address = get_client_ip(request)
 
@@ -228,7 +250,7 @@ def login_view(request):
                 {"error": error, "next": next_url, "captcha_form": _maybe_captcha_form(username)},
             )
 
-        user = authenticate(request, username=username, password=password)
+        user = _check_password(request, username, password)
 
         # Reject on missing user OR role mismatch, but always show the same
         # generic error - a role-specific message would let an attacker use
@@ -278,11 +300,36 @@ def login_view(request):
 
 
 @require_POST
-@login_required
 def logout_view(request):
-    logger.info(f"User logged out: {request.user.username}")
-    logout(request)
+    if request.user.is_authenticated:
+        logger.info("User logged out: %s", audit_name(request.user.username))
+        logout(request)
+    else:
+        # Not signed in under this key. If another request of the same
+        # browser renewed the key a moment ago (a 2FA check, a password
+        # change), the person still asked to be signed out: end that session.
+        end_session(request.COOKIES.get(settings.SESSION_COOKIE_NAME))
     return redirect("home")
+
+
+def _profile_page(request, form, **extra):
+    user = request.user
+    return render(
+        request,
+        'users/profile.html',
+        {
+            'form': form,
+            'two_factor_enabled': user_has_2fa_enabled(user),
+            'two_factor_required': user_requires_2fa(user),
+            'recovery_codes_remaining': recovery_codes_remaining(user),
+            'recovery_codes_legacy': mfa_secrets.has_legacy_codes(user),
+            **_recovery_address_context(user),
+            **extra,
+        }
+    )
+
+
+AVATARS_PER_HOUR = 20  # of one account; each is decoded and written again
 
 
 @never_cache
@@ -290,6 +337,10 @@ def logout_view(request):
 @recovery_page
 def profile(request):
     if request.method == "POST":
+        if request.FILES and ratelimit.exceeded("avatar", request.user.pk, limit=AVATARS_PER_HOUR, window=3600):
+            emit("request.rate_limited", DENIED, request=request, scope="avatar")
+            return HttpResponse("Too many pictures. Please try again in an hour.", status=429,
+                                content_type="text/plain", headers={"Retry-After": "3600"})
         form = ProfileUpdateForm(
             request.POST,
             request.FILES,
@@ -307,58 +358,34 @@ def profile(request):
     else:
         form = ProfileUpdateForm(instance=request.user)
 
-    return render(
-        request,
-        'users/profile.html',
-        {
-            'form': form,
-            'two_factor_enabled': user_has_2fa_enabled(request.user),
-            'two_factor_required': user_requires_2fa(request.user),
-            'recovery_codes_remaining': recovery_codes_remaining(request.user),
-            'recovery_codes_legacy': mfa_secrets.has_legacy_codes(request.user),
-            **_recovery_address_context(request.user),
-        }
-    )
+    return _profile_page(request, form)
 
 
+@never_cache
 @require_POST
 @login_required
+@recovery_page
 def delete_account(request):
-    password = request.POST.get("password")
+    """Delete the signed-in account. Permanent, so it needs the same fresh
+    proof as a factor change: the password and, with 2FA on, a current code,
+    under the step-up failure budget (users.twofactor.check_step_up)."""
     user = request.user
 
-    if not user.check_password(password):
-        security_logger.warning(
-            f"Failed account deletion attempt (incorrect password) by {user.username}"
-        )
-        form = ProfileUpdateForm(instance=user)
-        return render(
-            request,
-            'users/profile.html',
-            {
-                'form': form,
-                'delete_error': "Incorrect password. Your account was not deleted.",
-            }
-        )
+    def refused(message):
+        return _profile_page(request, ProfileUpdateForm(instance=user), delete_error=message)
+
+    ok, error = check_step_up(user, request.POST.get("password"), request.POST.get("code"))
+    if not ok:
+        audit.record("account_deleted", audit.DENIED, actor=user, target=user, ip=get_client_ip(request),
+                     reason_code="step_up_failed")
+        return refused(f"{error} Your account was not deleted.")
 
     if user.posts.exists():
         # Post.author is PROTECT (OI-1): deleting the account must not take
         # the articles with it. An editor reassigns or removes them first.
-        from core.security_events import DENIED, emit
-
         emit("account.delete_refused", DENIED, request=request, reason="has_posts")
-        form = ProfileUpdateForm(instance=user)
-        return render(
-            request,
-            'users/profile.html',
-            {
-                'form': form,
-                'delete_error': "Your account still has posts. Ask an editor to reassign or remove "
-                                "them before deleting your account.",
-            }
-        )
-
-    from core.security_events import DENIED, SUCCESS, emit
+        return refused("Your account still has posts. Ask an editor to reassign or remove "
+                       "them before deleting your account.")
 
     user_id, ip = user.pk, get_client_ip(request)
     try:
@@ -369,10 +396,7 @@ def delete_account(request):
             user.delete()
     except superusers.LastSuperuser as exc:
         emit("admin.last_superuser_refused", DENIED, request=request, target=user)
-        return render(
-            request, 'users/profile.html',
-            {'form': ProfileUpdateForm(instance=user), 'delete_error': str(exc)},
-        )
+        return refused(str(exc))
     emit("account.delete", SUCCESS, actor=None, ip=None, deleted_user_id=user_id)
     logger.info("Account deleted: %s", user_id)
 
@@ -511,10 +535,11 @@ def _activate(request, user, grant, code):
             actor=account, target=account, ip=get_client_ip(request),
             channel=grant.channel, sessions_ended=ended, replaced_factor=bool(replaced),
         )
-
-    otp_login(request, device)
-    rotate_session(request)
-    fresh_mfa.mark_fresh(request)
+        # Last, and inside the transaction: a session signed out meanwhile
+        # undoes the enrollment (users.twofactor.rotate_session).
+        otp_login(request, device)
+        rotate_session(request)
+        fresh_mfa.mark_fresh(request)
     logger.info("2FA enabled: %s", user.username)
     return codes
 
@@ -628,11 +653,19 @@ def two_factor_verify(request):
     if request.method == "POST":
         form = TwoFactorCodeForm(request.POST)
         if form.is_valid():
-            device, error = verify_user_code(user, form.cleaned_data["code"])
+            with transaction.atomic():
+                # Spending the code and raising the session go together: if
+                # the session was signed out meanwhile, neither happens. The
+                # account is locked first (lock order: users.twofactor).
+                lock_account(user)
+                device, error = verify_user_code(user, form.cleaned_data["code"])
+                if device is not None:
+                    otp_login(request, device)
+                    if holds_single_session(user):
+                        end_sessions(user, keep_session_key=request.session.session_key)
+                    rotate_session(request)
+                    fresh_mfa.mark_fresh(request)
             if device is not None:
-                otp_login(request, device)
-                rotate_session(request)
-                fresh_mfa.mark_fresh(request)
                 if isinstance(device, StaticDevice):
                     remaining = recovery_codes_remaining(user)
                     security_logger.warning(
@@ -692,9 +725,9 @@ def two_factor_disable(request):
         ended = end_sessions(user, keep_session_key=request.session.session_key)
         audit.record("mfa_disabled", audit.SUCCESS, actor=user, target=user, ip=get_client_ip(request),
                      devices_removed=removed, grants_revoked=revoked, sessions_ended=ended)
-    request.session.pop(DEVICE_ID_SESSION_KEY, None)
-    request.session.pop(fresh_mfa.SESSION_KEY, None)
-    rotate_session(request)
+        request.session.pop(DEVICE_ID_SESSION_KEY, None)
+        request.session.pop(fresh_mfa.SESSION_KEY, None)
+        rotate_session(request)
     logger.info("2FA disabled: %s", user.username)
     messages.success(request, "Two-factor authentication has been disabled.")
     return redirect("profile")
@@ -714,8 +747,11 @@ def two_factor_regenerate_codes(request):
     if not _step_up_or_message(request, "recovery_codes_regenerated"):
         return redirect("profile")
 
-    recovery_codes = generate_recovery_codes(user)
-    audit.record("recovery_codes_regenerated", audit.SUCCESS, actor=user, target=user, ip=get_client_ip(request))
+    with transaction.atomic():
+        recovery_codes = generate_recovery_codes(user)
+        audit.record("recovery_codes_regenerated", audit.SUCCESS, actor=user, target=user,
+                     ip=get_client_ip(request))
+        rotate_session(request)
     return _codes_response(request, {"recovery_codes": recovery_codes, "just_enrolled": False})
 
 
@@ -783,9 +819,8 @@ def recovery_address_change(request):
     proof `change_route` requires; nothing changes until the new address
     confirms. Any earlier pending change is cancelled."""
     user = request.user
-    email = (request.POST.get("email") or "").strip()
     try:
-        validate_email(email)
+        email = checked_address(request.POST.get("email"))
     except ValidationError:
         messages.error(request, "Enter a valid email address.")
         return redirect("profile")
@@ -906,6 +941,7 @@ def recovery_address_confirm(request):
                      ip=get_client_ip(request), sessions_ended=ended, channel=grant.channel,
                      settle_hours=0 if second_factor else settle_hours(),
                      notified_previous_address=bool(previous))
+        rotate_session(request)
     # The previous recovery address - or, for a first address, the
     # registration address - is told.
     told = previous or (user.email if user.email and user.email.casefold() != address.email.casefold() else "")
@@ -914,7 +950,6 @@ def recovery_address_confirm(request):
             told, "users/recovery_address_notice_subject.txt", "users/recovery_address_notice_email.html",
             {"user": user, "event": "changed"}, purpose="recovery address change notice",
         )
-    rotate_session(request)
     if address.is_usable():
         messages.success(request, "Your recovery address is confirmed.")
     else:

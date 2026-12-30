@@ -33,14 +33,18 @@ def _command(*args, **kwargs):
 TASKS = {
     "reservations": ("app", "settle assistant reservations of crashed calls",
                      _command("assistant_reconcile", apply=True)),
-    "outbox": ("app", "deliver due outbox events", _command("outbox_dispatch")),
+    "outbox": ("app", "queue overdue outbox events for the worker", _command("outbox_dispatch")),
+    "roles": ("app", "compare the role groups with their reviewed manifest (blog/roles.py)",
+              _command("setup_roles", check=True)),
     "login-throttle": ("app", "delete lapsed login counters", _command("login_throttle", "prune")),
     "recovery": ("app", "delete lapsed recovery, MFA and registration counters and ended enrollment grants",
                  _command("account_recovery", "prune")),
     "sessions": ("app", "delete expired sessions", _command("clearsessions")),
     "mfa-keys": ("app", "check that every stored MFA secret has its key", _command("mfa_secrets", "preflight")),
-    "retention": ("owner", "delete audit and usage records past retention",
+    "retention": ("owner", "delete audit, usage and sign-in records past retention",
                   _command("prune_audit_records", apply=True)),
+    "conversations": ("owner", "delete support chats and AI conversations past the age that is set (none by default)",
+                      _command("prune_conversations", apply=True)),
 }
 
 

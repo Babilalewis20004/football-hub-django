@@ -1,4 +1,5 @@
-"""Report that a limit is running without its shared store (IR-07).
+"""Report that a limit, or a live update, is running without its shared
+store (IR-07).
 
     report("search", exc)
 

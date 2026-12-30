@@ -31,7 +31,7 @@ class ReindexPostsCommandTests(TestCase):
         self.draft = make_post(author, category, title='Draft', content=words(40), published=False)
         self.embedder = FakeEmbedder()
         index_post(self.pulled.id, embedder=self.embedder)
-        Post.objects.filter(pk=self.pulled.pk).update(is_published=False)
+        Post.objects.filter(pk=self.pulled.pk).update(is_published=False, status='approved')
 
     def run_command(self, *args):
         out = StringIO()

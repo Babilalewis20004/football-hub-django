@@ -27,11 +27,9 @@
                 <small class="text-muted">{{ session.updated_at|timesince }} ago</small>
             </div>
 
-            {% with last=session.messages.last %}
-                {% if last %}
-                    <div class="small text-truncate support-session-preview">{{ last.sender_name }}: {{ last.body }}</div>
-                {% endif %}
-            {% endwith %}
+            {% if session.last_preview %}
+                <div class="small text-truncate support-session-preview">{{ session.last_sender }}: {{ session.last_preview }}</div>
+            {% endif %}
 
             {% if session.conversation_id %}
                 <span class="badge bg-info text-dark mt-1 support-handoff-badge">From the assistant</span>

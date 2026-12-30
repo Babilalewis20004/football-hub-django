@@ -40,7 +40,8 @@ server {
     ssl_session_cache shared:fh_tls:10m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
-    # HSTS is sent by Django (SECURE_HSTS_SECONDS), once, on every response.
+    # HSTS is sent by Django (SECURE_HSTS_SECONDS) with every page. Uploaded
+    # pictures and errors that nginx answers itself come without it.
 """
 HEADER = ("# GENERATED from default.conf by build_tls_conf.py - do not edit by hand.\n"
           "# HTTPS variant of default.conf; see docker-compose.tls.yml.\n\n")

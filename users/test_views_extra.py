@@ -5,13 +5,18 @@ the lockout, profile updates, account deletion, the "already enrolled" setup
 redirect, the OTP-device-throttled verify path, and the "2FA not enabled"
 regenerate-codes guard.
 """
+from unittest import mock
+
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from django_otp.plugins.otp_totp.models import TOTPDevice
+
+from core import ratelimit
 
 from . import throttle
 from .models import LoginAttempt
@@ -61,6 +66,14 @@ class LoginNextRedirectTests(TestCase):
         )
 
         self.assertRedirects(response, f"{reverse('two_factor_setup')}?next={next_url}")
+
+    def test_a_next_that_is_no_address_is_ignored(self):
+        User.objects.create_user(username="readeruser", password=PASSWORD, role="reader")
+        response = self.client.post(self.login_url, {
+            "username": "readeruser", "password": PASSWORD, "role": "reader", "next": "no-address",
+            **_solved_captcha(),
+        })
+        self.assertRedirects(response, reverse("home"))
 
 
 class WrongCaptchaDoesNotLockOutTests(TestCase):
@@ -177,6 +190,19 @@ class ProfileUpdateViewTests(TestCase):
         self.assertTrue(response.context["form"].errors)
         self.user.refresh_from_db()
         self.assertEqual(self.user.avatar.name, "avatars/default.jpg")
+
+    def test_pictures_per_hour_are_limited(self):
+        def send(**extra):
+            return self.client.post(self.profile_url, {"bio": "", "favorite_team": "Leeds", **extra}).status_code
+
+        def picture():
+            return SimpleUploadedFile("avatar.png", b"no picture", content_type="image/png")
+
+        self.addCleanup(ratelimit.reset, "avatar", self.user.pk, window=3600)
+        with mock.patch("users.views.AVATARS_PER_HOUR", 2), mock.patch("core.media.process_image", side_effect=ValidationError("x")) as work:
+            self.assertEqual([send(avatar=picture()) for _ in range(3)], [200, 200, 429])
+        self.assertEqual(work.call_count, 2)
+        self.assertEqual(send(), 302)  # the rest of the profile can still be changed
 
 
 class DeleteAccountViewTests(TestCase):

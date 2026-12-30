@@ -5,7 +5,8 @@
 
 * Usage reservations past their expiry (the process that held them died)
   are settled at their full reserved amount, exactly once each: a UsageEvent
-  is unique per reservation, so re-running is harmless.
+  is unique per reservation, so re-running is harmless. Those whose call
+  never began are settled at nothing.
 * Posts whose assistant chunks are missing, from another revision, or that
   are no longer published are listed, and with --apply re-indexed through
   the job queue (or inline with --inline).
@@ -26,6 +27,7 @@ from assistant import ledger
 from assistant.indexing import index_post, stale_index_post_ids
 from assistant.models import UsageReservation
 from assistant.tasks import enqueue_post_index
+from core.operators import operator_name
 from core.security_events import SUCCESS, emit
 
 
@@ -58,7 +60,7 @@ class Command(BaseCommand):
                     requeued += 1
                 elif enqueue_post_index(post_id):
                     requeued += 1
-            emit('assistant.reconcile', SUCCESS, settled=settled, reindexed=requeued)
+            emit('assistant.reconcile', SUCCESS, operator=operator_name(), settled=settled, reindexed=requeued)
 
         self.stdout.write(
             f'expired_reservations={expired} settled={settled} '
@@ -75,6 +77,8 @@ class Command(BaseCommand):
             return
         event = ledger.reconcile_usage(
             reservation, input_tokens=input_tokens, output_tokens=output_tokens, cost_usd=cost_usd)
+        if event is not None:
+            emit('assistant.reconcile', SUCCESS, operator=operator_name(), reservation=str(reservation))
         self.stdout.write(
             'nothing to add: the charge already covers it' if event is None else
             f'recorded {event.input_tokens}+{event.output_tokens} tokens, {event.cost_usd} USD ({event.outcome})'

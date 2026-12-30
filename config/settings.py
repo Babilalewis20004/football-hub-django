@@ -9,7 +9,9 @@ https://docs.djangoproject.com/en/6.0/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
+import os
 from pathlib import Path
+from secrets import token_urlsafe
 from urllib.parse import urlsplit, urlunsplit
 
 from decouple import config
@@ -37,18 +39,31 @@ def secret(name, default=None):
     return config(name, default=default)
 
 
+# Which container this process runs in, set by docker-compose.yml: "web",
+# "worker", "migrate" or "ops". Empty when one process does everything
+# (native runs, the test suite). It only decides which secrets are expected.
+SERVICE = config("FH_SERVICE", default="")
+# These never sign or verify anything for a browser, so they are not given
+# the site's key: every process makes one for itself.
+SERVICES_WITHOUT_SITE_KEY = ("migrate", "ops", "worker")
+# These never store or check an authenticator secret, so they get no MFA key
+# files and users.checks does not ask for them.
+SERVICES_WITHOUT_MFA_KEYS = ("migrate", "worker")
+
 # SECRET_KEY, or (recommended in Docker) the file SECRET_KEY_FILE points to,
 # a Compose secret under /run/secrets (consolidated brief J): the key then
 # never appears in the container's environment or `docker inspect`.
-SECRET_KEY = secret("SECRET_KEY")
+SECRET_KEY = token_urlsafe(50) if SERVICE in SERVICES_WITHOUT_SITE_KEY else secret("SECRET_KEY")
 
 DEBUG = config("DEBUG", default=False, cast=bool)
 
-# Declares that this is a real deployment: configuration that is merely
-# warned about elsewhere (no HTTPS, insecure cookies, no HSTS, DEBUG) then
-# stops startup (core.checks, `manage.py preflight`). docker-compose.tls.yml
-# sets it.
-PRODUCTION = config("PRODUCTION", default=False, cast=bool)
+# The security posture. Whatever is not a debug run counts as a real
+# deployment unless it says otherwise: HTTPS redirect, Secure cookies, HSTS
+# and an enforced CSP are then the defaults, and an unsafe or missing setting
+# stops the start (core.checks; `manage.py preflight`, config/asgi.py).
+# PRODUCTION=False declares the local profile, plain HTTP on this machine
+# only: docker-compose.override.yml and the test suite use it.
+PRODUCTION = config("PRODUCTION", default=not DEBUG, cast=bool)
 
 # `manage.py test`: temporary MFA key files (pytest: conftest.py).
 TEST_RUNNER = "config.test_runner.KeyringRunner"
@@ -103,7 +118,10 @@ INSTALLED_APPS = [
 
     'channels',
     'csp',
-    # Background job queue (provides `manage.py rqworker`); see RQ_QUEUES.
+    # Before django_rq: its `rqworker` replaces that app's, whose defaults
+    # would load pickled jobs (core/management/commands/rqworker.py).
+    'core',
+    # Background job queue; see RQ_QUEUES.
     'django_rq',
 
     'crispy_forms',
@@ -118,7 +136,6 @@ INSTALLED_APPS = [
     'django_otp.plugins.otp_totp',
     'django_otp.plugins.otp_static',
 
-    'core',
     'blog',
     'users',
     'chat',
@@ -132,12 +149,16 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'core.headers.SecurityHeadersMiddleware',
     'csp.middleware.CSPMiddleware',
+    'core.request_limits.RequestLimitsMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
+    # Before the sessions: images every visitor may see need none.
+    'blog.views.media.PublicMediaMiddleware',
 
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'core.headers.PrivatePagesMiddleware',
     'django_otp.middleware.OTPMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'users.middleware.SessionInactivityTimeoutMiddleware',
@@ -305,14 +326,13 @@ def _rq_connection(url, db):
     }
 
 
-# Background jobs (consolidated brief D). New work goes to `fh_jobs`, whose
+# Background jobs (consolidated brief D). The only queue is `fh_jobs`, whose
 # payloads are JSON (rq.serializers.JSONSerializer) - a job hash written to
-# Redis is data, never a pickle that runs code when the worker loads it - and
-# whose worker runs only allowlisted functions with validated arguments
-# (core.jobs.AllowlistedJob). `default` is the legacy pickle queue, kept
-# only so `manage.py migrate_legacy_jobs` can read what is still queued
-# there (statically, without unpickling) and re-enqueue it on fh_jobs. No
-# worker listens on it any more.
+# Redis is data, never a pickle that runs code when it is loaded - and whose
+# worker runs only allowlisted functions with validated arguments
+# (core.jobs.AllowlistedJob). The legacy pickle queue `default` is not
+# configured, so nothing here can load what is left on it;
+# `manage.py migrate_legacy_jobs` reads it statically.
 RQ_JOB_QUEUE = 'fh_jobs'
 RQ_QUEUES = {
     RQ_JOB_QUEUE: {
@@ -320,11 +340,16 @@ RQ_QUEUES = {
         'DEFAULT_TIMEOUT': 300,
         'SERIALIZER': 'rq.serializers.JSONSerializer',
     },
-    'default': {
-        **_rq_connection(REDIS_URL or 'redis://localhost:6379', 2),
-        'DEFAULT_TIMEOUT': 300,
-    },
 }
+RQ = {
+    'JOB_CLASS': 'core.jobs.AllowlistedJob',
+    'WORKER_CLASS': 'core.worker.RecoveringWorker',
+}
+# django-rq's admin pages are open to every staff account and can delete,
+# requeue and enqueue jobs (N-19). Not registered: announcements that stopped
+# are listed under Core > Outbox events, for superusers, and by
+# `manage.py outbox_dispatch --list`.
+RQ_SHOW_ADMIN_LINK = False
 
 # Transactional outbox (core.outbox): delivery attempts per event before it
 # is marked failed.
@@ -341,6 +366,12 @@ ASSISTANT_ENABLED = config('ASSISTANT_ENABLED', default=False, cast=bool)
 ASSISTANT_MODEL = config('ASSISTANT_MODEL', default='')
 # Cheaper model for conversation summaries and as a fallback.
 ASSISTANT_FALLBACK_MODEL = config('ASSISTANT_FALLBACK_MODEL', default='')
+# The provider SDKs read their API key from these variables. Give a key as a
+# file (<NAME>_FILE, e.g. a Compose secret) to keep it out of the container's
+# configured environment and `docker inspect`.
+for _name in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY'):
+    if config(f'{_name}_FILE', default=''):
+        os.environ[_name] = secret(_name)
 
 # Embedding model for article retrieval ("<provider>:<model>"); blank means
 # posts are not indexed. DIMS must match assistant.models.EMBEDDING_DIMENSIONS
@@ -409,10 +440,16 @@ ASSISTANT_REQUEST_TIMEOUT_SECONDS = config('ASSISTANT_REQUEST_TIMEOUT_SECONDS', 
 # the reader confirms it.
 ASSISTANT_HANDOFFS_PER_DAY = config('ASSISTANT_HANDOFFS_PER_DAY', default=5, cast=int)
 
-# Retention for the append-only ledgers (`manage.py prune_audit_records`,
-# run as the schema owner). See docs/OPERATIONS-SECURITY.md.
+# Retention for the append-only records (`manage.py prune_audit_records`,
+# run as the schema owner). See docs/security/operations-security.md.
 AUDIT_RETENTION_DAYS = config('AUDIT_RETENTION_DAYS', default=365, cast=int)
 USAGE_RETENTION_DAYS = config('USAGE_RETENTION_DAYS', default=400, cast=int)
+LOGIN_ATTEMPT_RETENTION_DAYS = config('LOGIN_ATTEMPT_RETENTION_DAYS', default=180, cast=int)
+# Age at which closed support chats and AI conversations may be deleted
+# (`manage.py prune_conversations`). 0 keeps them: choosing an age is the
+# decision of whoever runs the site.
+CHAT_RETENTION_DAYS = config('CHAT_RETENTION_DAYS', default=0, cast=int)
+ASSISTANT_RETENTION_DAYS = config('ASSISTANT_RETENTION_DAYS', default=0, cast=int)
 
 # Replace e-mail addresses and phone numbers in readers' questions before
 # they are sent to the model provider (stored text is unchanged).
@@ -482,8 +519,10 @@ AUTH_PASSWORD_VALIDATORS = [
 
 #Server errors, activities and security logs.
 
-LOG_DIR = BASE_DIR / "logs"
-LOG_DIR.mkdir(exist_ok=True)
+# One directory per container: several processes rotating the same file lose
+# lines. The web process (and a native run) writes to logs/ itself.
+LOG_DIR = BASE_DIR / "logs" / (SERVICE if SERVICE != "web" else "")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 # Security and activity logs hold account names and addresses: owner and
 # group only (consolidated brief E). Best effort - a read-only or foreign-
 # owned mount keeps its own mode.
@@ -516,6 +555,7 @@ LOGGING = {
         # Escapes CR/LF and other control characters so request data cannot
         # forge log entries (TM-10; config.log_safety).
         "escape_controls": {"()": "config.log_safety.ControlCharacterFilter"},
+        "without_traceback": {"()": "config.log_safety.WithoutTraceback"},
     },
 
     "handlers": {
@@ -566,11 +606,28 @@ LOGGING = {
         },
     },
 
+    # Whatever has no entry below: libraries, asyncio. This also takes the
+    # place of the handler Daphne's command line puts here before the settings
+    # are loaded, which has no filters and repeated every "django" line.
+    "root": {
+        "handlers": ["console"],
+        "level": "WARNING",
+    },
+
     "loggers": {
         "django": {
             "handlers": ["error_file", "console"],
             "level": "ERROR",
-            "propagate": True,
+            "propagate": False,
+        },
+
+        # A request for a host name that is not ours: one line, not a
+        # traceback among the errors of the application.
+        "django.security.DisallowedHost": {
+            "handlers": ["console"],
+            "filters": ["without_traceback"],
+            "level": "ERROR",
+            "propagate": False,
         },
 
         "security": {
@@ -604,6 +661,14 @@ LOGGING = {
         },
 
         "core": {
+            "handlers": ["activity_file", "console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+
+        # The worker's own lines (started, job done, job failed). Without an
+        # entry here RQ adds a handler of its own, past the filters above.
+        "rq": {
             "handlers": ["activity_file", "console"],
             "level": "INFO",
             "propagate": False,
@@ -644,8 +709,22 @@ STATICFILES_DIRS = [
 
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 
+# WhiteNoise serves the apps' static/ files as they are, without collectstatic
+# and noticing edits. For development servers (docker-compose.override.yml).
+STATIC_FROM_SOURCE = config("STATIC_FROM_SOURCE", default=DEBUG, cast=bool)
+WHITENOISE_USE_FINDERS = STATIC_FROM_SOURCE
+WHITENOISE_AUTOREFRESH = STATIC_FROM_SOURCE
+
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+# blog/views/media.py decides who may see an uploaded image. Empty: Django
+# sends the file itself. Behind the bundled nginx (docker-compose.prod.yml):
+# the internal location that serves the same volume.
+MEDIA_ACCEL_REDIRECT = config("MEDIA_ACCEL_REDIRECT", default="")
+
+# Largest request body: an upload of core.media's limit (5 MB) and the rest
+# of its form. docker/nginx/default.conf refuses the same size earlier.
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -746,9 +825,10 @@ SEARCH_RATE_LIMIT_PER_MINUTE = config("SEARCH_RATE_LIMIT_PER_MINUTE", default=12
 ADMIN_FRESH_MFA_MINUTES = config("ADMIN_FRESH_MFA_MINUTES", default=15, cast=int)
 
 # Optional: posts a message to a Telegram channel whenever a post is
-# published (see blog.services.telegram). Leave both unset to disable —
-# announcements are skipped silently rather than failing the publish action.
-TELEGRAM_BOT_TOKEN = config("TELEGRAM_BOT_TOKEN", default="")
+# published (see blog.services.telegram). Leave both unset to disable:
+# announcements are then skipped rather than failing the publish action.
+# Only the process that sends needs them (in Docker, the worker).
+TELEGRAM_BOT_TOKEN = secret("TELEGRAM_BOT_TOKEN", default="")
 TELEGRAM_CHANNEL_ID = config("TELEGRAM_CHANNEL_ID", default="")
 
 CRISPY_ALLOWED_TEMPLATE_PACKS = "bootstrap5"
@@ -821,6 +901,11 @@ X_FRAME_OPTIONS = 'DENY'
 
 SESSION_COOKIE_HTTPONLY = True
 
+# Largest WebSocket message and frame, for the development server. The
+# entrypoint passes the same value to Daphne itself.
+DAPHNE_WEBSOCKET_MAX_MESSAGE_SIZE = config("WEBSOCKET_MAX_MESSAGE_BYTES", default=65536, cast=int)
+DAPHNE_WEBSOCKET_MAX_FRAME_SIZE = DAPHNE_WEBSOCKET_MAX_MESSAGE_SIZE
+
 # Automatic inactivity timeout (see users.middleware). This is the number
 # of seconds of no requests after which an authenticated session is
 # treated as expired.
@@ -856,16 +941,17 @@ SECURE_CONTENT_TYPE_NOSNIFF = True
 
 SECURE_REFERRER_POLICY = 'same-origin'
 
-# Production only (enable after HTTPS is configured) — set these via env vars
-# once the site is served over HTTPS. Defaults keep local HTTP dev working:
+# HTTPS. On unless this is the local profile (PRODUCTION above); a
+# deployment that switches one off does not start (core.checks).
 # All HTTP traffic is redirected to HTTPS.
 # Session cookies are only sent over secure HTTPS connections.
 # CSRF cookies are only sent over HTTPS.
-# HSTS tells browsers to only ever use HTTPS for this host going forward.
-SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=False, cast=bool)
-SESSION_COOKIE_SECURE = config("SESSION_COOKIE_SECURE", default=False, cast=bool)
-CSRF_COOKIE_SECURE = config("CSRF_COOKIE_SECURE", default=False, cast=bool)
-SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=0, cast=int)
+# HSTS, sent on HTTPS responses only, tells browsers to use nothing but HTTPS
+# for this host. Five minutes to begin with: raise it once HTTPS works.
+SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=PRODUCTION, cast=bool)
+SESSION_COOKIE_SECURE = config("SESSION_COOKIE_SECURE", default=PRODUCTION, cast=bool)
+CSRF_COOKIE_SECURE = config("CSRF_COOKIE_SECURE", default=PRODUCTION, cast=bool)
+SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=300 if PRODUCTION else 0, cast=int)
 SECURE_HSTS_INCLUDE_SUBDOMAINS = config("SECURE_HSTS_INCLUDE_SUBDOMAINS", default=False, cast=bool)
 SECURE_HSTS_PRELOAD = config("SECURE_HSTS_PRELOAD", default=False, cast=bool)
 SESSION_COOKIE_SAMESITE = "Lax"
@@ -887,12 +973,9 @@ PERMISSIONS_POLICY = (
     "microphone=(), payment=(), usb=(), browsing-topics=()"
 )
 
-# Content Security Policy (django-csp) — Report-Only for now.
-#
-# Report-Only mode logs violations to /csp-report/ (see config/views.py)
-# instead of blocking them, so real traffic can be reviewed before this
-# is promoted to an enforced CONTENT_SECURITY_POLICY. See CSP_NOTES.md
-# for what's allowed here, why, and what's needed before enforcing.
+# Content Security Policy (django-csp): enforced unless DEBUG is on.
+# Violations are reported to /csp-report/ (see config/views.py) either way.
+# See CSP_NOTES.md for what's allowed here and why.
 # (Named CSP_VIOLATION_REPORT_PATH, not CSP_REPORT_URI — the latter is a
 # reserved legacy django-csp<4.0 setting name and trips its migration check.)
 CSP_VIOLATION_REPORT_PATH = config("CSP_VIOLATION_REPORT_PATH", default="/csp-report/")
@@ -901,9 +984,10 @@ _CSP_POLICY = {
     "DIRECTIVES": {
         "default-src": [SELF],
 
-        # HTMX + Bootstrap JS from their CDNs, plus per-request nonces for
-        # the few static inline <script> blocks in base.html/profile.html.
-        "script-src": [SELF, NONCE, "https://cdn.jsdelivr.net", "https://unpkg.com"],
+        # The site's own files, and whatever carries the request's nonce: the
+        # few inline <script> blocks and the two CDN scripts in base.html.
+        # No host is allowed as such: anyone can publish on the public CDNs.
+        "script-src": [SELF, NONCE],
 
         # 'unsafe-inline' was required by CKEditor 4, which styled its
         # editing UI at runtime. Its replacement (django-prose-editor) still
@@ -912,11 +996,16 @@ _CSP_POLICY = {
         # report-only mode. Scripts are unaffected: the editor's import map
         # carries the request nonce (blog.views.posts / blog.admin).
         # See CSP_NOTES.md.
-        "style-src": [SELF, UNSAFE_INLINE, "https://cdn.jsdelivr.net"],
+        # From the CDN only the two files base.html links to. (A nonce here
+        # would switch 'unsafe-inline' off.)
+        "style-src": [
+            SELF, UNSAFE_INLINE,
+            "https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css",
+            "https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css",
+        ],
 
-        # bootstrap-icons' woff2 files are served from the same jsdelivr CDN
-        # as its CSS.
-        "font-src": [SELF, "https://cdn.jsdelivr.net"],
+        # bootstrap-icons' font files, next to its CSS.
+        "font-src": [SELF, "https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/fonts/"],
 
         # 'data:' covers the inline QR code image rendered on the 2FA setup
         # page (generated server-side per request, not fetched from
@@ -941,10 +1030,9 @@ _CSP_POLICY = {
     },
 }
 
-# CSP_ENFORCE=True sends the same policy as an enforced
-# Content-Security-Policy (PT-03); by default it stays Report-Only, as
-# before, until reports from real traffic are reviewed (CSP_NOTES.md).
-if config("CSP_ENFORCE", default=False, cast=bool):
+# With DEBUG on (whose error pages use inline scripts), or CSP_ENFORCE=False
+# in the local profile, the same policy is only reported on (PT-03).
+if config("CSP_ENFORCE", default=not DEBUG, cast=bool):
     CONTENT_SECURITY_POLICY = _CSP_POLICY
 else:
     CONTENT_SECURITY_POLICY_REPORT_ONLY = _CSP_POLICY

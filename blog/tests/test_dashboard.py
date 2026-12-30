@@ -25,6 +25,7 @@ class SavedPostsViewTests(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
 
     def test_requires_login(self):

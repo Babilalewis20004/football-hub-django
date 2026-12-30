@@ -1,8 +1,11 @@
 """Inspect, migrate and rotate authenticator secrets at rest.
 
-    manage.py mfa_secrets status      counts per format and key id; opens every seed
+    manage.py mfa_secrets status      counts per format and key id; opens every
+                                      seed; exit 2 if anything cannot be used
     manage.py mfa_secrets preflight   exit 2 if stored records need a key that is
-                                      missing, wrong or retired (run at startup)
+                                      missing, wrong or retired (run at startup).
+                                      Opens every seed; single damaged ones are
+                                      reported and do not stop the site
     manage.py mfa_secrets migrate [--seeds] [--codes] [--apply]
         Seal plaintext seeds, rewrite enc1 seeds as enc2 (bound to the
         device), and replace plaintext recovery codes by digests. The codes
@@ -22,6 +25,10 @@
         refuses writes under it. Keep the key offline for as long as a
         backup that needs it is kept.
 
+    `activate` and `retire` change the key registry, which only the schema
+    owner may do (users migration 0009). In Docker:
+        docker compose run --rm ops python manage.py mfa_secrets activate ...
+
   Rollback aids, before deploying older code:
     manage.py mfa_secrets downgrade [--apply]   enc2 seeds -> enc1
     manage.py mfa_secrets unseal [--apply]      sealed seeds -> plaintext hex
@@ -36,15 +43,22 @@ import os
 import secrets
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
+from core.operators import operator_name
 from core.security_events import SUCCESS, emit
 from users import mfa_secrets as ms
 from users.models import MfaKey, RecoveryCodeDigest
 
 KINDS = (ms.SEED, ms.PEPPER)
+
+OWNER_ONLY = (
+    "The database refused the change. Key states are changed by the schema owner, not by the role the "
+    "site runs with. In Docker: docker compose run --rm ops python manage.py mfa_secrets ... "
+    "Nothing was changed."
+)
 
 
 class Command(BaseCommand):
@@ -83,6 +97,10 @@ class Command(BaseCommand):
             raise CommandError(f"keyring: {exc}")
         except ms.SecretUnavailable as exc:
             raise CommandError(f"stopped: {exc}")
+        except DatabaseError as exc:
+            if action not in ("activate", "retire"):
+                raise
+            raise CommandError(OWNER_ONLY) from exc
 
     # --- status, preflight ----------------------------------------------------
 
@@ -103,11 +121,11 @@ class Command(BaseCommand):
         self.stdout.write(f"TOTP seeds: {found['seeds'] or 'none'}")
         self.stdout.write(f"recovery codes: {found['codes'] or 'none'}")
         self._report(found)
-        if found["problems"]:
+        if found["problems"] or found["unreadable_seeds"]:
             raise CommandError("Some authenticator secrets cannot be used with the configured keys.", returncode=2)
 
     def do_preflight(self, **options):
-        found = ms.inventory()
+        found = ms.inventory(open_seeds=True)
         self._report(found)
         if found["problems"]:
             raise CommandError(
@@ -172,7 +190,7 @@ class Command(BaseCommand):
             self.stdout.write(f"recovery codes {'hashed' if apply else 'to hash'}: {n}")
             self.stdout.write(f"recovery codes in the older digest format, left as they are: {legacy}")
         if apply:
-            emit("mfa.secrets_migrate", SUCCESS, actor=None, seeds=bool(seeds), recovery=bool(codes))
+            emit("mfa.secrets_migrate", SUCCESS, operator=operator_name(), seeds=bool(seeds), recovery=bool(codes))
         else:
             self.stdout.write("report only; add --apply to change rows")
 
@@ -183,7 +201,7 @@ class Command(BaseCommand):
             else ms.seal(self._hex(d), d.user_id, d.pk, active), apply)
         self.stdout.write(f"seeds {'re-sealed' if apply else 'to re-seal'} under {active[0]}: {n}")
         if apply:
-            emit("mfa.secrets_rotate", SUCCESS, actor=None, resealed=n)
+            emit("mfa.secrets_rotate", SUCCESS, operator=operator_name(), resealed=n)
 
     def do_downgrade(self, apply=False, **options):
         active = self._active(ms.SEED)
@@ -192,13 +210,13 @@ class Command(BaseCommand):
             if ms.sealed_version(d.key) == ms.SEALED_V2 else None, apply)
         self.stdout.write(f"seeds {'downgraded' if apply else 'to downgrade'} to enc1: {n}")
         if apply:
-            emit("mfa.secrets_migrate", SUCCESS, actor=None, downgraded=n)
+            emit("mfa.secrets_migrate", SUCCESS, operator=operator_name(), downgraded=n)
 
     def do_unseal(self, apply=False, **options):
         n = self._rewrite_seeds(lambda d: self._hex(d) if ms.is_sealed(d.key) else None, apply)
         self.stdout.write(f"seeds {'unsealed' if apply else 'to unseal'}: {n}")
         if apply:
-            emit("mfa.secrets_migrate", SUCCESS, actor=None, unsealed=n)
+            emit("mfa.secrets_migrate", SUCCESS, operator=operator_name(), unsealed=n)
 
     # --- keys ---------------------------------------------------------------
 
@@ -231,7 +249,7 @@ class Command(BaseCommand):
             MfaKey.objects.filter(kind=kind, state=MfaKey.ACTIVE).update(state=MfaKey.READABLE)
             MfaKey.objects.update_or_create(
                 kind=kind, key_id=key_id, defaults={"state": MfaKey.ACTIVE, "fingerprint": mark})
-        emit("mfa.key_state", SUCCESS, actor=None, kind=kind, kid=key_id, state="active")
+        emit("mfa.key_state", SUCCESS, operator=operator_name(), kind=kind, kid=key_id, state="active")
         self.stdout.write(f"{kind} key {key_id} is now active; earlier keys stay readable")
 
     def _references(self, kind, key_id):
@@ -265,7 +283,7 @@ class Command(BaseCommand):
                     "store it offline for as long as they are kept; then repeat with --backups-checked.")
             row.state = MfaKey.RETIRED
             row.save(update_fields=["state", "changed_at"])
-        emit("mfa.key_state", SUCCESS, actor=None, kind=kind, kid=key_id, state="retired")
+        emit("mfa.key_state", SUCCESS, operator=operator_name(), kind=kind, kid=key_id, state="retired")
         self.stdout.write(f"{kind} key {key_id} retired; it can be removed from the live key file")
 
     def do_generate_key(self, kind, key_id, output, **options):

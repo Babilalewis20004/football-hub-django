@@ -23,6 +23,15 @@ def escape_controls(text):
     return _CONTROL.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
+class WithoutTraceback(logging.Filter):
+    """For a logger whose records describe the caller's mistake, not ours:
+    the line stays, the traceback behind it goes. Never drops a record."""
+
+    def filter(self, record):
+        record.exc_info = record.exc_text = None
+        return True
+
+
 class ControlCharacterFilter(logging.Filter):
     """Never drops a record; only rewrites its message when needed."""
 

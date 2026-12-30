@@ -34,6 +34,7 @@ class TaxonomyBaseTestCase(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
         self.published_post.tags.add("city", "football")
 

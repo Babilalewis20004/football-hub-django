@@ -75,6 +75,16 @@ class WidgetSelectionTests(TestCase):
         self.assertContains(response, 'maxlength="2000"')
 
     @ENABLED
+    def test_readers_are_told_who_can_read_along_before_they_ask_for_a_person(self):
+        # Stage 12-E (OBS-04): the support room shows the team the questions
+        # and answers that came before the hand-off.
+        self.client.force_login(self.reader)
+        response = self.home()
+
+        self.assertContains(response, 'If you talk to a person, our team can read this conversation.')
+        self.assertContains(response, 'aria-describedby="assistant-handoff-notice"')
+
+    @ENABLED
     def test_full_rollout_shows_anonymous_visitors_a_login_prompt(self):
         response = self.home()
 

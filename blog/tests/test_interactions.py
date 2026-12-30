@@ -43,6 +43,7 @@ class InteractionsBaseTestCase(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
 
         self.draft_post = Post.objects.create(

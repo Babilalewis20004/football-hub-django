@@ -46,6 +46,8 @@
     {% endfor %}
 
 </div>
+
+{% include "components/pagination.html" with page_obj=bookmarks %}
 {% else %}
     <p class="text-muted">No saved posts yet.</p>
 {% endif %}

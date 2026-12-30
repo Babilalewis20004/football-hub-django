@@ -9,9 +9,14 @@ valid arguments is re-enqueued on the JSON queue and its id removed from the
 legacy queue list; its job hash is kept, marked `fh_migrated_to`, until it
 expires. Anything else stays exactly where it is and is reported - nothing
 is deleted. Jobs in the legacy queue's scheduled, deferred and failed
-registries are counted, not moved (they need the retired pickle worker;
-see MIGRATION-AND-ROLLBACK-GUIDE).
+registries are counted, not moved (they need the retired pickle worker).
+
+Safe to interrupt and repeat: the new job's id is written on the old job
+before anything is queued, so a second run continues with the same id
+instead of queueing the job again. The legacy queue is not in RQ_QUEUES;
+nothing in this project can start a worker or a page that unpickles it.
 """
+import uuid
 from collections import Counter
 
 import django_rq
@@ -21,6 +26,7 @@ from rq.serializers import JSONSerializer
 
 from core import jobs
 from core.legacy_jobs import UnsafePayload, parse_payload
+from core.operators import operator_name
 from core.security_events import DENIED, SUCCESS, emit
 
 
@@ -34,7 +40,7 @@ class Command(BaseCommand):
         parser.add_argument("--limit", type=int, default=10000)
 
     def handle(self, *args, apply=False, queue="default", target=None, limit=10000, **options):
-        connection = django_rq.get_connection("default")
+        connection = django_rq.get_connection(jobs.job_queue_name())
         target = target or jobs.job_queue_name()
         if target == queue:
             self.stderr.write("target and legacy queue must differ")
@@ -56,8 +62,11 @@ class Command(BaseCommand):
             outcome["migratable"] += 1
             if not apply:
                 continue
-            new_job = destination.enqueue(func_name, *job_args)
-            connection.hset(job_key, "fh_migrated_to", new_job.id)
+            new_id = str(uuid.uuid4())
+            if not connection.hsetnx(job_key, "fh_migrated_to", new_id):
+                new_id = connection.hget(job_key, "fh_migrated_to").decode()
+            if not connection.exists(f"rq:job:{new_id}"):
+                destination.enqueue(func_name, *job_args, job_id=new_id)
             connection.lrem(list_key, 1, raw_id)
             outcome["moved"] += 1
         for registry in ("scheduled", "deferred", "failed", "started"):
@@ -69,7 +78,7 @@ class Command(BaseCommand):
         if not outcome:
             self.stdout.write(f"legacy queue {queue!r} is empty")
         if apply:
-            emit("job.legacy_migrated", SUCCESS, actor=None, moved=outcome.get("moved", 0))
+            emit("job.legacy_migrated", SUCCESS, operator=operator_name(), moved=outcome.get("moved", 0))
             self.stdout.write(f"moved {outcome.get('moved', 0)} job(s) to {target!r}")
         else:
             self.stdout.write("report only; add --apply to move the migratable jobs")

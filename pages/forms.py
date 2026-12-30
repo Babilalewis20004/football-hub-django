@@ -4,6 +4,16 @@ from .models import Feedback, Subscriber
 
 
 class FeedbackForm(forms.ModelForm):
+    # Bounded here and not in the column, so entries already stored stay valid.
+    comment = forms.CharField(
+        required=False,
+        max_length=4000,
+        widget=forms.Textarea(attrs={
+            "class": "form-control",
+            "rows": 4,
+            "placeholder": "Tell us what you think, or how we can improve..."
+        }),
+    )
 
     class Meta:
         model = Feedback
@@ -16,11 +26,6 @@ class FeedbackForm(forms.ModelForm):
             "email": forms.EmailInput(attrs={
                 "class": "form-control",
                 "placeholder": "you@example.com (optional)"
-            }),
-            "comment": forms.Textarea(attrs={
-                "class": "form-control",
-                "rows": 4,
-                "placeholder": "Tell us what you think, or how we can improve..."
             }),
         }
 

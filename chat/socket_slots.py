@@ -2,8 +2,12 @@
 
 Each open socket holds one of WEBSOCKET_MAX_PER_USER slots in the shared
 cache. A slot is a lease: the socket renews it while it lives, so slots of a
-crashed process free themselves after LEASE_SECONDS, and an active socket
+crashed process free themselves after lease_seconds(), and an active socket
 never loses its slot because a counter expired.
+
+Claiming a slot is one atomic command (SET NX). Renewing and releasing need
+two, and the cache account may not run scripts, so their order carries the
+guarantee: the lease is extended first and the owner read second (_holds).
 
 If the cache is unreachable the shared count is unknown. The limit is then
 enforced per process, and lower: WEBSOCKET_DEGRADED_MAX_PER_USER sockets per
@@ -16,6 +20,7 @@ database on every check, whatever the state of the cache.
 """
 import logging
 import secrets
+import time
 from collections import Counter
 
 from django.conf import settings
@@ -52,13 +57,30 @@ class SocketSlot:
         self.held = False
 
     async def _claim_shared(self):
-        """True: got a shared slot. False: all taken. Raises if the cache fails."""
+        """True: got a shared slot. False: all taken. Raises if the cache fails.
+
+        `key` is set before each attempt, so a claim whose answer never
+        arrived (a timeout, a connection cancelled halfway) can still be
+        recognised by _holds() and given back by release()."""
         for index in range(_limit('WEBSOCKET_MAX_PER_USER', 10)):
-            key = f'ws:slot:{self.user_pk}:{index}'
-            if await cache.aadd(key, self.token, timeout=lease_seconds()):
-                self.key = key
+            self.key = f'ws:slot:{self.user_pk}:{index}'
+            if await cache.aadd(self.key, self.token, timeout=lease_seconds()):
                 return True
+        self.key = None
         return False
+
+    async def _holds(self):
+        """Whether the shared slot is this socket's, with a fresh lease if so.
+
+        Extending comes first (CR-03). After it the key lives for a whole
+        lease, so if it then names this socket, no other can take it before
+        that lease ends. Reading first left a moment in which the lease could
+        expire and another socket claim the slot, which this one would then
+        have prolonged as its own, or deleted. Extending a slot that turns
+        out to be someone else's does no harm: they renew it as well."""
+        if self.key is None or not await cache.atouch(self.key, lease_seconds()):
+            return False
+        return await cache.aget(self.key) == self.token
 
     async def acquire(self):
         try:
@@ -79,13 +101,9 @@ class SocketSlot:
     async def renew(self):
         """False when the account is over its quota and this socket must close."""
         try:
-            if self.key is not None:
-                holder = await cache.aget(self.key)
-                if holder == self.token:
-                    await cache.atouch(self.key, lease_seconds())
-                    return True
-                self.key = None  # lease lost (cache restarted or flushed)
-            if not await self._claim_shared():
+            # Not held: the lease was lost (cache restarted or flushed, this
+            # process stalled for longer than it lasts) or never taken.
+            if not await self._holds() and not await self._claim_shared():
                 return False
             _unshared.discard(self.token)
         except Exception as exc:  # noqa: BLE001 - keep a socket that was admitted
@@ -93,18 +111,21 @@ class SocketSlot:
         return True
 
     async def release(self):
-        if not self.held:
+        if self.held:
+            self.held = False
+            _unshared.discard(self.token)
+            _open[self.user_pk] -= 1
+            if _open[self.user_pk] <= 0:
+                del _open[self.user_pk]
+        if self.key is None:
             return
-        self.held = False
-        _unshared.discard(self.token)
-        _open[self.user_pk] -= 1
-        if _open[self.user_pk] <= 0:
-            del _open[self.user_pk]
-        key, self.key = self.key, None
-        if key is None:
-            return
+        started = time.monotonic()
         try:
-            if await cache.aget(key) == self.token:
-                await cache.adelete(key)
+            # Deleting is safe only within the lease _holds() just extended.
+            # A process that stalls in between leaves the slot to expire.
+            if await self._holds() and time.monotonic() - started < lease_seconds() / 2:
+                await cache.adelete(self.key)
         except Exception as exc:  # noqa: BLE001 - the lease expires by itself
             report('websocket_quota', exc)
+        finally:
+            self.key = None

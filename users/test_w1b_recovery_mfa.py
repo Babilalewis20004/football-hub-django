@@ -689,6 +689,19 @@ class RecoveryAddressApprovalTests(TestCase):
         self.assertTrue(event.actor_label.startswith("operator:"))
         self.assertEqual(event.detail["channel"], "operator")
 
+    def test_an_address_longer_than_the_column_is_refused(self):
+        """Django's rule for addresses passes 320 characters; 254 can be kept."""
+        longest, longer = ("a" * (length - len("@example.test")) + "@example.test" for length in (254, 255))
+        client = session_client(self.user)
+        self.assertRedirects(self.request_change(client, longer), reverse("profile"), fetch_redirect_response=False)
+        with self.assertRaisesMessage(CommandError, "Not a valid email address."):
+            call_command("account_recovery", "approve-address", "--user", "w1b-approver", "--email", longer,
+                         "--reason", "holder verified by video call")
+        self.assertFalse(AccountSecurityGrant.objects.exists())
+        self.assertEqual(mail.outbox, [])
+        self.request_change(client, longest)
+        self.assertEqual(AccountSecurityGrant.objects.get().target_email, longest)
+
 
 @MAIL
 class OperatorAssistedResetTests(TestCase):

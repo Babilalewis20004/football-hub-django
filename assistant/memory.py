@@ -78,16 +78,19 @@ def build_history(conversation: Conversation, *, exclude_ids=(), budget=HISTORY_
         used += turn.tokens
     window.reverse()
 
+    # Replies and the summary are masked too: they can repeat what the
+    # reader typed.
     messages = []
     for turn in window:
         messages.append(ModelRequest(parts=[UserPromptPart(content=redact_pii(turn.user.content))]))
-        messages.append(ModelResponse(parts=[TextPart(content=turn.assistant.content)]))
+        messages.append(ModelResponse(parts=[TextPart(content=redact_pii(turn.assistant.content))]))
+    summary = redact_pii(conversation.summary)
 
     return History(
         messages=messages,
-        summary=conversation.summary,
+        summary=summary,
         needs_summary=len(window) < len(turns),
-        token_estimate=used + estimate_tokens(conversation.summary),
+        token_estimate=used + estimate_tokens(summary),
     )
 
 

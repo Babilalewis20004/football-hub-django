@@ -6,10 +6,10 @@ users.throttle, whose counters are updated atomically. This module keeps the
 LoginAttempt audit trail, the user-facing messages and the helpers the login
 views share.
 
-Lockout is keyed on the submitted username string rather than on whether it
-maps to a real CustomUser, so nonexistent usernames lock out the same way
-real ones do - the response is identical either way, so it can't be used to
-enumerate valid accounts.
+Lockout is keyed on the submitted username (its canonical form,
+users.usernames) rather than on whether it maps to a real CustomUser, so
+nonexistent usernames lock out the same way real ones do - the response is
+identical either way, so it can't be used to enumerate valid accounts.
 """
 import ipaddress
 import logging
@@ -23,6 +23,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 
 from . import throttle
 from .models import LoginAttempt
+from .usernames import printable_username
 
 security_logger = logging.getLogger("security")
 
@@ -180,7 +181,7 @@ def audit_name(username):
 
 def record_attempt(username, ip_address, successful, reason=""):
     return LoginAttempt.objects.create(
-        username=(username or "").strip()[:150],
+        username=printable_username(username),
         ip_address=ip_address,
         successful=successful,
         reason=reason,
@@ -219,9 +220,10 @@ def safe_next_url(request, candidate):
     `candidate` if it's a safe, same-site relative URL to redirect to after
     login (or after the 2FA step that follows it), otherwise None. Never
     redirect straight to a user-supplied URL unchecked - that's an
-    open-redirect vector (e.g. ?next=https://evil.example.com).
+    open-redirect vector (e.g. ?next=https://evil.example.com). Text without
+    a slash is no address: redirect() would look for a view of that name.
     """
-    if candidate and url_has_allowed_host_and_scheme(
+    if candidate and "/" in candidate and url_has_allowed_host_and_scheme(
         url=candidate,
         allowed_hosts={request.get_host()},
         require_https=request.is_secure(),

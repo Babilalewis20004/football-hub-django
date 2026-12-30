@@ -37,6 +37,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.usage import RunUsage
 
+from core.text import exception_outline, storable
+
 from . import billing, guardrails, ledger
 from .agent import TOOL_LABELS, AssistantDeps, agent, cited_sources, get_model, model_settings, usage_limits
 from .memory import History, build_history, estimate_tokens
@@ -106,6 +108,9 @@ OUTCOMES = {
 
 def _save_reply(turn: Turn, *, estimated: bool = False, **fields) -> None:
     """Persist the reply and settle its usage in the ledger together."""
+    for name in ('content', 'content_html'):
+        if name in fields:
+            fields[name] = storable(fields[name])
     usage = {
         'input_tokens': fields.get('input_tokens', 0),
         'output_tokens': fields.get('output_tokens', 0),
@@ -211,6 +216,7 @@ async def stream_turn(turn: Turn):
     )
     streamed: list[str] = []
     persisted = False
+    owns_lock = True
     run_usage = RunUsage()  # filled in as each model response completes
     failures: list[Exception] = []  # primary-model errors behind a fallback
     unreported: list[str] = []  # text of the response now streaming
@@ -220,6 +226,16 @@ async def stream_turn(turn: Turn):
     rates = await sync_to_async(_turn_rates)()
 
     try:
+        if turn.reservation_id is not None and not await sync_to_async(ledger.begin)(turn.reservation_id):
+            # Too late: the reservation has lapsed, and so has the lock,
+            # which may belong to another question by now.
+            owns_lock = False
+            await sync_to_async(_save_reply)(turn, status=Message.STATUS_ERROR)
+            persisted = True
+            yield sse('error', {'code': 'unavailable', 'message': 'That took too long to start. Please try again.'})
+            return
+        await guardrails.aextend_stream_lock(turn.user_id)
+
         yield sse('meta', {'message_id': turn.assistant_message_id, 'conversation_id': str(turn.conversation_id)})
 
         result = None
@@ -265,7 +281,7 @@ async def stream_turn(turn: Turn):
             status, error = Message.STATUS_ERROR, ('turn_limit', 'That question needed too much work. Try a narrower question.')
         except Exception as exc:
             failure = exc
-            logger.exception('Assistant turn failed (conversation=%s)', turn.conversation_id)
+            logger.error('Assistant turn failed (conversation=%s): %s', turn.conversation_id, exception_outline(exc))
             status, error = Message.STATUS_ERROR, ('unavailable', 'The assistant could not answer just now. Please try again.')
 
         latency_ms = int((time.monotonic() - started) * 1000)
@@ -318,7 +334,7 @@ async def stream_turn(turn: Turn):
             yield sse('error', {'code': error[0], 'message': error[1]})
             return
 
-        answer = result.output if result is not None else ''.join(streamed)
+        answer = storable(result.output if result is not None else ''.join(streamed))
         html = guardrails.render_answer_html(answer, deps.sources)
         citations = cited_sources(answer, deps.sources)
         await sync_to_async(_save_reply)(
@@ -348,7 +364,7 @@ async def stream_turn(turn: Turn):
         # Stop button or disconnect. Keep what was shown and bill an
         # estimate: exact usage is only known when a run finishes.
         if not persisted:
-            partial = ''.join(streamed)
+            partial = storable(''.join(streamed))
             input_estimate, output_estimate, cost_estimate, estimated = _unfinished_usage(
                 turn, run_usage, ''.join(unreported), rates, in_flight=started_model,
             )
@@ -365,4 +381,5 @@ async def stream_turn(turn: Turn):
             ))
         raise
     finally:
-        await asyncio.shield(guardrails.arelease_stream_lock(turn.user_id))
+        if owns_lock:
+            await asyncio.shield(guardrails.arelease_stream_lock(turn.user_id))

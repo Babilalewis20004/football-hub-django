@@ -7,8 +7,6 @@ from django.core.exceptions import ValidationError
 
 from captcha.fields import CaptchaField
 
-from core.media import clean_image_field
-
 from .models import CustomUser
 from . import throttle
 from .security import (
@@ -17,6 +15,7 @@ from .security import (
     record_attempt,
     throttle_message,
 )
+from .usernames import canonical_username, possible_username
 
 logger = logging.getLogger("users")
 security_logger = logging.getLogger("security")
@@ -73,6 +72,7 @@ class TwoFactorCodeForm(forms.Form):
 
 
 class ProfileUpdateForm(forms.ModelForm):
+    bio = forms.CharField(required=False, max_length=2000, widget=forms.Textarea, empty_value=None)
 
     class Meta:
         model = CustomUser
@@ -83,19 +83,14 @@ class ProfileUpdateForm(forms.ModelForm):
             'favorite_team'
         )
 
-    def clean_avatar(self):
-        # Re-encoded, metadata stripped, size/format/dimension-checked and
-        # stored under a random name (core.media, TM-22).
-        return clean_image_field(self.cleaned_data.get("avatar"), prefix="avatar")
-
 
 class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
     """
     Applies the same failed-attempt lockout as the public login view
     (users.security) to the Django admin login, so /admin/ can't be used
     to route around it. Lockout state is shared with the public view -
-    it's keyed on the submitted username, not on which form was used -
-    since both are attempts against the same account.
+    it's keyed on the submitted username (users.usernames), not on which
+    form was used - since both are attempts against the same account.
 
     Also mirrors the public view's progressive CAPTCHA: once a username
     has enough recent failures (users.security.requires_captcha), a
@@ -106,7 +101,7 @@ class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
 
     def __init__(self, request=None, *args, **kwargs):
         super().__init__(request=request, *args, **kwargs)
-        username = self.data.get("username") if self.data else None
+        username = canonical_username(self.data.get("username")) if self.data else ""
         ip_address = get_client_ip(request) if request is not None else None
         self._throttle_status = throttle.status(username, ip_address)
         if self._throttle_status.captcha_required:
@@ -125,7 +120,7 @@ class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
         raise ValidationError(throttle_message(scope, unlock_at), code="locked_out")
 
     def clean(self):
-        username = self.cleaned_data.get("username") or self.data.get("username", "")
+        username = canonical_username(self.data.get("username"))
         ip_address = get_client_ip(self.request)
 
         state = throttle.status(username, ip_address)
@@ -157,7 +152,15 @@ class LockoutAwareAdminAuthenticationForm(AdminAuthenticationForm):
             self._refuse_locked(username, ip_address, attempt.locked_scope, attempt.unlock_at)
 
         try:
+            if not possible_username(username):
+                # Django's clean() returns without a word when the name field
+                # was refused; only a checked password may count as success.
+                CustomUser().set_password(self.cleaned_data["password"])
+                raise self.get_invalid_login_error()
+            self.cleaned_data["username"] = username
             cleaned_data = super().clean()
+            if self.get_user() is None:
+                raise self.get_invalid_login_error()
         except ValidationError:
             record_attempt(username, ip_address, successful=False, reason="admin_invalid_login")
             security_logger.warning(

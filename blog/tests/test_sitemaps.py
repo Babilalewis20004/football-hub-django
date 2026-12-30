@@ -26,6 +26,7 @@ class SitemapClassTests(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
         self.draft_post = Post.objects.create(
             title="Unpublished Draft Post",
@@ -82,10 +83,19 @@ class SitemapViewTests(TestCase):
             category=self.category,
             content="Match report.",
             is_published=True,
+            status="published",
         )
 
     def test_sitemap_endpoint_returns_200_xml(self):
+        # An index since Stage 12-E: one bounded page per section and 500
+        # addresses (blog.sitemaps).
         response = self.client.get(reverse("sitemap"))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"<sitemapindex", response.content)
+        section = reverse("sitemap_section", kwargs={"section": "posts"})
+        self.assertIn(section.encode(), response.content)
+
+        response = self.client.get(section)
         self.assertEqual(response.status_code, 200)
         self.assertIn(b"<urlset", response.content)
         self.assertIn(b"manchester-city-win-again", response.content)

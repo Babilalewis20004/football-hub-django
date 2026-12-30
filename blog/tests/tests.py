@@ -61,7 +61,8 @@ class BaseTestCase(TestCase):
             author=self.author,
             category=self.category,
             content="Premier League match report.",
-            is_published=True
+            is_published=True,
+            status="published",
         )
 
         # Comment
@@ -416,6 +417,7 @@ class CRUDTests(BaseTestCase):
         # Authors can only edit their own posts while still a draft/pending —
         # once published, editing requires an Editor/Admin permission.
         self.post.is_published = False
+        self.post.status = "draft"
         self.post.save()
 
         response = self.client.get(
@@ -667,7 +669,8 @@ class PostWorkflowTransitionTests(BaseTestCase):
     def test_author_can_submit_draft_for_review(self):
         self.client.login(username="author", password="Password123!")
         response = self.client.post(
-            reverse("post_submit_for_review", kwargs={"slug": self.draft.slug})
+            reverse("post_submit_for_review", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
         self.assertEqual(response.status_code, 302)
         self.draft.refresh_from_db()
@@ -677,9 +680,11 @@ class PostWorkflowTransitionTests(BaseTestCase):
     def test_non_owner_cannot_submit_for_review(self):
         self.client.login(username="other_author", password="Password123!")
         response = self.client.post(
-            reverse("post_submit_for_review", kwargs={"slug": self.draft.slug})
+            reverse("post_submit_for_review", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
-        self.assertEqual(response.status_code, 403)
+        # 404 like a post that does not exist: they may not see this one (FR-04).
+        self.assertEqual(response.status_code, 404)
         self.draft.refresh_from_db()
         self.assertEqual(self.draft.status, "draft")
 
@@ -689,7 +694,8 @@ class PostWorkflowTransitionTests(BaseTestCase):
 
         self.client.login(username="author", password="Password123!")
         response = self.client.post(
-            reverse("post_withdraw_from_review", kwargs={"slug": self.draft.slug})
+            reverse("post_withdraw_from_review", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
         self.assertEqual(response.status_code, 302)
         self.draft.refresh_from_db()
@@ -702,7 +708,7 @@ class PostWorkflowTransitionTests(BaseTestCase):
         self.client.login(username="editor", password="Password123!")
         response = self.client.post(
             reverse("post_request_changes", kwargs={"slug": self.draft.slug}),
-            {"feedback": "Please add a source for the transfer fee."},
+            {"feedback": "Please add a source for the transfer fee.", "expected_revision": self.draft.revision},
         )
         self.assertEqual(response.status_code, 302)
         self.draft.refresh_from_db()
@@ -720,7 +726,8 @@ class PostWorkflowTransitionTests(BaseTestCase):
 
         self.client.login(username="author", password="Password123!")
         response = self.client.post(
-            reverse("post_submit_for_review", kwargs={"slug": self.draft.slug})
+            reverse("post_submit_for_review", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
         self.assertEqual(response.status_code, 302)
         self.draft.refresh_from_db()
@@ -830,6 +837,7 @@ class PostWorkflowTransitionTests(BaseTestCase):
                 "title": self.draft.title,
                 "category": self.category.id,
                 "content": "Updated draft content.",
+                "expected_revision": self.draft.revision,
             },
         )
         self.assertRedirects(response, reverse("author_dashboard"))
@@ -842,6 +850,7 @@ class PostWorkflowTransitionTests(BaseTestCase):
                 "title": self.draft.title,
                 "category": self.category.id,
                 "content": "Editor-updated content.",
+                "expected_revision": self.draft.revision,
             },
         )
         self.assertRedirects(response, reverse("editor_dashboard"))
@@ -850,7 +859,8 @@ class PostWorkflowTransitionTests(BaseTestCase):
         # Editors already carry delete_post via the Editor group (setup_roles).
         self.client.login(username="editor", password="Password123!")
         response = self.client.post(
-            reverse("post_delete", kwargs={"slug": self.draft.slug})
+            reverse("post_delete", kwargs={"slug": self.draft.slug}),
+            {"expected_revision": self.draft.revision},
         )
         self.assertRedirects(response, reverse("editor_dashboard"))
         self.assertFalse(Post.objects.filter(slug=self.draft.slug).exists())
@@ -863,7 +873,8 @@ class PostWorkflowTransitionTests(BaseTestCase):
         self.client.login(username="author", password="Password123!")
         return self.client.post(
             reverse("post_update", kwargs={"slug": self.draft.slug}),
-            {"title": self.draft.title, "category": self.category.id, "content": "Swapped in after review."},
+            {"title": self.draft.title, "category": self.category.id, "content": "Swapped in after review.",
+             "expected_revision": self.draft.revision},
         )
 
     def test_author_cannot_edit_a_post_under_review_or_approved(self):
@@ -893,7 +904,8 @@ class PostWorkflowTransitionTests(BaseTestCase):
 
         response = self.client.post(
             reverse("post_update", kwargs={"slug": self.draft.slug}),
-            {"title": self.draft.title, "category": self.category.id, "content": "Copy-edited."},
+            {"title": self.draft.title, "category": self.category.id, "content": "Copy-edited.",
+             "expected_revision": self.draft.revision},
         )
 
         self.assertRedirects(response, reverse("editor_dashboard"))
@@ -938,6 +950,7 @@ class PostSaveSafetyTests(BaseTestCase):
                 "status": "published",
                 "is_published": "on",
                 "editor_feedback": "",
+                "expected_revision": self.post.revision,
             },
         )
 

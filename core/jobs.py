@@ -23,6 +23,9 @@ import uuid
 
 from django.conf import settings
 from rq.job import Job
+from rq.timeouts import JobTimeoutException
+
+from core.text import exception_outline
 
 logger = logging.getLogger("security")
 
@@ -48,6 +51,11 @@ ALLOWED_JOBS = {
 class UnsafeJobError(Exception):
     """A job that is not allowed to run. Raised before its function is
     imported; the worker records the job as failed."""
+
+
+class JobFailed(Exception):
+    """A job's exception, reduced to core.text.exception_outline(): RQ prints
+    it and keeps it in Redis for as long as the failed job."""
 
 
 def check_job(func_name, instance, args, kwargs):
@@ -95,7 +103,12 @@ class AllowlistedJob(Job):
 
     def perform(self):
         self._ensure_allowed()
-        return super().perform()
+        try:
+            return super().perform()
+        except (UnsafeJobError, JobTimeoutException):
+            raise
+        except Exception as exc:
+            raise JobFailed(exception_outline(exc)) from None
 
 
 def job_queue_name():
@@ -116,11 +129,12 @@ def enqueue(func_path, *args, retry=None, at_front=False):
     return get_queue().enqueue(func_path, *args, retry=retry, at_front=at_front)
 
 
-def enqueue_in(delay, func_path, *args):
-    """Like enqueue(), run after `delay` (a timedelta); needs the worker's
-    scheduler (`rqworker --with-scheduler`)."""
+def enqueue_at(when, func_path, *args):
+    """Like enqueue(), run at `when` or a moment later; needs the worker's
+    scheduler (`rqworker --with-scheduler`). RQ cuts off fractions of a
+    second, so with one the job would come early: give whole seconds."""
     check_job(func_path, None, args, {})
-    return get_queue().enqueue_in(delay, func_path, *args)
+    return get_queue().enqueue_at(when, func_path, *args)
 
 
 def new_idempotency_key(prefix):

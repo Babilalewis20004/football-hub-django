@@ -206,11 +206,15 @@
         btn.type = 'button';
         btn.className = 'btn btn-sm btn-outline-primary';
         btn.textContent = 'Talk to a person';
+        btn.setAttribute('aria-describedby', 'assistant-handoff-notice');
         btn.addEventListener('click', () => {
             btn.disabled = true;
             requestHuman();
         });
         wrap.appendChild(btn);
+        const note = document.createElement('div');
+        note.textContent = 'Our team can then read this conversation.';
+        wrap.appendChild(note);
         reply.el.appendChild(wrap);
     }
 

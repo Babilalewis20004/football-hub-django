@@ -51,13 +51,31 @@ class NginxConfigTests(SimpleTestCase):
             self.assertIn(directive, self.conf)
         self.assertIn('limit_req_status 429', self.conf)
 
-    def test_media_serves_only_images_with_sandbox(self):
-        self.assertIn(r'location ~* ^/media/.+\.(?:jpe?g|png|webp|gif)$ {', self.conf)
-        media = self.conf[self.conf.index('location ~* ^/media/'):self.conf.index('location /ws/')]
-        self.assertIn('nosniff', media)
-        self.assertIn('sandbox', media)
-        # Everything else under /media/ (an uploaded .html, .svg...) is refused.
-        self.assertRegex(media, r'location /media/ \{\s*return 404;')
+    def _location(self, start):
+        block = self.conf[self.conf.index(start):]
+        return block[:block.index('\n    }')]
+
+    def test_uploads_are_sent_only_when_django_says_so(self):
+        # Stage 12-E: nginx used to give any file under /media/ to anybody.
+        public = self._location('location /media/ {')
+        self.assertIn('proxy_pass http://django_app;', public)
+        self.assertNotIn('root', public)
+        for start in (r'location ~* ^/protected-media/(?<fh_image>.+\.(?:jpe?g|png|webp|gif))$ {',
+                      'location /protected-media/ {'):
+            with self.subTest(location=start):
+                self.assertRegex(self._location(start), r'\{\n\s*internal;')
+        files = self._location('location ~* ^/protected-media/')
+        self.assertIn('nosniff', files)
+        self.assertIn('sandbox', files)
+        # Everything else in the volume (an uploaded .html, .svg...) is refused.
+        self.assertIn('return 404;', self._location('location /protected-media/ {'))
+        self.assertEqual(re.findall(r'\b(?:root|alias)\s+(\S+);', self.conf), ['/app/media/$fh_image'])
+
+    def test_django_and_nginx_agree_on_the_protected_location(self):
+        compose = _read('docker-compose.prod.yml')
+        self.assertIn('MEDIA_ACCEL_REDIRECT: /protected-media/', compose)
+        size = re.search(r'client_max_body_size (\d+)M;', self.conf).group(1)
+        self.assertEqual(settings.MAX_REQUEST_BYTES, int(size) * 1024 * 1024)
 
     def test_token_links_are_matched_before_the_credential_location(self):
         # nginx uses the first matching regex location: the token-link one
@@ -85,6 +103,9 @@ class ComposeAndEntrypointTests(SimpleTestCase):
         self.assertRegex(prod, r'image: nginx:1\.30-alpine@sha256:[0-9a-f]{64}')
 
     def test_every_image_is_pinned_by_digest(self):
+        # The hardened overlays add no image of their own.
+        for name in ('docker-compose.override.yml', 'docker-compose.secrets.yml', 'docker-compose.tls.yml'):
+            self.assertNotIn('image:', _read(name))
         for name in ('docker-compose.yml', 'docker-compose.prod.yml'):
             for image in re.findall(r'^\s*image:\s*(\S+)', _read(name), re.M):
                 with self.subTest(file=name, image=image):

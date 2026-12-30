@@ -4,9 +4,10 @@ from django.test import TestCase, override_settings
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from assistant.indexing import index_post
-from assistant.tasks import enqueue_post_index, index_post_job
+from assistant.tasks import enqueue_post_index, index_post_job, queue_stale_posts
 from blog.models import Post
 
+from .agent_helpers import reset_cache
 from .helpers import FakeEmbedder, make_author, make_category, make_post, words
 
 CONFIGURED = override_settings(ASSISTANT_EMBEDDING_MODEL='test:fake')
@@ -48,7 +49,7 @@ class PostSaveSignalTests(TestCase):
 
         with mock.patch('assistant.signals.enqueue_post_index') as enqueue, \
                 self.captureOnCommitCallbacks(execute=True):
-            post.is_published = False
+            post.is_published, post.status = False, 'approved'
             post.save()
 
         enqueue.assert_called_once_with(post.id)
@@ -96,3 +97,51 @@ class EnqueueTests(TestCase):
 
         with mock.patch('assistant.indexing.get_embedder', return_value=FakeEmbedder()):
             self.assertEqual(index_post_job(post.id), 'indexed')
+
+
+class StaleIndexSweepTests(TestCase):
+    """Stage 12-E (N-10): the worker finds articles whose index job was lost,
+    without embedding anything twice or asking a refusing provider forever."""
+
+    def setUp(self):
+        reset_cache()
+        self.addCleanup(reset_cache)
+        author, category = make_author(), make_category()
+        self.posts = {name: make_post(author, category, title=name, content=words(20))
+                      for name in ('indexed', 'never indexed', 'edited since', 'withdrawn')}
+        for name in ('indexed', 'edited since', 'withdrawn'):
+            index_post(self.posts[name].id, embedder=FakeEmbedder())
+        self.posts['edited since'].content = words(20, prefix='new')
+        self.posts['edited since'].save()
+        Post.objects.filter(pk=self.posts['withdrawn'].pk).update(is_published=False, status='approved')
+        make_post(author, category, title='draft', content=words(20), published=False)
+        patcher = mock.patch('assistant.tasks.jobs.enqueue')
+        self.enqueue = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def queued(self):
+        return {call.args[1] for call in self.enqueue.call_args_list}
+
+    def test_nothing_happens_without_an_embedding_model(self):
+        with self.assertNumQueries(0):
+            self.assertEqual(queue_stale_posts(), 0)
+
+    @CONFIGURED
+    def test_only_articles_out_of_step_are_queued_and_not_again_at_once(self):
+        self.assertEqual(queue_stale_posts(), 3)
+        self.assertEqual(self.queued(), {self.posts[name].id for name in ('never indexed', 'edited since', 'withdrawn')})
+        self.assertEqual(queue_stale_posts(), 0)
+
+    @CONFIGURED
+    def test_bounded_and_continued_in_the_next_sweep(self):
+        self.assertEqual([queue_stale_posts(limit=2), queue_stale_posts(limit=2)], [2, 1])
+        self.assertEqual(len(self.queued()), 3)
+
+    @CONFIGURED
+    def test_a_queue_that_is_down_is_asked_once_and_again_next_time(self):
+        self.enqueue.side_effect = RedisConnectionError('down')
+        with self.assertLogs('assistant', level='ERROR'):
+            self.assertEqual(queue_stale_posts(), 0)
+        self.assertEqual(self.enqueue.call_count, 1)
+        self.enqueue.side_effect = None
+        self.assertEqual(queue_stale_posts(), 3)

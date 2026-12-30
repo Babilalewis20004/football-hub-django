@@ -26,14 +26,17 @@ def client_ip_header_needs_trusted_proxies(app_configs, **kwargs):
 def account_email_origin_configured(app_configs, **kwargs):
     """Account emails (password reset, recovery-address and enrollment links)
     are built from ACCOUNT_EMAIL_ORIGIN only, never from the request's Host
-    (users.recovery_address). Without a usable origin none is sent."""
+    (users.recovery_address), and so are the links in Telegram announcements
+    (blog.workflow). Without a usable origin none is sent."""
     from .recovery_address import email_origin
 
+    if settings.SERVICE in ("migrate", "ops"):  # they send neither
+        return []
     if email_origin() is None:
         return [
             Warning(
                 "ACCOUNT_EMAIL_ORIGIN is not set to an absolute http(s) origin, so no password-reset, "
-                "recovery-address or enrollment email is sent.",
+                "recovery-address or enrollment email and no announcement is sent.",
                 hint="Set ACCOUNT_EMAIL_ORIGIN to the site's public origin, e.g. https://footballhub.example.",
                 id="users.W002",
             )
@@ -44,7 +47,11 @@ def account_email_origin_configured(app_configs, **kwargs):
 @register()
 def account_email_delivery_configured(app_configs, **kwargs):
     """With DEBUG off the default EMAIL_BACKEND discards mail (so recovery
-    tokens never reach the console log); say so instead of failing silently."""
+    tokens never reach the console log); say so instead of failing silently.
+    Not in the services without the site's key: they can send no account
+    email (core.service) and are not given the mail settings."""
+    if settings.SERVICE in settings.SERVICES_WITHOUT_SITE_KEY:
+        return []
     if not settings.DEBUG and settings.EMAIL_BACKEND == "django.core.mail.backends.dummy.EmailBackend":
         return [
             Warning(
@@ -108,15 +115,19 @@ def mfa_secret_keyrings(app_configs, **kwargs):
     (R-26). Without them nothing can be stored, so it is an error, except in
     explicit local plaintext mode (a warning). A configured file that cannot
     be used is always an error. Whether the *stored records* match the keys
-    needs the database: `manage.py mfa_secrets preflight`."""
+    needs the database: `manage.py mfa_secrets preflight`. The Compose
+    services that never touch these secrets (settings.
+    SERVICES_WITHOUT_MFA_KEYS) are not given the files and not asked."""
     from . import mfa_secrets
 
     problems = []
     if getattr(settings, "MFA_ALLOW_PLAINTEXT", False) and not settings.DEBUG:
         problems.append(Error(
             "MFA_ALLOW_PLAINTEXT is set with DEBUG off. It is for local development only and is ignored.",
-            hint="Remove it and provision the key files (docker-compose.secrets.yml).", id="users.E013",
+            hint="Remove it and create the key files: python docker/init_local_secrets.py", id="users.E013",
         ))
+    if settings.SERVICE in settings.SERVICES_WITHOUT_MFA_KEYS:
+        return problems
     for kind, name in ((mfa_secrets.SEED, "MFA_SEED_KEYS_FILE"), (mfa_secrets.PEPPER, "MFA_CODE_PEPPERS_FILE")):
         try:
             if mfa_secrets.keyring(kind):
@@ -132,8 +143,8 @@ def mfa_secret_keyrings(app_configs, **kwargs):
         else:
             problems.append(Error(
                 f"{name} is not set, so no authenticator or recovery code can be stored.",
-                hint="Provision the key files (docker-compose.secrets.yml). For local development only, "
-                     "MFA_ALLOW_PLAINTEXT=True with DEBUG=True.",
+                hint="Create the key files (python docker/init_local_secrets.py) and point the setting at "
+                     "them; docker-compose.yml does that for the containers.",
                 id="users.E012",
             ))
     return problems

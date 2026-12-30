@@ -59,6 +59,8 @@ jobs:
       # SECRET_KEY is not set here: each job generates a random, masked
       # one in a step right after checkout ("Generate a per-run Django SECRET_KEY").
       DEBUG: "False"
+      # The local plain-HTTP profile: the test client does not speak HTTPS.
+      PRODUCTION: "False"
       ALLOWED_HOSTS: "localhost,127.0.0.1"
       DB_NAME: football_hub_ci
       DB_USER: football_hub_ci
@@ -561,8 +563,8 @@ jobs:
     env:
       # Same CI-only dummy values as the test job. DEBUG stays False (a
       # DEBUG=True app would itself trip ZAP's own debug-mode alert and
-      # doesn't reflect production). SECURE_SSL_REDIRECT/SESSION_COOKIE_SECURE/
-      # CSRF_COOKIE_SECURE are deliberately left at their False defaults
+      # doesn't reflect production). PRODUCTION=False leaves
+      # SECURE_SSL_REDIRECT/SESSION_COOKIE_SECURE/CSRF_COOKIE_SECURE off
       # here (unlike django-security-checks' simulated-HTTPS posture):
       # this runner has no TLS termination, so an SSL redirect would just
       # bounce every request ZAP makes and a Secure-only CSRF cookie would
@@ -571,6 +573,7 @@ jobs:
       # way to run a baseline DAST scan in CI; the HTTPS-specific config
       # itself is already covered by django-security-checks.
       DEBUG: "False"
+      PRODUCTION: "False"
       ALLOWED_HOSTS: "localhost,127.0.0.1"
       DB_NAME: football_hub_ci
       DB_USER: football_hub_ci
@@ -624,7 +627,7 @@ jobs:
 
       - name: Wait for app to accept connections
         run: |
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             python -c "import socket; socket.create_connection(('127.0.0.1', 8000), timeout=3)" 2>/dev/null && exit 0
             sleep 2
           done

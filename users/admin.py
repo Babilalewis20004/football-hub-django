@@ -18,6 +18,7 @@ import django_otp.plugins.otp_totp.admin as otp_totp_admin
 from django_otp.plugins.otp_static.models import StaticDevice
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
+from core.admin_mixins import SuperuserReadOnlyAdmin
 from core.security_events import DENIED, SUCCESS, emit
 
 from . import audit, fresh_mfa, grants, superusers
@@ -95,6 +96,17 @@ class _PrivilegeGuardMixin:
 
     def privilege_changes(self):
         return [name for name in PRIVILEGE_FIELDS if name in self.changed_data]
+
+    def clean_username(self):
+        """Django checks for a name that differs only in letter case when an
+        account is created, not when one is renamed. The database refuses
+        both (users migration 0009); this says so on the form."""
+        inherited = getattr(super(), "clean_username", None)
+        username = inherited() if inherited else self.cleaned_data.get("username")
+        if (username and self.instance.pk and "username" in self.changed_data
+                and CustomUser.objects.filter(username__iexact=username).exclude(pk=self.instance.pk).exists()):
+            raise forms.ValidationError(self.instance.unique_error_message(CustomUser, ["username"]))
+        return username
 
     def clean(self):
         cleaned = super().clean()
@@ -357,18 +369,16 @@ class CustomUserAdmin(UserAdmin):
 
 
 @admin.register(LoginAttempt)
-class LoginAttemptAdmin(admin.ModelAdmin):
+class LoginAttemptAdmin(SuperuserReadOnlyAdmin, admin.ModelAdmin):
+    """Evidence: names and addresses of everybody who tried to sign in. The
+    database refuses changes by the site (core migration 0004); old rows go
+    through `manage.py prune_audit_records`."""
+
+    allow_delete = False
     list_display = ("username", "successful", "reason", "ip_address", "timestamp")
     list_filter = ("successful", "reason")
     search_fields = ("username", "ip_address")
     ordering = ("-timestamp",)
-    readonly_fields = [f.name for f in LoginAttempt._meta.fields]
-
-    def has_add_permission(self, request):
-        return False
-
-    def has_change_permission(self, request, obj=None):
-        return False
 
 
 # --- django-otp device admins (W1-B) -----------------------------------------------

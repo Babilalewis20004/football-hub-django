@@ -69,8 +69,12 @@
                 </button>
             </form>
             <div class="assistant-footer">
-                <span class="assistant-disclaimer">AI answers can be wrong. Check the linked articles.</span>
-                <button id="assistant-human-btn" type="button" class="assistant-link-btn">Talk to a person</button>
+                <span class="assistant-disclaimer">
+                    AI answers can be wrong. Check the linked articles.
+                    <span id="assistant-handoff-notice">If you talk to a person, our team can read this conversation.</span>
+                </span>
+                <button id="assistant-human-btn" type="button" class="assistant-link-btn"
+                        aria-describedby="assistant-handoff-notice">Talk to a person</button>
             </div>
         {% endif %}
     </div>

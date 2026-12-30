@@ -94,10 +94,13 @@ class AccountThrottleTests(ThrottleTestCase):
         self.clock.advance(minutes=15)
         self.assertIsNone(self.record_failure().locked_scope)
 
-    def test_case_variants_share_one_counter(self):
-        for name in ("Alice", "ALICE", "alice ", "aLiCe", "alice"):
+    def test_forms_of_one_name_share_a_counter_and_other_names_do_not(self):
+        # Stage 12-E (FR-01): letter case is part of the name, because the
+        # password check is case-sensitive too. Spaces around it are not.
+        for name in ("alice", "alice ", " alice", "\talice", "\uff41lice"):
             attempt = throttle.begin_attempt(name, "192.0.2.9")
         self.assertEqual(attempt.locked_scope, throttle.ACCOUNT)
+        self.assertFalse(throttle.status("Alice").locked)
 
     def test_captcha_required_after_threshold_and_after_a_lockout(self):
         self.assertFalse(throttle.status("alice").captcha_required)
@@ -126,7 +129,7 @@ class AccountThrottleTests(ThrottleTestCase):
     def test_unlock_and_prune_commands(self):
         self.lock_account()
         out = StringIO()
-        call_command("login_throttle", "unlock", "--username", "ALICE", "--reason", "test", stdout=out)
+        call_command("login_throttle", "unlock", "--username", "alice", "--reason", "test", stdout=out)
         self.assertFalse(throttle.status("alice").locked)
         call_command("login_throttle", "prune", stdout=out)
 

@@ -4,7 +4,7 @@ from blog.models import Post, Category
 
 
 def get_homepage_context():
-    published = Post.objects.filter(is_published=True).select_related("author", "category")
+    published = Post.objects.published().select_related("author", "category")
 
     hero_post = published.order_by("-created_at").first()
     exclude_ids = [hero_post.id] if hero_post else []

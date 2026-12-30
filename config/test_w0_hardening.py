@@ -53,7 +53,7 @@ PROD_FILE = 'docker-compose.prod.yml'
 COMPOSE_FILES = (BASE_FILE, DEV_FILE, PROD_FILE)
 
 DATA_STORES = ('postgres', 'redis')
-APP_SERVICES = ('web', 'worker', 'migrate')
+APP_SERVICES = ('web', 'worker', 'migrate', 'ops')
 
 # Tested minimum for each image's entrypoint (see the Compose files).
 ALLOWED_CAP_ADD = {
@@ -78,7 +78,11 @@ SERVICE_SECRETS = {
     'postgres': {'postgres_admin_password', 'postgres_migrator_password', 'postgres_app_password'},
     'redis': {'redis_channels_password', 'redis_cache_password', 'redis_rq_password', 'redis_ops_password'},
     'migrate': {'postgres_migrator_password'},
-    'web': {'postgres_app_password', 'redis_channels_password', 'redis_cache_password', 'redis_rq_password'},
+    # Stage 12-E: the authenticator keys are mounted in every profile, but
+    # only where codes are checked (web) and keys are rotated (ops).
+    'ops': {'postgres_migrator_password', 'mfa_seed_keys', 'mfa_code_peppers'},
+    'web': {'postgres_app_password', 'redis_channels_password', 'redis_cache_password', 'redis_rq_password',
+            'mfa_seed_keys', 'mfa_code_peppers'},
     'worker': {'postgres_app_password', 'redis_cache_password', 'redis_rq_password'},
 }
 
@@ -391,7 +395,7 @@ class TM11RedisClientCredentialTests(SimpleTestCase):
         'import json, config.settings as s\n'
         "cache = s.CACHES['default']\n"
         "host = s.CHANNEL_LAYERS['default']['CONFIG']['hosts'][0]\n"
-        "rq = s.RQ_QUEUES['default']\n"
+        "rq = s.RQ_QUEUES[s.RQ_JOB_QUEUE]\n"
         'print(json.dumps({\n'
         "  'cache_user': cache.get('OPTIONS', {}).get('username'),\n"
         "  'cache_pw_ok': cache.get('OPTIONS', {}).get('password') == 'cache-pw-from-file',\n"
@@ -432,6 +436,7 @@ class TM11RedisClientCredentialTests(SimpleTestCase):
         # Redis must not hang workers); the credential fields are unchanged.
         self.assertEqual(out['rq'], {'HOST': 'redis', 'PORT': 6379, 'DB': 2, 'USERNAME': 'fh_rq',
                                      'PASSWORD': True, 'SSL': False, 'DEFAULT_TIMEOUT': 300,
+                                     'SERIALIZER': 'rq.serializers.JSONSerializer',
                                      'REDIS_CLIENT_KWARGS': {'socket_timeout': 5.0,
                                                              'socket_connect_timeout': 5.0}})
 
@@ -452,7 +457,7 @@ class TM11RedisClientCredentialTests(SimpleTestCase):
         # Query string: the deliberate W1-A R2-3 socket timeouts; still no credentials.
         self.assertEqual(out['rq'], {'URL': 'redis://localhost:6379/2'
                                             '?socket_timeout=5.0&socket_connect_timeout=5.0',
-                                     'DEFAULT_TIMEOUT': 300})
+                                     'DEFAULT_TIMEOUT': 300, 'SERIALIZER': 'rq.serializers.JSONSerializer'})
 
     def test_debug_pages_mask_redis_passwords(self):
         cleanse = SafeExceptionReporterFilter().cleanse_setting
@@ -645,10 +650,13 @@ class TM12ComposeSecretTests(SimpleTestCase):
                     self.assertFalse(service.get('secrets'), 'overrides must not widen secrets')
 
     def test_no_credential_is_set_as_an_environment_value(self):
+        # A key without a value (None) passes on what the operator put in
+        # .env; which service gets which is in test_stage12e_deploy. An empty
+        # value ("") is no credential either: it keeps one in .env out.
         for file in COMPOSE_FILES:
             for name, service in services(file).items():
                 for key, value in environment(file, name).items():
-                    if self.SENSITIVE.search(key):
+                    if self.SENSITIVE.search(key) and value not in (None, ''):
                         with self.subTest(file=file, service=name, key=key):
                             self.assertTrue(key.endswith('_FILE'), 'use a *_FILE secret')
                             self.assertTrue(str(value).startswith('/run/secrets/'))

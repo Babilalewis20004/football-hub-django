@@ -5,12 +5,12 @@
     <div class="ed-col">
         <div class="ed-col-head">
             <div class="ed-col-title"><span class="dot" style="background:#64748B"></span>Draft</div>
-            <div class="ed-col-count">{{ drafts.count }}</div>
+            <div class="ed-col-count">{{ drafts.total }}</div>
         </div>
-        {% for post in drafts %}
+        {% for post in drafts.posts %}
         <div class="ed-card{% if post.status == 'needs_changes' %} ed-card--flag{% endif %}">
             <div class="ed-thumb">
-                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="">{% else %}<span>No image</span>{% endif %}
+                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="" loading="lazy">{% else %}<span>No image</span>{% endif %}
             </div>
             <h3><a href="{% url 'post_detail' slug=post.slug %}">{{ post.title }}</a></h3>
             <div class="ed-meta">{{ post.author.get_full_name|default:post.author.username }} · {{ post.status_changed_at|default:post.created_at|timesince }} ago</div>
@@ -27,29 +27,33 @@
         {% empty %}
         <p class="ed-empty">No drafts.</p>
         {% endfor %}
+        {% if drafts.more %}<p class="ed-empty">{{ drafts.more }} more: search by title to find them.</p>{% endif %}
     </div>
 
     <!-- IN REVIEW -->
     <div class="ed-col">
         <div class="ed-col-head">
             <div class="ed-col-title"><span class="dot" style="background:#B45309"></span>In review</div>
-            <div class="ed-col-count">{{ in_review.count }}</div>
+            <div class="ed-col-count">{{ in_review.total }}</div>
         </div>
-        {% for post in in_review %}
+        {% for post in in_review.posts %}
         <div class="ed-card">
             <div class="ed-thumb">
-                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="">{% else %}<span>No image</span>{% endif %}
+                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="" loading="lazy">{% else %}<span>No image</span>{% endif %}
             </div>
             <h3><a href="{% url 'post_detail' slug=post.slug %}">{{ post.title }}</a></h3>
             <div class="ed-meta">{{ post.author.get_full_name|default:post.author.username }} · submitted {{ post.status_changed_at|default:post.created_at|timesince }} ago</div>
             <span class="ed-status-badge" style="background:#B45309;">In review</span>
+            {% if not post.approvable %}<div class="ed-meta">You wrote or last edited this version: another editor has to approve it.</div>{% endif %}
             <div class="ed-actions">
                 <a href="{% url 'post_update' slug=post.slug %}" class="ed-action">Edit</a>
+                {% if post.approvable %}
                 <form action="{% url 'post_approve' slug=post.slug %}" method="POST">
                     {% csrf_token %}
                     <input type="hidden" name="expected_revision" value="{{ post.revision }}">
                     <button type="submit" class="ed-action ed-action--primary">Approve</button>
                 </form>
+                {% endif %}
                 <details class="ed-feedback-details">
                     <summary class="ed-action ed-action--ghost">Request changes</summary>
                     <form action="{% url 'post_request_changes' slug=post.slug %}" method="POST" class="ed-feedback-form">
@@ -65,18 +69,19 @@
         {% empty %}
         <p class="ed-empty">No posts awaiting review.</p>
         {% endfor %}
+        {% if in_review.more %}<p class="ed-empty">{{ in_review.more }} more: search by title to find them.</p>{% endif %}
     </div>
 
     <!-- APPROVED -->
     <div class="ed-col">
         <div class="ed-col-head">
             <div class="ed-col-title"><span class="dot" style="background:#4338CA"></span>Approved</div>
-            <div class="ed-col-count">{{ approved.count }}</div>
+            <div class="ed-col-count">{{ approved.total }}</div>
         </div>
-        {% for post in approved %}
+        {% for post in approved.posts %}
         <div class="ed-card">
             <div class="ed-thumb">
-                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="">{% else %}<span>No image</span>{% endif %}
+                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="" loading="lazy">{% else %}<span>No image</span>{% endif %}
             </div>
             <h3><a href="{% url 'post_detail' slug=post.slug %}">{{ post.title }}</a></h3>
             <div class="ed-meta">{{ post.author.get_full_name|default:post.author.username }} · approved {{ post.status_changed_at|default:post.created_at|timesince }} ago</div>
@@ -98,18 +103,19 @@
         {% empty %}
         <p class="ed-empty">Nothing waiting to publish.</p>
         {% endfor %}
+        {% if approved.more %}<p class="ed-empty">{{ approved.more }} more: search by title to find them.</p>{% endif %}
     </div>
 
     <!-- PUBLISHED -->
     <div class="ed-col">
         <div class="ed-col-head">
             <div class="ed-col-title"><span class="dot" style="background:#15803D"></span>Published</div>
-            <div class="ed-col-count">{{ published.count }}</div>
+            <div class="ed-col-count">{{ published.total }}</div>
         </div>
-        {% for post in published %}
+        {% for post in published.posts %}
         <div class="ed-card">
             <div class="ed-thumb">
-                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="">{% else %}<span>No image</span>{% endif %}
+                {% if post.featured_image %}<img src="{{ post.featured_image.url }}" alt="" loading="lazy">{% else %}<span>No image</span>{% endif %}
             </div>
             <h3><a href="{% url 'post_detail' slug=post.slug %}">{{ post.title }}</a></h3>
             <div class="ed-meta">{{ post.author.get_full_name|default:post.author.username }} · published {{ post.published_at|default:post.status_changed_at|default:post.created_at|timesince }} ago</div>
@@ -120,13 +126,21 @@
                     <span>Announced to channel</span>
                 {% else %}
                     <span class="ed-tg-icon ed-tg-pending">·</span>
-                    <span>Not announced — bot token unset</span>
+                    <span>Not announced</span>
                 {% endif %}
             </div>
             {% if post.has_unreviewed_changes %}
             <span class="ed-status-badge" style="background:#B42318;">Unreviewed changes</span>
+            {% if not post.approvable %}<div class="ed-meta">Live now. Another editor has to approve the latest changes.</div>{% endif %}
             {% endif %}
             <div class="ed-actions">
+                {% if post.approvable %}
+                <form action="{% url 'post_approve' slug=post.slug %}" method="POST">
+                    {% csrf_token %}
+                    <input type="hidden" name="expected_revision" value="{{ post.revision }}">
+                    <button type="submit" class="ed-action ed-action--primary">Approve changes</button>
+                </form>
+                {% endif %}
                 <a href="{% url 'post_update' slug=post.slug %}" class="ed-action">Edit</a>
                 <form action="{% url 'post_unpublish' slug=post.slug %}" method="POST">
                     {% csrf_token %}
@@ -139,6 +153,7 @@
         {% empty %}
         <p class="ed-empty">No published posts yet.</p>
         {% endfor %}
+        {% if published.more %}<p class="ed-empty">{{ published.more }} more: search by title to find them.</p>{% endif %}
     </div>
 
 </div>

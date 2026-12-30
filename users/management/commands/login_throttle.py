@@ -4,8 +4,9 @@ import logging
 from django.core.management.base import BaseCommand, CommandError
 
 from users import throttle
-from users.models import LoginAttempt
+from users.models import CustomUser, LoginAttempt
 from users.security import audit_name
+from users.usernames import canonical_username, possible_username, printable_username
 
 security_logger = logging.getLogger("security")
 
@@ -33,7 +34,7 @@ class Command(BaseCommand):
         sub = parser.add_subparsers(dest="action", required=True)
         unlock = sub.add_parser("unlock", help="Clear one account's or one source's counter and lock.")
         target = unlock.add_mutually_exclusive_group(required=True)
-        target.add_argument("--username", help="Account name to unlock (matched as the login forms match it).")
+        target.add_argument("--username", help="Account name to unlock, in the exact letter case it is spelled with.")
         target.add_argument("--ip", help="Client address to unlock (IPv6: its whole /64).")
         unlock.add_argument("--reason", required=True, help="Why, for the audit trail (e.g. a ticket id).")
         sub.add_parser(
@@ -54,12 +55,12 @@ class Command(BaseCommand):
         operator = _operator()
 
         if options.get("username") is not None:
-            username = options["username"]
-            if not throttle.normalise_username(username):
+            username = canonical_username(options["username"])
+            if not username:
                 raise CommandError("--username must not be empty.")
             removed = throttle.clear_account_throttle(username)
             LoginAttempt.objects.create(
-                username=username.strip()[:150], ip_address=None, successful=False,
+                username=printable_username(username), ip_address=None, successful=False,
                 reason=REASON_UNLOCK_ACCOUNT,
             )
             security_logger.warning(
@@ -67,6 +68,12 @@ class Command(BaseCommand):
                 audit_name(operator), audit_name(username), removed, audit_name(reason),
             )
             self.stdout.write(f"Account counter cleared ({removed} row(s)).")
+            if not removed:
+                # Letter case counts: "Alice" and "alice" have a counter each.
+                known = possible_username(username) and CustomUser.objects.filter(username=username).exists()
+                self.stdout.write("There was no counter under that name" + (
+                    ": the account is not locked." if known else
+                    ", and no account is spelled that way. Letter case counts; check the exact name."))
             return
 
         ip = options["ip"]

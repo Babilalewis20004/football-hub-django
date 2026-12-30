@@ -1,0 +1,33 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}Support Chat | Football Hub{% endblock %}
+{% block robots %}noindex, nofollow{% endblock %}
+
+{% block content %}
+<link rel="stylesheet" href="{% static 'css/components/chat.css' %}">
+<link rel="stylesheet" href="{% static 'css/components/support_inbox.css' %}">
+
+{% url 'support_inbox' as support_inbox_url %}
+{% include "components/back_button.html" with fallback_url=support_inbox_url label="Back to inbox" %}
+
+<div id="support-claim">
+    <h4>
+        {{ session.visitor_name }}
+        {% if session.conversation_id %}<span class="badge bg-info text-dark align-middle support-handoff-badge">From the assistant</span>{% endif %}
+        <span class="badge bg-warning text-dark align-middle">Unassigned</span>
+    </h4>
+    <p class="text-muted">Waiting since {{ session.created_at|date:"j M Y, H:i" }}.</p>
+
+    {% if preview %}
+        <blockquote class="small support-session-preview">{{ preview }}</blockquote>
+    {% endif %}
+
+    <p>Claim this chat to read it and reply. It is then yours: other agents no longer see it.</p>
+
+    <form method="post" action="{% url 'support_chat_claim' session.id %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-primary">Claim chat</button>
+    </form>
+</div>
+{% endblock %}

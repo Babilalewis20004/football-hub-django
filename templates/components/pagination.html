@@ -1,20 +1,25 @@
+{% comment %}
+Links to the other pages of a list: include it with page_obj=... and, when the
+page has more than one list, page_param="..." (the query parameter of that one).
+{% endcomment %}
+{% load blog_html %}
 {% if page_obj.has_other_pages %}
-<nav>
+<nav aria-label="Pages">
     <ul class="pagination">
 
         {% if page_obj.has_previous %}
         <li class="page-item">
-            <a class="page-link" href="?page={{ page_obj.previous_page_number }}">Previous</a>
+            <a class="page-link" href="{% page_url page_obj.previous_page_number page_param %}">Previous</a>
         </li>
         {% endif %}
 
         <li class="page-item active">
-            <span class="page-link">{{ page_obj.number }}</span>
+            <span class="page-link">{{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
         </li>
 
         {% if page_obj.has_next %}
         <li class="page-item">
-            <a class="page-link" href="?page={{ page_obj.next_page_number }}">Next</a>
+            <a class="page-link" href="{% page_url page_obj.next_page_number page_param %}">Next</a>
         </li>
         {% endif %}
 

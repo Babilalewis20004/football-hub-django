@@ -1,24 +1,30 @@
-# Development overrides — merged automatically by `docker compose up`
-# (no -f flags needed). Not used in production; docker-compose.prod.yml
-# is combined explicitly instead and this file is left out of that command.
+# The local demo and development stack — merged automatically by
+# `docker compose up` (no -f flags needed). Never combine it with
+# docker-compose.prod.yml; the hardened start names its files explicitly.
 #
-# Characteristics: source mounted read/write for live editing, Django's
-# autoreloading dev server (which is also Channels/WebSocket-capable
-# because `daphne` sits in INSTALLED_APPS — see config/settings.py), no
-# collectstatic (DEBUG=True serves STATICFILES_DIRS directly), no Nginx
-# (the app port is published straight to the host).
+# Characteristics: plain HTTP published on 127.0.0.1:8000 only, source
+# mounted read/write for live editing, Django's autoreloading server (which
+# is also Channels/WebSocket-capable because `daphne` sits in INSTALLED_APPS
+# — see config/settings.py), static files served from source, no Nginx.
 
-# Without MFA key files, authenticator secrets may be stored unprotected here.
-# Honoured only with DEBUG=True (users.checks); never set in production.
-x-dev-mfa: &dev-mfa
-  MFA_ALLOW_PLAINTEXT: ${MFA_ALLOW_PLAINTEXT:-True}
+# This profile is the explicit exception to the hardened defaults: cookies
+# without Secure, no HTTPS redirect, no HSTS. Everything else stays on:
+# enforced CSP, sealed authenticator secrets, separate credentials. Debug
+# pages (tracebacks, settings) appear only with DEBUG=True in .env.
+x-local: &local
+  PRODUCTION: "False"
+  DEBUG: ${DEBUG:-False}
+  # Links in account emails, and in announcements sent by the worker.
+  ACCOUNT_EMAIL_ORIGIN: ${ACCOUNT_EMAIL_ORIGIN:-http://localhost:8000}
 
 services:
   web:
     command: python manage.py runserver 0.0.0.0:8000
     environment:
-      <<: *dev-mfa
+      <<: *local
       DJANGO_COLLECTSTATIC: "0"
+      STATIC_FROM_SOURCE: "True"
+      CSP_ENFORCE:
     volumes:
       # Whole project mounted read/write, matching how the app already
       # behaves when run natively (outside Docker): uploads land in
@@ -28,15 +34,19 @@ services:
       # stops a compromised dev container from planting git hooks or config
       # that would run on the host at the next `git` command.
       - ./.git:/app/.git:ro
-    # The source mount would otherwise expose every file in ./.secrets
-    # (admin and migrator passwords included). An empty tmpfs hides the
-    # directory; each container sees only its own /run/secrets entries.
+      # The source mount would also bring .env along, and python-decouple
+      # would read every value in it: an empty file covers it, so a
+      # container has only the settings docker-compose.yml names for it.
+      - ./docker/empty.env:/app/.env:ro
+    # The same for ./.secrets (admin and migrator passwords included). An
+    # empty tmpfs hides the directory; each container sees only its own
+    # /run/secrets entries.
     tmpfs:
       - /app/.secrets:size=64k,mode=0700
     ports:
       # Loopback only. A bare "8000:8000" listens on every host interface,
-      # putting the DEBUG=True dev server (tracebacks, settings dump) on the
-      # LAN or public Wi-Fi. Reach it at http://localhost:8000.
+      # putting this plain-HTTP server on the LAN or public Wi-Fi. Reach it
+      # at http://localhost:8000.
       - "127.0.0.1:8000:8000"
     # Lets the containers reach a model server on the host (e.g. Ollama at
     # http://host.docker.internal:11434). Docker Desktop provides this name
@@ -48,10 +58,11 @@ services:
     # Run jobs against the live-edited source, matching `web` above.
     # (rqworker does not autoreload: restart the worker after code edits.)
     environment:
-      <<: *dev-mfa
+      <<: *local
     volumes:
       - .:/app
       - ./.git:/app/.git:ro
+      - ./docker/empty.env:/app/.env:ro
     tmpfs:
       - /app/.secrets:size=64k,mode=0700
     extra_hosts:
@@ -59,10 +70,17 @@ services:
 
   migrate:
     # Apply migrations from the live-edited source, like `web`.
-    environment:
-      <<: *dev-mfa
     volumes:
       - .:/app
       - ./.git:/app/.git:ro
+      - ./docker/empty.env:/app/.env:ro
+    tmpfs:
+      - /app/.secrets:size=64k,mode=0700
+
+  ops:
+    volumes:
+      - .:/app
+      - ./.git:/app/.git:ro
+      - ./docker/empty.env:/app/.env:ro
     tmpfs:
       - /app/.secrets:size=64k,mode=0700

@@ -1,29 +1,36 @@
+import logging
 from datetime import timedelta
 
-from django.shortcuts import render, get_object_or_404, redirect
 from django.conf import settings
 from django.contrib import messages
-from django.contrib.auth.decorators import permission_required, login_required
+from django.contrib.auth.decorators import login_required, permission_required
 from django.core.paginator import Paginator
-from django.views.decorators.http import require_POST
-from django.http import Http404, HttpResponse, HttpResponseForbidden
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Count, F
+from django.http import HttpResponse, HttpResponseForbidden
+from django.shortcuts import redirect, render
 from django.utils import timezone
-import logging
+from django.views.decorators.http import require_http_methods, require_POST
+
+from blog import permissions, workflow
+from blog.forms import CommentForm, PostForm
+from blog.models import Bookmark, Comment, Notification, Post
+from blog.services.comments import create_comment
+from blog.services.posts import engagement_context, get_related_posts
+from blog.views.search import SEARCH_QUERY_MAX_CHARS
+from core import ratelimit
+from core.security_events import DENIED, SUCCESS, emit
+from users.security import get_client_ip
 
 logger = logging.getLogger("blog")
 security_logger = logging.getLogger("security")
 
-from blog import permissions, workflow
-from blog.models import Post, Comment, Notification, Bookmark
-from blog.forms import PostForm, CommentForm
-from blog.services.posts import get_related_posts
-from blog.services.comments import create_comment
-from core.security_events import DENIED, SUCCESS, emit
-
 # Kept for importers; the rule itself lives in blog.permissions.
 AUTHOR_EDITABLE_STATUSES = permissions.AUTHOR_EDITABLE_STATUSES
+
+
+# Reading an article again within this time does not count as another view.
+VIEW_WINDOW_SECONDS = 30 * 60
 
 
 def _setting(name, default):
@@ -61,32 +68,31 @@ def _comment_rate_limited(user):
     return Comment.objects.filter(user=user, created_at__gte=since).count() >= limit
 
 
+def _count_view(request, post):
+    """One view per reader and article in VIEW_WINDOW_SECONDS, and only for
+    what readers can see: refreshing, previews of a draft and requests that
+    are not page views write nothing."""
+    if request.method != "GET" or not post.is_published:
+        return
+    reader = f"user:{request.user.pk}" if request.user.is_authenticated else f"ip:{get_client_ip(request)}"
+    if ratelimit.exceeded("post_view", f"{post.pk}|{reader}", limit=1, window=VIEW_WINDOW_SECONDS):
+        return
+    Post.objects.filter(pk=post.pk).update(views=F("views") + 1)
+
+
 # ---------------------------------------------------------
 # POST DETAIL (public)
 # ---------------------------------------------------------
 
+@require_http_methods(["GET", "HEAD", "POST"])
 def post_detail(request, slug):
-    post = get_object_or_404(Post.objects.select_related("author", "category"), slug=slug)
-
     # Drafts and posts in review are hidden with the same 404 as a slug that
     # never existed, so the response does not reveal unpublished titles
     # (TM-04).
-    if not permissions.can_view_post(request.user, post):
-        raise Http404("No post matches the given query.")
+    post = workflow.find(request.user, slug=slug)
 
-    # atomic view increment
-    Post.objects.filter(id=post.id).update(views=F("views") + 1)
+    _count_view(request, post)
     logger.info("Post viewed: %s by %s", post.pk, request.user.pk if request.user.is_authenticated else "anonymous")
-
-    comments_qs = post.comments.select_related("user").order_by("created_at", "id")
-    comments = Paginator(comments_qs, _setting("COMMENTS_PER_PAGE", 50)).get_page(request.GET.get("cpage"))
-    related_posts = get_related_posts(post)
-
-    is_bookmarked = (
-        request.user.is_authenticated
-        and Bookmark.objects.filter(user=request.user, post=post).exists()
-    )
-    bookmark_count = post.bookmarked_by.count()
 
     form = CommentForm(request.POST or None)
     status = 200
@@ -109,6 +115,9 @@ def post_detail(request, slug):
                  comment_id=comment.pk, chars=len(comment.content))
             return redirect("post_detail", slug=slug)
 
+    comments_qs = post.comments.select_related("user").order_by("created_at", "id")
+    comments = Paginator(comments_qs, _setting("COMMENTS_PER_PAGE", 50)).get_page(request.GET.get("cpage"))
+
     return render(
         request,
         "blog/post_detail.html",
@@ -116,9 +125,8 @@ def post_detail(request, slug):
             "post": post,
             "comments": comments,
             "form": form,
-            "related_posts": related_posts,
-            "is_bookmarked": is_bookmarked,
-            "bookmark_count": bookmark_count,
+            "related_posts": get_related_posts(post),
+            **engagement_context(request.user, post),
         },
         status=status,
     )
@@ -142,7 +150,7 @@ def post_create(request):
             post.is_published = False
             post.is_approved = False
 
-            post.save()
+            post.edited_by(request.user).save()
             form.save_m2m()
 
             workflow._notify(request.user, f"Your post '{workflow._short_title(post)}' is saved as a draft.")
@@ -157,30 +165,35 @@ def post_create(request):
 # UPDATE POST - blog.permissions.can_edit_post decides, on the locked row.
 # ---------------------------------------------------------
 
+def _edit_refusal(request, post):
+    """The 403 for a post this user can see but not edit, or None."""
+    allowed, reason = permissions.can_edit_post(request.user, post)
+    if allowed:
+        return None
+    emit("post.edit_denied", DENIED, request=request, post_id=post.pk)
+    return HttpResponseForbidden(reason)
+
+
 @login_required
+@require_http_methods(["GET", "HEAD", "POST"])
 def post_update(request, slug):
     if request.method != "POST":
-        post = get_object_or_404(Post, slug=slug)
-        allowed, reason = permissions.can_edit_post(request.user, post)
-        if not allowed:
-            emit("post.edit_denied", DENIED, request=request, post_id=post.pk)
-            return HttpResponseForbidden(reason)
-        form = PostForm(instance=post)
-        return _form_page(request, form, "Edit Post", post)
+        post = workflow.find(request.user, slug=slug)
+        return _edit_refusal(request, post) or _form_page(request, PostForm(instance=post), "Edit Post", post)
 
     try:
         with transaction.atomic():
-            post = workflow.lock(slug=slug)
-            allowed, reason = permissions.can_edit_post(request.user, post)
-            if not allowed:
-                emit("post.edit_denied", DENIED, request=request, post_id=post.pk)
-                return HttpResponseForbidden(reason)
+            post = workflow.lock(request.user, slug=slug)
+            refusal = _edit_refusal(request, post)
+            if refusal is not None:
+                return refusal
             form = PostForm(request.POST, request.FILES, instance=post)
-            if form.is_valid():
+            # A form from an older revision is refused for that reason, not
+            # for whatever else may be wrong with it.
+            workflow.check_revision(post, request.POST.get("expected_revision"))
+            saved = form.is_valid()
+            if saved:
                 workflow.save_edit(request.user, post, form, request=request)
-                saved = True
-            else:
-                saved = False
     except workflow.TransitionError as exc:
         return _transition_response(request, exc)
 
@@ -197,148 +210,142 @@ def post_update(request, slug):
 
 # ---------------------------------------------------------
 # WORKFLOW TRANSITIONS - all in blog.workflow
+#
+# None of these checks a permission here: workflow answers 404 for a post
+# the user may not see, whether or not it exists, and only then 403.
 # ---------------------------------------------------------
 
-def _run(request, func, *args, **kwargs):
+def _run(request, func, slug, back_to, **kwargs):
     try:
-        func(request.user, *args, request=request, **kwargs)
+        func(request.user, slug, expected_revision=request.POST.get("expected_revision"), request=request, **kwargs)
     except workflow.TransitionError as exc:
         return _transition_response(request, exc)
-    return None
+    return redirect(back_to)
 
 
 @require_POST
 @login_required
-@permission_required("blog.can_publish_post", raise_exception=True)
 def post_publish(request, slug):
-    post = get_object_or_404(Post, slug=slug)
-    url = request.build_absolute_uri(post.get_absolute_url())
-    return _run(request, workflow.publish, slug, request.POST.get("expected_revision"), absolute_url=url) \
-        or redirect("editor_dashboard")
+    return _run(request, workflow.publish, slug, "editor_dashboard")
 
 
 @require_POST
 @login_required
-@permission_required("blog.can_publish_post", raise_exception=True)
 def post_unpublish(request, slug):
-    return _run(request, workflow.unpublish, slug, request.POST.get("expected_revision")) \
-        or redirect("editor_dashboard")
+    return _run(request, workflow.unpublish, slug, "editor_dashboard")
 
 
 @require_POST
 @login_required
-@permission_required("blog.can_approve_post", raise_exception=True)
 def post_approve(request, slug):
-    return _run(request, workflow.approve, slug, request.POST.get("expected_revision")) \
-        or redirect("editor_dashboard")
+    return _run(request, workflow.approve, slug, "editor_dashboard")
 
 
 @require_POST
 @login_required
-@permission_required("blog.can_approve_post", raise_exception=True)
 def post_request_changes(request, slug):
-    return _run(
-        request, workflow.request_changes, slug,
-        feedback=request.POST.get("feedback", ""),
-        expected_revision=request.POST.get("expected_revision"),
-    ) or redirect("editor_dashboard")
+    return _run(request, workflow.request_changes, slug, "editor_dashboard",
+                feedback=request.POST.get("feedback", ""))
 
 
 @require_POST
 @login_required
 def post_submit_for_review(request, slug):
-    return _run(request, workflow.submit, slug, request.POST.get("expected_revision")) \
-        or redirect("author_dashboard")
+    return _run(request, workflow.submit, slug, "author_dashboard")
 
 
 @require_POST
 @login_required
 def post_withdraw_from_review(request, slug):
-    return _run(request, workflow.withdraw, slug, request.POST.get("expected_revision")) \
-        or redirect("author_dashboard")
+    return _run(request, workflow.withdraw, slug, "author_dashboard")
 
 
 @login_required
-@permission_required("blog.delete_post", raise_exception=True)
+@require_http_methods(["GET", "HEAD", "POST"])
 def post_delete(request, slug):
-    post = get_object_or_404(Post, slug=slug)
-
     if request.method == "POST":
-        post_id = post.pk
-        post.delete()
-        emit("post.delete", SUCCESS, request=request, post_id=post_id)
-        messages.success(request, "Deleted successfully")
+        response = _run(request, workflow.delete, slug,
+                        "editor_dashboard" if request.user.has_perm("blog.change_post") else "dashboard")
+        if response.status_code == 302:
+            messages.success(request, "Deleted successfully")
+        return response
 
-        if request.user.has_perm("blog.change_post"):
-            return redirect("editor_dashboard")
+    post = workflow.find(request.user, slug=slug)
+    if not permissions.can_delete(request.user, post):
+        return HttpResponseForbidden("You do not have permission to delete posts.")
+    return render(request, "blog/post_confirm_delete.html", {"post": post, "title": "Delete Post"})
 
-        return redirect("dashboard")
-
-    return render(
-        request,
-        "blog/post_confirm_delete.html",
-        {
-            "post": post,
-            "title": "Delete Post",
-        }
-    )
 
 # ---------------------------------------------------------
 #  Editor && Author Dashboard
 # ---------------------------------------------------------
 
-def _editor_dashboard_context(request):
+# Newest posts shown per column. The totals count them all, and the search
+# box and the status filter reach the rest.
+BOARD_COLUMN_LIMIT = 30
+
+
+def _column(posts, *statuses):
+    matching = posts.filter(status__in=statuses)
+    shown = list(matching.select_related("author").order_by("-status_changed_at", "-created_at")[:BOARD_COLUMN_LIMIT])
+    total = matching.count() if len(shown) == BOARD_COLUMN_LIMIT else len(shown)
+    return {"posts": shown, "total": total, "more": total - len(shown)}
+
+
+def _board(request, posts, columns):
+    """The dashboards' data: one list per column of {name: statuses}, reduced
+    to the title search and the status filter of the request."""
     status_filter = request.GET.get("status", "")
-    query = request.GET.get("q", "").strip()
-
-    posts = Post.objects.all()
+    query = request.GET.get("q", "").strip()[:SEARCH_QUERY_MAX_CHARS]
     if query:
-        posts = posts.filter(Q(title__icontains=query))
-
-    def bucket(*statuses):
-        qs = posts.filter(status__in=statuses).order_by("-status_changed_at", "-created_at")
-        if status_filter and status_filter not in statuses:
-            return qs.none()
-        return qs
-
-    drafts = bucket("draft", "needs_changes")
-    in_review = bucket("in_review")
-    approved = bucket("approved")
-    published = bucket("published")[:20]
-
-    recent_activity = Post.objects.order_by("-status_changed_at", "-created_at")[:8]
-
-    return {
-        "drafts": drafts,
-        "in_review": in_review,
-        "approved": approved,
-        "published": published,
-        "recent_activity": recent_activity,
-        "status_filter": status_filter,
-        "query": query,
-        "counts": {
-            "all": posts.count(),
-            "draft": posts.filter(status__in=["draft", "needs_changes"]).count(),
-            "in_review": posts.filter(status="in_review").count(),
-            "approved": posts.filter(status="approved").count(),
-            "published": posts.filter(status="published").count(),
-        },
+        posts = posts.filter(title__icontains=query)
+    counts = dict(posts.order_by().values_list("status").annotate(Count("pk")))
+    context = {
+        name: _column(posts.none() if status_filter and status_filter not in statuses else posts, *statuses)
+        for name, statuses in columns.items()
     }
+    context.update(status_filter=status_filter, query=query, status_counts=counts, all_count=sum(counts.values()))
+    return context
+
+
+def _take_notifications(user):
+    """This user's unread notifications, marked as read by being shown."""
+    notes = list(Notification.objects.filter(user=user, is_read=False).order_by("-created_at", "-id")[:50])
+    Notification.objects.filter(pk__in=[note.pk for note in notes]).update(is_read=True)
+    return notes
+
+
+def _editor_dashboard_context(request):
+    context = _board(request, Post.objects.all(), {
+        "drafts": ("draft", "needs_changes"),
+        "in_review": ("in_review",),
+        "approved": ("approved",),
+        "published": ("published",),
+    })
+    # Which posts this editor may approve: not their own, nor their own edits.
+    for name in ("in_review", "published"):
+        for post in context[name]["posts"]:
+            post.approvable = permissions.can_approve(request.user, post)
+    counts = context["status_counts"]
+    context["counts"] = {
+        "all": context["all_count"],
+        "draft": counts.get("draft", 0) + counts.get("needs_changes", 0),
+        "in_review": counts.get("in_review", 0),
+        "approved": counts.get("approved", 0),
+        "published": counts.get("published", 0),
+    }
+    context["recent_activity"] = Post.objects.order_by("-status_changed_at", "-created_at")[:8]
+    return context
 
 
 @login_required
 @permission_required("blog.can_approve_post")
 def editor_dashboard(request):
-    notifications = list(Notification.objects.filter(user=request.user, is_read=False))
-    # Mark notifications as read once dashboard is opened
-    Notification.objects.filter(id__in=[n.id for n in notifications]).update(is_read=True)
-
     context = _editor_dashboard_context(request)
     context.update({
-        "notifications": notifications,
+        "notifications": _take_notifications(request.user),
         "title": "Editor Dashboard",
     })
-
     return render(request, "blog/editor_dashboard.html", context)
 
 
@@ -353,53 +360,31 @@ def editor_dashboard_partial(request):
 
 
 def _author_dashboard_context(request):
-    status_filter = request.GET.get("status", "")
-    query = request.GET.get("q", "").strip()
-
-    posts = Post.objects.filter(author=request.user)
-    if query:
-        posts = posts.filter(Q(title__icontains=query))
-
-    def bucket(*statuses):
-        qs = posts.filter(status__in=statuses).order_by("-status_changed_at", "-created_at")
-        if status_filter and status_filter not in statuses:
-            return qs.none()
-        return qs
-
-    drafts = bucket("draft")
-    needs_changes = bucket("needs_changes")
-    in_review = bucket("in_review", "approved")
-    published = bucket("published")
-
-    return {
-        "drafts": drafts,
-        "needs_changes": needs_changes,
-        "in_review": in_review,
-        "published": published,
-        "status_filter": status_filter,
-        "query": query,
-        "counts": {
-            "all": posts.count(),
-            "draft": posts.filter(status="draft").count(),
-            "in_review": posts.filter(status__in=["in_review", "approved"]).count(),
-            "needs_changes": posts.filter(status="needs_changes").count(),
-            "published": posts.filter(status="published").count(),
-        },
+    context = _board(request, Post.objects.filter(author=request.user), {
+        "drafts": ("draft",),
+        "needs_changes": ("needs_changes",),
+        "in_review": ("in_review", "approved"),
+        "published": ("published",),
+    })
+    counts = context["status_counts"]
+    context["counts"] = {
+        "all": context["all_count"],
+        "draft": counts.get("draft", 0),
+        "in_review": counts.get("in_review", 0) + counts.get("approved", 0),
+        "needs_changes": counts.get("needs_changes", 0),
+        "published": counts.get("published", 0),
     }
+    return context
 
 
 @login_required
 @permission_required("blog.add_post", raise_exception=True)
 def author_dashboard(request):
-    notifications = list(Notification.objects.filter(user=request.user, is_read=False))
-    Notification.objects.filter(id__in=[n.id for n in notifications]).update(is_read=True)
-
     context = _author_dashboard_context(request)
     context.update({
-        "notifications": notifications,
+        "notifications": _take_notifications(request.user),
         "title": "My Posts",
     })
-
     return render(request, "blog/author_dashboard.html", context)
 
 

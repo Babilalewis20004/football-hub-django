@@ -4,8 +4,8 @@ Model-agnostic: the model comes from settings at run time, so this module
 never names a provider. Every tool is scoped to the signed-in user through
 AssistantDeps, which the server builds; the model only ever chooses search
 terms, slugs, limits and a handoff reason, never whose data it touches. All
-tools are read-only except request_human_handoff, whose only effect is
-opening a support chat for the current user's own conversation.
+tools are read-only; request_human_handoff only shows the reader a button
+that they have to press themselves.
 """
 import os
 from dataclasses import dataclass, field
@@ -22,8 +22,10 @@ from pydantic_ai.models.fallback import FallbackModel  # noqa: E402
 from pydantic_ai.usage import UsageLimits  # noqa: E402
 
 from blog.models import Bookmark, Post  # noqa: E402
+from core.text import storable  # noqa: E402
 
-from .embeddings import EmbeddingRefused, embeddings_configured  # noqa: E402
+from .embeddings import EmbeddingRefused, EmbeddingRejected, embeddings_configured  # noqa: E402
+from .guardrails import redact_pii  # noqa: E402
 from .indexing import post_plain_text  # noqa: E402
 from .loadtest import LOADTEST_MODEL, loadtest_model  # noqa: E402
 from .retrieval import hybrid_search  # noqa: E402
@@ -133,13 +135,15 @@ async def search_articles(ctx: RunContext[AssistantDeps], query: str) -> str:
     Args:
         query: What to look for, e.g. a player, club, match or topic.
     """
+    unavailable = 'Article search is unavailable right now. Answer from general knowledge and say so.'
     if not embeddings_configured():
-        return 'Article search is unavailable right now. Answer from general knowledge and say so.'
+        return unavailable
 
     try:
-        results = await sync_to_async(hybrid_search)(query, user_id=ctx.deps.user_id)
-    except EmbeddingRefused:
-        return 'Article search is unavailable right now. Answer from general knowledge and say so.'
+        # The query goes to the embedding provider: masked like the question.
+        results = await sync_to_async(hybrid_search)(redact_pii(storable(query)), user_id=ctx.deps.user_id)
+    except (EmbeddingRefused, EmbeddingRejected):
+        return unavailable
     if not results:
         return 'No Football Hub articles matched.'
 
@@ -161,7 +165,7 @@ async def get_article(ctx: RunContext[AssistantDeps], slug: str) -> str:
         slug: The article's slug, the last part of its url (/post/<slug>/).
     """
     def load():
-        post = Post.objects.filter(slug=slug.strip('/ ').split('/')[-1], is_published=True).first()
+        post = Post.objects.published().filter(slug=storable(slug).strip('/ ').split('/')[-1]).first()
         if post is None:
             return 'No published article has that slug.'
         url = _remember(ctx.deps, post.id, post.slug, post.title)
@@ -183,7 +187,7 @@ async def get_saved_posts(ctx: RunContext[AssistantDeps], limit: int = 10) -> st
 
     def load():
         bookmarks = (
-            Bookmark.objects.filter(user_id=ctx.deps.user_id, post__is_published=True)
+            Bookmark.objects.filter(user_id=ctx.deps.user_id, post__in=Post.objects.published())
             .select_related('post')
             .order_by('-created_at')[:limit]
         )
@@ -209,7 +213,7 @@ async def get_user_profile(ctx: RunContext[AssistantDeps]) -> str:
         lambda: get_user_model().objects.filter(pk=ctx.deps.user_id)
         .values_list('favorite_team', flat=True).first()
     )()
-    team = (team or '').strip()
+    team = redact_pii((team or '').strip())  # typed freely in the profile
     return (
         '<user_profile>\n'
         f'Favourite team: {_quote(team) if team else "not set"}\n'

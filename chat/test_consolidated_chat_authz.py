@@ -43,8 +43,12 @@ class ChatScopeRuleTests(TestCase):
         self.supervisor = _staff("super_agent", role="admin")
         self.chat = ChatSession.objects.create(visitor=self.visitor, visitor_name="visitor")
 
-    def test_unassigned_chat_is_visible_to_every_agent(self):
-        for user in (self.agent_a, self.agent_b, self.supervisor, self.visitor):
+    def test_unassigned_chat_is_listed_for_agents_but_open_only_to_supervisor_and_visitor(self):
+        for user in (self.agent_a, self.agent_b, self.supervisor):
+            self.assertIn(self.chat, visible_sessions(user, ChatSession.objects.all()))
+        for user in (self.agent_a, self.agent_b):
+            self.assertFalse(can_access_session(user, self.chat))
+        for user in (self.supervisor, self.visitor):
             self.assertTrue(can_access_session(user, self.chat))
 
     def test_assigned_chat_is_denied_to_other_agents(self):
@@ -62,8 +66,10 @@ class ChatScopeRuleTests(TestCase):
         self.assertTrue(can_access_session(self.agent_b, self.chat))
 
     def test_claim_is_first_come(self):
-        self.assertEqual(claim_session(self.chat.pk, self.agent_a), self.agent_a.pk)
-        self.assertEqual(claim_session(self.chat.pk, self.agent_b), self.agent_a.pk)
+        self.assertTrue(claim_session(self.chat.pk, self.agent_a))
+        self.assertFalse(claim_session(self.chat.pk, self.agent_b))
+        self.chat.refresh_from_db()
+        self.assertEqual(self.chat.agent, self.agent_a)
 
     def test_inbox_lists_only_visible_chats(self):
         other = ChatSession.objects.create(visitor=self.visitor, visitor_name="visitor")
@@ -93,12 +99,12 @@ class ChatViewScopeTests(TestCase):
     def test_other_agent_cannot_open_the_room_or_read_messages(self):
         client = _verified_client(self.client, self.agent_b)
         self.assertEqual(client.get(reverse("support_chat_room", kwargs={"session_id": self.chat.pk})).status_code, 404)
-        self.assertEqual(client.get(reverse("chat_messages", kwargs={"session_id": self.chat.pk})).status_code, 403)
+        self.assertEqual(client.get(reverse("chat_messages", kwargs={"session_id": self.chat.pk})).status_code, 404)
         self.assertNotContains(client.get(reverse("support_inbox")), "private")
 
     def test_other_agent_cannot_close_it(self):
         client = _verified_client(self.client, self.agent_b)
-        self.assertEqual(client.post(reverse("chat_close", kwargs={"session_id": self.chat.pk})).status_code, 403)
+        self.assertEqual(client.post(reverse("chat_close", kwargs={"session_id": self.chat.pk})).status_code, 404)
         self.chat.refresh_from_db()
         self.assertEqual(self.chat.status, "open")
 
@@ -179,14 +185,18 @@ class SocketLimitTests(TransactionTestCase):
         for c in sockets[1:] + [communicator]:
             await c.disconnect()
 
-    async def test_second_agent_cannot_join_a_claimed_chat(self):
+    async def test_an_agent_joins_only_after_claiming(self):
         device_a = await TOTPDevice.objects.aget(user=self.agent_a)
         device_b = await TOTPDevice.objects.aget(user=self.agent_b)
         session_a = await sync_to_async(logged_in_session)(self.agent_a, otp_device=device_a)
+        _, connected = await connect(f"/ws/chat/{self.chat.pk}/", session_a)
+        self.assertFalse(connected)
+        await self.chat.arefresh_from_db()
+        self.assertIsNone(self.chat.agent_id, "connecting a socket claims nothing")
+
+        await sync_to_async(claim_session)(self.chat.pk, self.agent_a)
         first, connected = await connect(f"/ws/chat/{self.chat.pk}/", session_a)
         self.assertTrue(connected)
-        await self.chat.arefresh_from_db()
-        self.assertEqual(self.chat.agent_id, self.agent_a.pk)
 
         session_b = await sync_to_async(logged_in_session)(self.agent_b, otp_device=device_b)
         _, connected = await connect(f"/ws/chat/{self.chat.pk}/", session_b)

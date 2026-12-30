@@ -13,6 +13,10 @@ request rather than counting down from login. When more time than
 SESSION_INACTIVITY_TIMEOUT has passed since that timestamp, it logs the
 user out itself and surfaces a message, so the login page can explain
 what happened instead of a silent redirect.
+
+Requests that a page sends without anybody touching it (PASSIVE_URL_NAMES)
+are not activity: an open dashboard refreshes itself every ten seconds and
+would otherwise keep an unattended editor signed in for ever.
 """
 import logging
 from urllib.parse import quote
@@ -30,11 +34,36 @@ from .session_policy import (  # noqa: F401  (re-exported for callers and tests)
     now_ts,
 )
 from .mfa_secrets import SecretUnavailable
+from .security import safe_next_url
 from .twofactor import two_factor_gate
 
 security_logger = logging.getLogger("security")
 
 SESSION_TIMEOUT_MESSAGE = "Your session expired due to inactivity. Please log in again."
+
+PASSIVE_URL_NAMES = frozenset({
+    "editor_dashboard_partial", "author_dashboard_partial",  # refresh timers
+    "media",  # the pictures in what they refresh
+    "support_chat_read",  # an open support chat, when a message arrives
+    "csp_report", "favicon",  # sent by the browser
+})
+
+
+def _url_name(request):
+    try:
+        return resolve(request.path).url_name
+    except Resolver404:
+        return None
+
+
+def _sign_in_page_for_htmx(request):
+    """A page fragment asked for after the session ended: send the whole page
+    to the sign-in form, instead of loading the form into the fragment."""
+    target = reverse("login")
+    page = safe_next_url(request, request.headers.get("HX-Current-URL"))
+    if page:
+        target = f"{target}?next={quote(page)}"
+    return HttpResponse(status=204, headers={"HX-Redirect": target, "Cache-Control": "no-store"})
 
 
 class SessionInactivityTimeoutMiddleware:
@@ -49,9 +78,15 @@ class SessionInactivityTimeoutMiddleware:
             if idle_expired(request.session, now):
                 logout(request)
                 messages.error(request, SESSION_TIMEOUT_MESSAGE)
+            elif _url_name(request) in PASSIVE_URL_NAMES:
+                # The clock starts with the first request, whatever it is.
+                request.session.setdefault(LAST_ACTIVITY_SESSION_KEY, now)
             else:
                 request.session[LAST_ACTIVITY_SESSION_KEY] = now
 
+        if (request.headers.get("HX-Request") == "true" and not request.user.is_authenticated
+                and _url_name(request) in PASSIVE_URL_NAMES):
+            return _sign_in_page_for_htmx(request)
         return self.get_response(request)
 
 
@@ -121,13 +156,7 @@ class TwoFactorEnforcementMiddleware:
     def _is_exempt(self, request):
         if request.path.startswith(self.EXEMPT_PATH_PREFIXES):
             return True
-
-        try:
-            url_name = resolve(request.path).url_name
-        except Resolver404:
-            return False
-
-        return url_name in self.EXEMPT_URL_NAMES
+        return _url_name(request) in self.EXEMPT_URL_NAMES
 
     @staticmethod
     def _redirect_to(request, view_name):

@@ -7,20 +7,26 @@ from django.db.models import Q
 
 from users.session_policy import session_user
 
-from .models import SUPPORT_ROLES
+from .models import SUPPORT_ROLES, ChatSession
 
 
 def is_support_agent(user):
     return user.is_authenticated and user.is_active and user.role in SUPPORT_ROLES
 
 
-# --- object-level chat authorization (consolidated brief F) ------------------
+# --- object-level chat authorization (consolidated brief F, Stage 12-E) ------
 #
-# Deny by default. With CHAT_SUPPORT_SCOPE="assigned" (the default) a support
-# agent sees and joins only chats assigned to them, plus unassigned chats
-# they may claim; supervisors (role "admin" or superuser) see every chat.
-# CHAT_SUPPORT_SCOPE="all" restores the earlier "every agent sees every
-# chat" behaviour explicitly. Visitors only ever see their own chats.
+# Deny by default. With CHAT_SUPPORT_SCOPE="assigned" (the default):
+#
+#   visitor      their own chats only;
+#   agent        the chats assigned to them. A chat nobody has yet is listed
+#                with a short preview; its messages, and the conversation with
+#                the assistant behind it, can be read only after claiming it
+#                (an explicit POST, chat.views.claim_chat);
+#   supervisor   (role "admin" or superuser) every chat. Looking into one that
+#                is not theirs is recorded as chat.supervisor_view.
+#
+# CHAT_SUPPORT_SCOPE="all" gives every agent access to every chat.
 
 def support_scope():
     scope = getattr(settings, "CHAT_SUPPORT_SCOPE", "assigned")
@@ -36,17 +42,50 @@ def sees_all_chats(user):
 
 
 def can_access_session(user, session):
+    """Read the whole chat, take part in it and close it."""
     if not (user.is_authenticated and user.is_active):
         return False
     if session.visitor_id is not None and session.visitor_id == user.pk:
         return True
     if not is_support_agent(user):
         return False
-    return sees_all_chats(user) or session.agent_id in (None, user.pk)
+    return sees_all_chats(user) or session.agent_id == user.pk
+
+
+def may_claim(user, session):
+    """An agent may take an open chat that nobody has, except their own
+    request for help."""
+    return bool(
+        is_support_agent(user)
+        and session.status == "open"
+        and session.agent_id is None
+        and session.visitor_id != user.pk
+    )
+
+
+def claim_session(session_id, user):
+    """Assign the chat to `user` under the conditions of may_claim. One
+    conditional UPDATE, so of two agents only one gets it. True if this call
+    assigned it."""
+    return bool(
+        ChatSession.objects
+        .filter(pk=session_id, agent__isnull=True, status="open")
+        .exclude(visitor=user)
+        .update(agent=user)
+    )
+
+
+def may_mark_read(user, session):
+    """Whose reading counts: the agent the chat is assigned to. A supervisor
+    who looks in must not clear that agent's unread messages."""
+    if not is_support_agent(user) or session.visitor_id == user.pk:
+        return False
+    return session.agent_id == user.pk or support_scope() == "all"
 
 
 def visible_sessions(user, queryset):
-    """The inbox: what this support user may list."""
+    """The inbox: the chats this support user may list (chats they could
+    claim included, so this is wider than can_access_session)."""
     if sees_all_chats(user):
         return queryset
     return queryset.filter(Q(agent__isnull=True) | Q(agent_id=user.pk))
@@ -58,16 +97,6 @@ def may_receive_event(user, event):
     if sees_all_chats(user):
         return True
     return event.get("agent_id") in (None, user.pk)
-
-
-def claim_session(session_id, user):
-    """Assign an open, unassigned chat to `user` atomically (a conditional
-    UPDATE: two agents opening the chat at once cannot both claim it).
-    Returns the chat's agent id afterwards."""
-    from .models import ChatSession
-
-    ChatSession.objects.filter(pk=session_id, agent__isnull=True, status="open").update(agent=user)
-    return ChatSession.objects.filter(pk=session_id).values_list("agent_id", flat=True).first()
 
 
 def support_agent_required(view_func):

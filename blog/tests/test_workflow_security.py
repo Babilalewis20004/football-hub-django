@@ -5,6 +5,7 @@ views and the admin, loss of authority on role revocation, sanitization on
 every path, bounded comments, slug safety and the outbox announcement.
 """
 import threading
+from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth import get_user_model
@@ -13,6 +14,7 @@ from django.core.management import call_command
 from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from django_otp import DEVICE_ID_SESSION_KEY
 from django_otp.plugins.otp_totp.models import TOTPDevice
 
@@ -68,6 +70,24 @@ class WorkflowBase(TestCase):
             "title": post.title, "category": self.category.pk, "content": content,
             "expected_revision": post.revision,
         })
+
+    def admin_login(self, user):
+        self.client.force_login(user)
+        session = self.client.session
+        device = TOTPDevice.objects.create(user=user, name="d", confirmed=True)
+        session[DEVICE_ID_SESSION_KEY] = device.persistent_id
+        session.save()
+
+    def admin_change(self, user, **extra):
+        self.admin_login(user)
+        data = {
+            "title": self.post.title, "slug": self.post.slug, "author": self.author.pk,
+            "category": self.category.pk, "content": "<p>Admin edit.</p>", "tags": "",
+            "excerpt": "", "seo_title": "", "seo_description": "",
+            "expected_revision": self.fresh().revision,
+        }
+        data.update(extra)
+        return self.client.post(reverse("admin:blog_post_change", args=[self.post.pk]), data)
 
 
 class RevisionBoundApprovalTests(WorkflowBase):
@@ -146,14 +166,31 @@ class RevisionBoundApprovalTests(WorkflowBase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.fresh().content, "<p>Draft content.</p>")
 
-    def test_editor_edit_of_a_live_post_is_re_approved_by_that_editor(self):
+    def test_editor_edit_of_a_live_post_waits_for_another_editor(self):
+        # Was re-approved by the editor who made it: an approval of one's own
+        # change (Stage 12-E).
         Post.objects.filter(pk=self.post.pk).update(
             status="published", is_published=True, is_approved=True, approved_revision=1)
         self.editor_edit("<p>Corrected score.</p>")
         post = self.fresh()
         self.assertTrue(post.is_published)
-        self.assertEqual((post.revision, post.approved_revision, post.approved_by_id), (2, 2, self.editor.pk))
+        self.assertEqual((post.revision, post.approved_revision, post.last_edited_by_id), (2, 1, self.editor.pk))
+        self.assertTrue(post.has_unreviewed_changes)
+
+        self.assertEqual(self.approve("editor").status_code, 403)
+        self.assertTrue(self.fresh().has_unreviewed_changes)
+        self.assertEqual(self.approve("editor2").status_code, 302)
+        post = self.fresh()
+        self.assertEqual((post.status, post.approved_revision, post.approved_by_id), ("published", 2, self.editor2.pk))
         self.assertFalse(post.has_unreviewed_changes)
+
+    @override_settings(BLOG_ALLOW_SELF_APPROVAL=True)
+    def test_editor_edit_of_a_live_post_with_self_approval_allowed(self):
+        Post.objects.filter(pk=self.post.pk).update(
+            status="published", is_published=True, is_approved=True, approved_revision=1)
+        self.editor_edit("<p>Corrected score.</p>")
+        post = self.fresh()
+        self.assertEqual((post.revision, post.approved_revision, post.approved_by_id), (2, 2, self.editor.pk))
 
     def test_shell_edit_of_a_live_post_is_flagged_unreviewed(self):
         Post.objects.filter(pk=self.post.pk).update(
@@ -215,7 +252,7 @@ class TransitionAuthorizationTests(WorkflowBase):
         self.to_review()
         self.login("editor")
         self.client.post(reverse("post_request_changes", kwargs={"slug": self.post.slug}),
-                         {"feedback": "x" * 10000})
+                         {"feedback": "x" * 10000, "expected_revision": self.fresh().revision})
         self.assertEqual(len(self.fresh().editor_feedback), workflow.FEEDBACK_MAX_CHARS)
 
     def test_notification_for_a_long_title_fits_the_column(self):
@@ -279,7 +316,21 @@ class RoleRevocationTests(WorkflowBase):
         self.assertEqual(self.fresh().status, "in_review")
 
 
+@override_settings(ACCOUNT_EMAIL_ORIGIN="https://hub.example.test")
 class OutboxAnnouncementTests(WorkflowBase):
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("core.outbox._queue_delivery", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _event(self):
+        return OutboxEvent.objects.get(kind=workflow.TELEGRAM_ANNOUNCE)
+
+    def _unpublish(self):
+        self.client.post(reverse("post_unpublish", kwargs={"slug": self.post.slug}),
+                         {"expected_revision": self.fresh().revision})
 
     def _publish(self):
         self.to_review()
@@ -288,7 +339,7 @@ class OutboxAnnouncementTests(WorkflowBase):
         return self.client.post(reverse("post_publish", kwargs={"slug": self.post.slug}),
                                 {"expected_revision": self.fresh().revision})
 
-    @mock.patch("blog.services.telegram.announce_or_raise")
+    @mock.patch("blog.services.telegram.announce")
     def test_publish_queues_one_announcement_and_never_calls_telegram_inline(self, announce):
         self.assertEqual(self._publish().status_code, 302)
         announce.assert_not_called()
@@ -321,31 +372,81 @@ class OutboxAnnouncementTests(WorkflowBase):
             self.assertIsNone(outbox.deliver(event.pk))  # already delivered: not claimable
         send.assert_called_once()
         self.assertIsNotNone(self.fresh().telegram_announced_at)
+        # The configured address, not the Host of the request that published.
+        self.assertTrue(send.call_args.args[2].endswith(f"https://hub.example.test{self.post.get_absolute_url()}"))
+
+    # Stage 12-E (N-12, N-13): what is announced is decided on delivery, and
+    # a message that may be in the channel already is never sent again.
+
+    @override_settings(TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHANNEL_ID="1")
+    def test_refused_message_is_tried_again(self):
+        from blog.services.telegram import NotSent
+        from core import outbox
+
+        self._publish()
+        with mock.patch("blog.services.telegram.announce", side_effect=NotSent("Forbidden")):
+            self.assertEqual(outbox.deliver(self._event().pk), OutboxEvent.STATE_PENDING)
+        event = self._event()
+        self.assertEqual((event.attempts, event.last_error), (1, "not sent: Forbidden"))
+        self.assertIsNone(self.fresh().telegram_announced_at)
+
+    @override_settings(TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHANNEL_ID="1")
+    def test_unanswered_message_waits_for_an_operator(self):
+        from telegram.error import TimedOut
+
+        from core import outbox
+
+        self._publish()
+        with mock.patch("blog.services.telegram.announce", side_effect=TimedOut()) as announce:
+            with self.assertLogs("security", "WARNING") as logs:
+                self.assertEqual(outbox.deliver(self._event().pk), OutboxEvent.STATE_UNCLEAR)
+            self.assertIsNone(outbox.deliver(self._event().pk))
+            self.assertEqual(outbox.dispatch_due(), [])
+        announce.assert_called_once()
+        self.assertIn("outbox.unclear", "".join(logs.output))
+
+    @override_settings(TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHANNEL_ID="1")
+    def test_process_that_died_while_sending_is_not_repeated(self):
+        from core import outbox
+
+        self._publish()
+        OutboxEvent.objects.filter(pk=self._event().pk).update(
+            state=OutboxEvent.STATE_DELIVERING, attempts=1, lease_until=timezone.now() - timedelta(seconds=1))
+        with mock.patch("blog.services.telegram.announce") as announce:
+            self.assertEqual(outbox.deliver(self._event().pk), OutboxEvent.STATE_UNCLEAR)
+        announce.assert_not_called()
+
+    @override_settings(TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHANNEL_ID="1")
+    def test_unpublished_before_delivery_then_published_again(self):
+        from core import outbox
+
+        self._publish()
+        self._unpublish()
+        with mock.patch("blog.services.telegram.announce") as announce:
+            self.assertEqual(outbox.deliver(self._event().pk), OutboxEvent.STATE_SKIPPED)
+            announce.assert_not_called()
+            self.client.post(reverse("post_publish", kwargs={"slug": self.post.slug}),
+                             {"expected_revision": self.fresh().revision})
+            self.assertEqual(outbox.deliver(self._event().pk), OutboxEvent.STATE_DELIVERED)
+        announce.assert_called_once()
+
+    @override_settings(TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHANNEL_ID="1", ACCOUNT_EMAIL_ORIGIN="")
+    def test_no_announcement_without_the_address_of_the_site(self):
+        from core import outbox
+
+        self._publish()
+        with mock.patch("blog.services.telegram.announce") as announce:
+            self.assertEqual(outbox.deliver(self._event().pk), OutboxEvent.STATE_PENDING)
+        announce.assert_not_called()
+        self.assertEqual(self._event().last_error, "ACCOUNT_EMAIL_ORIGIN is not set")
 
 
 class AdminWorkflowTests(WorkflowBase):
 
-    def _admin_login(self, user):
-        self.client.force_login(user)
-        session = self.client.session
-        device = TOTPDevice.objects.create(user=user, name="d", confirmed=True)
-        session[DEVICE_ID_SESSION_KEY] = device.persistent_id
-        session.save()
-
-    def _change(self, user, **extra):
-        self._admin_login(user)
-        data = {
-            "title": self.post.title, "slug": self.post.slug, "author": self.author.pk,
-            "category": self.category.pk, "content": "<p>Admin edit.</p>", "tags": "",
-            "excerpt": "", "seo_title": "", "seo_description": "",
-        }
-        data.update(extra)
-        return self.client.post(reverse("admin:blog_post_change", args=[self.post.pk]), data)
-
     def test_admin_form_cannot_publish_or_approve(self):
         root = User.objects.create_superuser("root", "root@test.com", PASSWORD)
-        response = self._change(root, status="published", is_published="on", is_approved="on",
-                                approved_revision=1, revision=1)
+        response = self.admin_change(root, status="published", is_published="on", is_approved="on",
+                                     approved_revision=1, revision=1)
         self.assertEqual(response.status_code, 302)
         post = self.fresh()
         self.assertEqual((post.status, post.is_published, post.is_approved, post.approved_revision),
@@ -354,12 +455,12 @@ class AdminWorkflowTests(WorkflowBase):
     def test_staff_editor_cannot_reassign_the_author(self):
         User.objects.filter(pk=self.editor.pk).update(is_staff=True)
         self.editor.refresh_from_db()
-        self._change(self.editor, author=self.editor.pk)
+        self.admin_change(self.editor, author=self.editor.pk)
         self.assertEqual(self.fresh().author_id, self.author.pk)
 
     def test_admin_refuses_a_stale_form(self):
         root = User.objects.create_superuser("root", "root@test.com", PASSWORD)
-        response = self._change(root, expected_revision=self.post.revision + 3)
+        response = self.admin_change(root, expected_revision=self.post.revision + 3)
         self.assertEqual(response.status_code, 200)  # form error, not saved
         self.assertEqual(self.fresh().content, "<p>Draft content.</p>")
 
@@ -433,6 +534,13 @@ class SanitizationTests(WorkflowBase):
                     "<script", "http://example.com/a.png"):
             self.assertNotIn(bad, clean)
 
+    def test_an_address_the_filter_cannot_read_is_dropped(self):
+        # nh3 keeps an attribute when its filter raises an error, and
+        # urlsplit() raises one for characters such as these.
+        for address in ("http://a\u2100@example.com/a.png", "https://a\uff0f@example.com/a.png", "/\t/example.com/a.png"):
+            with self.subTest(address=ascii(address)):
+                self.assertEqual(clean_html(f'<img src="{address}" alt="x">'), '<img alt="x">')
+
     def test_links_get_safe_rel(self):
         self.assertIn('rel="noopener noreferrer nofollow"', clean_html('<a href="https://example.com">x</a>'))
 
@@ -481,7 +589,7 @@ class ProtectedAuthorTests(WorkflowBase):
         self.login("author")
         response = self.client.post(reverse("delete_account"), {"password": PASSWORD})
         self.assertEqual(response.status_code, 200)
-        self.assertIn("delete_error", response.context)
+        self.assertIn("still has posts", response.context["delete_error"])
         self.assertTrue(User.objects.filter(pk=self.author.pk).exists())
         self.assertTrue(Post.objects.filter(pk=self.post.pk).exists())
 
@@ -518,7 +626,7 @@ class ConcurrentTransitionTests(TransactionTestCase):
         def run(editor):
             try:
                 barrier.wait(timeout=10)
-                workflow.publish(editor, self.post.slug, 1, absolute_url="https://example.test/p/")
+                workflow.publish(editor, self.post.slug, 1)
                 results.append("ok")
             except workflow.TransitionError as exc:
                 results.append(exc.status)

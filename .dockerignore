@@ -2,8 +2,8 @@
 .git
 .gitignore
 
-# Secrets — never baked into the image; injected at runtime via
-# docker-compose's env_file/environment instead.
+# Secrets — never baked into the image. At runtime docker-compose.yml hands
+# each service the settings and secret files listed for it.
 # .dockerignore patterns match from the context root only, so the **/
 # forms are what keep nested copies (config/.env, docker/.env) out.
 .env

@@ -2,9 +2,10 @@
 # Container startup sequence for the Django/Daphne image.
 #
 # Runs on every container start (dev and prod alike): wait for Postgres,
-# apply migrations unless DJANGO_MIGRATE=0, optionally collect static files,
-# then hand off to whatever command was given (daphne by default,
-# `manage.py runserver` in the dev override, `pytest` for test runs, etc.).
+# apply migrations unless DJANGO_MIGRATE=0, check that it is safe to serve,
+# optionally collect static files, then hand off to whatever command was
+# given (daphne by default, `manage.py runserver` in the dev override,
+# `pytest` for test runs, etc.). Any step that fails stops the start.
 #
 # In Docker Compose the one-shot `migrate` service does the migrating with
 # the schema-owner role, and web/worker set DJANGO_MIGRATE=0 because their
@@ -32,16 +33,28 @@ if password_file:
 else:
     password = os.environ.get("DB_PASSWORD")
 
+# Waiting does not help with these; say what does.
+FATAL = {
+    "does not support SSL": "DB_SSLMODE asks for an encrypted connection and this database offers none. "
+                            "For a data volume from before the hardened start: docs/docker.md, "
+                            '"Database encryption in transit".',
+    "password authentication failed": "the database does not accept this role's password. "
+                                      'See docs/docker.md, "Credentials".',
+}
+
 for attempt in range(1, 31):
     try:
         conn = psycopg2.connect(
             dbname=name, user=user, password=password, host=host, port=port,
-            connect_timeout=3,
+            connect_timeout=3, sslmode=os.environ.get("DB_SSLMODE") or "prefer",
         )
         conn.close()
         print("entrypoint: database is accepting connections.")
         break
     except psycopg2.OperationalError as exc:
+        for text, advice in FATAL.items():
+            if text in str(exc):
+                sys.exit(f"entrypoint: {advice}")
         print(f"entrypoint: database not ready yet ({attempt}/30): {exc}".strip())
         time.sleep(2)
 else:
@@ -61,24 +74,23 @@ else
     echo "entrypoint: DJANGO_MIGRATE=0, skipping migrations and role setup."
 fi
 
-# Skipped in the dev override (DJANGO_COLLECTSTATIC=0): with DEBUG=True,
-# django.contrib.staticfiles serves STATICFILES_DIRS directly, so a
-# collectstatic pass just slows down container start for no benefit.
-if [ "${DJANGO_COLLECTSTATIC:-1}" = "1" ]; then
-    echo "entrypoint: collecting static files..."
-    python manage.py collectstatic --noinput
-fi
-
 # Before anything serves requests or runs jobs: configuration, migrations and
 # MFA keys must fit together (core/management/commands/preflight.py). Other
 # commands (management commands, tests) run without it, so a problem can be
 # inspected and fixed from the same image.
 case "${*:-serve}" in
-    serve|*rqworker*|*runserver*|*daphne*)
+    serve|*rqworker*|*runserver*|*daphne*|*gunicorn*)
         echo "entrypoint: preflight..."
         python manage.py preflight
         ;;
 esac
+
+# Skipped in the dev override (DJANGO_COLLECTSTATIC=0), where WhiteNoise
+# serves the source directories (STATIC_FROM_SOURCE).
+if [ "${DJANGO_COLLECTSTATIC:-1}" = "1" ]; then
+    echo "entrypoint: collecting static files..."
+    python manage.py collectstatic --noinput
+fi
 
 if [ "$#" -eq 0 ]; then
     # No command supplied (the normal production path): serve HTTP and

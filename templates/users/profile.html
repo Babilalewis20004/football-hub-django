@@ -10,9 +10,10 @@
 
 <h2>Profile</h2>
 
-{% if user.avatar %}
+{% if user.avatar_url %}
 <img
-src="{{ user.avatar.url }}"
+src="{{ user.avatar_url }}"
+alt=""
 width="150"
 class="rounded-circle">
 {% endif %}
@@ -114,7 +115,7 @@ Update Profile
                     <div class="mb-3">
                         <label class="form-label">Authentication code</label>
                         <input type="text" name="code" class="form-control" inputmode="numeric"
-                               autocomplete="one-time-code" maxlength="16" required>
+                               autocomplete="one-time-code" maxlength="40" required>
                         <div class="form-text">A current code from your authenticator app, or an unused recovery code.</div>
                     </div>
                 </div>
@@ -150,7 +151,7 @@ Update Profile
                     <div class="mb-3">
                         <label class="form-label">Authentication code</label>
                         <input type="text" name="code" class="form-control" inputmode="numeric"
-                               autocomplete="one-time-code" maxlength="16" required>
+                               autocomplete="one-time-code" maxlength="40" required>
                         <div class="form-text">A current code from your authenticator app, or an unused recovery code.</div>
                     </div>
                 </div>
@@ -187,7 +188,7 @@ Update Profile
                     <div class="mb-3">
                         <label class="form-label">Authentication code</label>
                         <input type="text" name="code" class="form-control" inputmode="numeric"
-                               autocomplete="one-time-code" maxlength="16" required>
+                               autocomplete="one-time-code" maxlength="40" required>
                         <div class="form-text">A current code from your authenticator app, or an unused recovery code.</div>
                     </div>
                 </div>
@@ -240,7 +241,7 @@ Update Profile
         <div class="col-md-4">
             <label class="form-label">Authentication code</label>
             <input type="text" name="code" class="form-control" inputmode="numeric"
-                   autocomplete="one-time-code" maxlength="16" required>
+                   autocomplete="one-time-code" maxlength="40" required>
         </div>
         {% endif %}
         <div class="col-12">
@@ -284,12 +285,21 @@ Update Profile
                     {% endif %}
 
                     <p>This action is <strong>permanent and cannot be undone</strong>.
-                       Enter your password to confirm.</p>
+                       Enter your password{% if two_factor_enabled %} and a current code{% endif %} to confirm.</p>
 
                     <div class="mb-3">
-                        <label class="form-label">Password</label>
-                        <input type="password" name="password" class="form-control" required>
+                        <label class="form-label" for="delete-password">Password</label>
+                        <input id="delete-password" type="password" name="password" class="form-control"
+                               autocomplete="current-password" required>
                     </div>
+                    {% if two_factor_enabled %}
+                    <div class="mb-3">
+                        <label class="form-label" for="delete-code">Authentication code</label>
+                        <input id="delete-code" type="text" name="code" class="form-control" inputmode="numeric"
+                               autocomplete="one-time-code" maxlength="40" required>
+                        <div class="form-text">A current code from your authenticator app, or an unused recovery code.</div>
+                    </div>
+                    {% endif %}
                 </div>
 
                 <div class="modal-footer">

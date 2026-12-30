@@ -13,7 +13,10 @@ Every paid model call goes through here:
    idempotent: settling twice, or after reconciliation, adds nothing.
 3. ``reconcile_expired`` (also run by ``admit`` and by
    ``manage.py assistant_reconcile``) settles reservations whose process
-   died at their full reserved amount, so a crash never frees budget.
+   died at their full reserved amount, so a crash never frees budget. A
+   turn is admitted before its reply starts to stream; if the reader is gone
+   by then, ``begin`` is never called, nothing was sent to a provider, and
+   the reservation lapses after a short time without a charge (R-08).
 4. ``reconcile_usage`` records usage the provider reported after an estimate
    (or an expired reservation) had been charged: the part above it, once.
 
@@ -214,12 +217,15 @@ def admit(
     cost_tokens: int | None = None,
     daily_headroom: int | None = None,
     concurrency: bool = False,
+    begin_within: int | None = None,
 ) -> UsageReservation:
     """Reserve worst-case spend for one call, or raise AdmissionRefused /
     Unpriced. ``reserve_tokens`` counts against the user's daily allowance;
     the money held is for ``cost_tokens`` (default: the same) at the dearest
     rate. ``daily_headroom`` (tokens) enables the per-user daily allowance
-    check; ``concurrency`` applies ASSISTANT_MAX_CONCURRENT_TURNS."""
+    check; ``concurrency`` applies ASSISTANT_MAX_CONCURRENT_TURNS. With
+    ``begin_within`` (seconds) the caller must call begin() in that time and
+    before the provider is asked; without it the call counts as begun."""
     models = list(models)
     rates = worst_rates(models, kind)  # Unpriced before any lock is taken
     reserved_usd = (rates.worst * (cost_tokens or reserve_tokens)).quantize(Decimal('0.000001'), ROUND_UP)
@@ -248,8 +254,22 @@ def admit(
             reserved_tokens=reserve_tokens,
             reserved_usd=reserved_usd,
             created_at=now,
-            expires_at=now + timedelta(seconds=settings.ASSISTANT_RESERVATION_TTL_SECONDS),
+            begun_at=None if begin_within else now,
+            expires_at=now + timedelta(seconds=begin_within or settings.ASSISTANT_RESERVATION_TTL_SECONDS),
         )
+
+
+def begin(reservation_id) -> bool:
+    """The reserved call starts now: from here on it is charged, whatever
+    happens. False if it has lapsed; the provider must then not be asked.
+
+    Needs no advisory lock: the reservation stays active, so admission counts
+    the same amount before and after, and reconciliation re-reads the row
+    once it holds its lock."""
+    now = timezone.now()
+    return bool(_active().filter(pk=reservation_id, expires_at__gt=now).update(
+        begun_at=now, expires_at=now + timedelta(seconds=settings.ASSISTANT_RESERVATION_TTL_SECONDS),
+    ))
 
 
 def settle(
@@ -340,10 +360,15 @@ def _reconcile_expired_locked(now=None, limit: int = 500) -> int:
     expired = list(
         _active().filter(expires_at__lt=now).select_for_update(skip_locked=True).order_by('expires_at')[:limit]
     )
+    charged = 0
     for reservation in expired:
-        reservation.state = UsageReservation.STATE_EXPIRED
+        never_begun = reservation.begun_at is None
+        reservation.state = UsageReservation.STATE_SETTLED if never_begun else UsageReservation.STATE_EXPIRED
         reservation.settled_at = now
         reservation.save(update_fields=['state', 'settled_at'])
+        if never_begun:
+            continue
+        charged += 1
         UsageEvent.objects.create(
             user_id=reservation.user_id,
             kind=reservation.kind,
@@ -355,9 +380,9 @@ def _reconcile_expired_locked(now=None, limit: int = 500) -> int:
             outcome=UsageEvent.OUTCOME_EXPIRED,
             estimated=True,
         )
-    if expired:
-        logger.warning('Settled %s expired assistant reservation(s) at their reserved amount.', len(expired))
-        emit('assistant.reservation_expired', SUCCESS, count=len(expired))
+    if charged:
+        logger.warning('Settled %s expired assistant reservation(s) at their reserved amount.', charged)
+        emit('assistant.reservation_expired', SUCCESS, count=charged)
     return len(expired)
 
 

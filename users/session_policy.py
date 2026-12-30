@@ -34,6 +34,7 @@ from types import SimpleNamespace
 from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY, get_user
+from django.contrib.sessions.exceptions import SessionInterrupted
 from django.contrib.sessions.models import Session
 from django.db import transaction
 from django.utils import timezone
@@ -106,7 +107,10 @@ def session_user(session_key, now=None):
     store = _session_store(session_key)
     # The lookup AuthenticationMiddleware uses: a missing or expired session,
     # an inactive user or a stale password hash gives AnonymousUser.
-    user = get_user(SimpleNamespace(session=store))
+    try:
+        user = get_user(SimpleNamespace(session=store))
+    except SessionInterrupted:  # signed out while the lookup rotated its key
+        return None
     if not user.is_authenticated:
         return None
 

@@ -35,11 +35,14 @@ Policy, all configurable in settings (defaults in brackets):
 State lives in PostgreSQL (LoginThrottle), not in the cache: a Redis outage
 neither disables throttling nor blocks logins, and it needs no Redis ACL
 change. If the database is unavailable, authentication is unavailable too.
+
+Whose counter: the account name exactly as authentication compares it
+(users.usernames, FR-01). Two accounts never share a counter, so neither can
+use up or clear the other's.
 """
 import hashlib
 import ipaddress
 import logging
-import unicodedata
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -49,6 +52,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models import LoginThrottle
+from .usernames import canonical_username
 
 security_logger = logging.getLogger("security")
 
@@ -96,20 +100,15 @@ def policy():
 # --- keys --------------------------------------------------------------------
 
 def _digest(scope, value):
-    return hashlib.sha256(f"{scope}:{value}".encode()).hexdigest()
-
-
-def normalise_username(username):
-    """The form a username is counted under: NFKC (what Django's
-    UsernameField and normalize_username apply, so "ｍａｌｌｏｒｙ" and
-    "mallory" are the same account on the admin form), trimmed, case-folded
-    (case variants share one counter - the conservative direction) and
-    bounded to the 150-character username length."""
-    return unicodedata.normalize("NFKC", username or "").strip().casefold()[:150]
+    # errors="replace": a lone surrogate must not become a server error.
+    return hashlib.sha256(f"{scope}:{value}".encode("utf-8", "replace")).hexdigest()
 
 
 def account_key(username):
-    name = normalise_username(username)
+    """The counter key for a submitted name: a digest of the whole canonical
+    name. Never shortened first, or a long name would be charged to the
+    account whose name is its first 150 characters."""
+    name = canonical_username(username)
     return _digest(ACCOUNT, name) if name else None
 
 
@@ -317,13 +316,22 @@ def settle_success(attempt):
 
 
 def clear_account_throttle(username):
-    """Unlock an account name (after a password change or reset, or by an
-    operator). Returns the number of rows removed."""
+    """Unlock an account name (by an operator). Returns the number of rows
+    removed."""
     key = account_key(username)
     if key is None:
         return 0
     deleted, _ = LoginThrottle.objects.filter(scope=ACCOUNT, key=key).delete()
     return deleted
+
+
+def clear_for_account(account):
+    """Unlock `account` after its password was changed or reset. A stored
+    name that is not canonical (written around the forms) cannot be signed in
+    to, and its canonical form may be somebody else's name: nothing to clear."""
+    if canonical_username(account.username) != account.username:
+        return 0
+    return clear_account_throttle(account.username)
 
 
 def clear_source_throttle(ip):

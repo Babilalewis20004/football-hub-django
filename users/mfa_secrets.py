@@ -507,6 +507,12 @@ def inventory(open_seeds=False):
     """What the stored secrets need: counts per format and key id, and the
     problems found. Ids and counts only, never a value.
 
+    With `open_seeds` every sealed seed is also authenticated, by opening it
+    (CR-02). Seeds that do not open under a key that is itself the right one
+    are damaged or were altered in the database: a warning, because only
+    those accounts are affected, and they fail closed. If nothing opens and
+    the key was never registered, the key is taken to be wrong: a problem.
+
     Returns {"seeds": {...}, "codes": {...}, "problems": [...], "warnings": [...]}.
     """
     from collections import Counter
@@ -567,9 +573,17 @@ def inventory(open_seeds=False):
                 problems.append(f"{kind} key {key_id!r} in the keyring is not the registered key of that id")
             if row.state == MfaKey.ACTIVE and key_id not in ring and ring:
                 problems.append(f"the active {kind} key {key_id!r} is not in the keyring")
-    unreadable = sum(n for state, n in seeds.items() if state.startswith("unreadable:"))
-    if unreadable:
-        problems.append(f"{unreadable} sealed seed(s) do not open with their key")
+    for key_id, total in sorted(used[SEED].items()):
+        bad = seeds[f"unreadable:{key_id}"]
+        if not bad:
+            continue
+        row = registry.get((SEED, key_id))
+        key_is_right = row is not None and fingerprint(rings[SEED][key_id]) == row.fingerprint
+        if bad == total and not key_is_right:
+            problems.append(f"none of the {total} seed(s) sealed under key {key_id!r} opens with it")
+        else:
+            warnings.append(f"{bad} of {total} seed(s) sealed under key {key_id!r} do not open: damaged or altered. "
+                            "Those accounts cannot pass their authenticator check until their MFA is reset")
     if seeds["plaintext"]:
         warnings.append(f"{seeds['plaintext']} TOTP seed(s) are stored in plaintext: run migrate --apply")
     old = sum(n for state, n in seeds.items() if state.startswith("enc1:"))
@@ -583,4 +597,5 @@ def inventory(open_seeds=False):
     if codes["v2:unpeppered"]:
         warnings.append(f"{codes['v2:unpeppered']} recovery code(s) were stored without a pepper")
     return {"seeds": dict(+seeds), "codes": dict(+codes), "used": {k: dict(v) for k, v in used.items()},
+            "unreadable_seeds": sum(n for state, n in seeds.items() if state.startswith("unreadable:")),
             "problems": problems, "warnings": warnings}

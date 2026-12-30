@@ -171,6 +171,12 @@ def change_route(user, email, *, second_factor):
     return ROUTE_OPERATOR
 
 
+def checked_address(email):
+    """`email` without outer space, or a ValidationError. Django's rule for
+    addresses alone also passes ones longer than the column."""
+    return RecoveryAddress._meta.get_field("email").clean((email or "").strip(), None)
+
+
 def settle_hours():
     return max(getattr(settings, "RECOVERY_ADDRESS_SETTLE_HOURS", 24), 0)
 

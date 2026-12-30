@@ -13,6 +13,11 @@
         <h1 class="ad-title">My Posts</h1>
         <p class="ad-subtitle">{{ request.user.get_full_name|default:request.user.username }}'s posts</p>
     </div>
+    <form class="ed-search" method="GET" action="{% url 'author_dashboard' %}">
+        {% if status_filter %}<input type="hidden" name="status" value="{{ status_filter }}">{% endif %}
+        <i class="bi bi-search"></i>
+        <input type="text" name="q" value="{{ query }}" placeholder="Search my posts…" aria-label="Search my posts by title">
+    </form>
     <a href="{% url 'post_create' %}" class="ad-btn-new">+ Start new draft</a>
 </div>
 
@@ -27,16 +32,16 @@
     <div class="ad-col-main">
         <div class="ad-filters">
             {% url 'author_dashboard' as au_url %}
-            <a href="{{ au_url }}" class="ad-chip{% if not status_filter %} active{% endif %}">All <span class="n">{{ counts.all }}</span></a>
-            <a href="{{ au_url }}?status=draft" class="ad-chip{% if status_filter == 'draft' %} active{% endif %}"><span class="dot" style="background:#64748B"></span>Draft <span class="n">{{ counts.draft }}</span></a>
-            <a href="{{ au_url }}?status=in_review" class="ad-chip{% if status_filter == 'in_review' %} active{% endif %}"><span class="dot" style="background:#B45309"></span>In review <span class="n">{{ counts.in_review }}</span></a>
-            <a href="{{ au_url }}?status=needs_changes" class="ad-chip{% if status_filter == 'needs_changes' %} active{% endif %}"><span class="dot" style="background:#B42318"></span>Needs changes <span class="n">{{ counts.needs_changes }}</span></a>
-            <a href="{{ au_url }}?status=published" class="ad-chip{% if status_filter == 'published' %} active{% endif %}"><span class="dot" style="background:#15803D"></span>Published <span class="n">{{ counts.published }}</span></a>
+            <a href="{{ au_url }}{% if query %}?q={{ query|urlencode }}{% endif %}" class="ad-chip{% if not status_filter %} active{% endif %}">All <span class="n">{{ counts.all }}</span></a>
+            <a href="{{ au_url }}?status=draft{% if query %}&q={{ query|urlencode }}{% endif %}" class="ad-chip{% if status_filter == 'draft' %} active{% endif %}"><span class="dot" style="background:#64748B"></span>Draft <span class="n">{{ counts.draft }}</span></a>
+            <a href="{{ au_url }}?status=in_review{% if query %}&q={{ query|urlencode }}{% endif %}" class="ad-chip{% if status_filter == 'in_review' %} active{% endif %}"><span class="dot" style="background:#B45309"></span>In review <span class="n">{{ counts.in_review }}</span></a>
+            <a href="{{ au_url }}?status=needs_changes{% if query %}&q={{ query|urlencode }}{% endif %}" class="ad-chip{% if status_filter == 'needs_changes' %} active{% endif %}"><span class="dot" style="background:#B42318"></span>Needs changes <span class="n">{{ counts.needs_changes }}</span></a>
+            <a href="{{ au_url }}?status=published{% if query %}&q={{ query|urlencode }}{% endif %}" class="ad-chip{% if status_filter == 'published' %} active{% endif %}"><span class="dot" style="background:#15803D"></span>Published <span class="n">{{ counts.published }}</span></a>
         </div>
 
         <div
             id="author-dashboard-lists"
-            hx-get="{% url 'author_dashboard_partial' %}?status={{ status_filter }}"
+            hx-get="{% url 'author_dashboard_partial' %}?status={{ status_filter|urlencode }}&q={{ query|urlencode }}"
             hx-trigger="load, every 10s"
             hx-target="#author-dashboard-lists"
             hx-swap="innerHTML"

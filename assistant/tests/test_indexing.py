@@ -119,7 +119,7 @@ class IndexPostTests(TestCase):
     def test_unpublished_post_has_its_chunks_removed(self):
         post = make_post(self.author, self.category, title='Derby day', content=words(50))
         index_post(post.id, embedder=self.embedder)
-        Post.objects.filter(pk=post.pk).update(is_published=False)
+        Post.objects.filter(pk=post.pk).update(is_published=False, status='approved')
 
         result = index_post(post.id, embedder=self.embedder)
 

@@ -49,7 +49,7 @@ class Command(BaseCommand):
             # Published posts, plus any post that still has chunks but is no
             # longer published (or was removed outside the ORM's signals).
             ids = sorted(
-                set(Post.objects.filter(is_published=True).values_list('id', flat=True))
+                set(Post.objects.published().values_list('id', flat=True))
                 | set(PostChunk.objects.values_list('post_id', flat=True).distinct())
             )
 

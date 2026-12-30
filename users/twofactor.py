@@ -24,6 +24,7 @@ from django_otp.plugins.otp_totp.models import TOTPDevice
 from django_otp.plugins.otp_static.models import StaticDevice, StaticToken
 
 from . import mfa_secrets, recovery_limits
+from .session_store import end_session
 
 TWO_FACTOR_REQUIRED_ROLES = {"admin", "editor", "author"}
 
@@ -199,31 +200,38 @@ def verify_user_code(user, code):
 
 # --- sessions -----------------------------------------------------------------
 
-def sessions_of(user):
+def sessions_of(user, include_verified=True):
     """Keys of every unexpired session logged in as `user` (sessions have no
-    user column: decoded, as users.signals.enforce_single_session does)."""
+    user column, so each one is decoded). Without `include_verified`, only
+    those that have not passed the second factor."""
     keys = []
     for session in Session.objects.filter(expire_date__gte=timezone.now()):
-        if session.get_decoded().get("_auth_user_id") == str(user.pk):
+        data = session.get_decoded()
+        if data.get("_auth_user_id") == str(user.pk) and (include_verified or DEVICE_ID_SESSION_KEY not in data):
             keys.append(session.session_key)
     return keys
 
 
-def end_sessions(user, keep_session_key=None):
+def end_sessions(user, keep_session_key=None, include_verified=True):
     """Delete every session of `user` except `keep_session_key`. Deleting
     the rows fires users.signals' post_delete receiver, which closes the
-    sockets opened with them once the transaction commits. Returns the
-    number of sessions ended."""
-    keys = [key for key in sessions_of(user) if key != keep_session_key]
-    if keys:
-        Session.objects.filter(session_key__in=keys).delete()
+    sockets opened with them once the transaction commits. Each one is ended
+    through the session store, so a session whose key is being rotated at
+    this moment ends as well. Returns the number of sessions ended."""
+    keys = [key for key in sessions_of(user, include_verified) if key != keep_session_key]
+    for key in keys:
+        end_session(key)
     return len(keys)
 
 
 def rotate_session(request):
     """New session key, same data: at every change of a session's assurance
     (password-only to OTP-verified, a factor added or replaced), so a key
-    captured before the change never carries the new authority."""
+    captured before the change never carries the new authority.
+
+    Call it inside the transaction that makes the change. If the session was
+    signed out meanwhile it raises SessionInterrupted, the change rolls back,
+    and nobody is left with recovery codes they never saw."""
     request.session.cycle_key()
 
 

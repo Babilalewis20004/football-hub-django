@@ -48,10 +48,10 @@ EVENTS = frozenset({
     # assistant (G, H)
     "assistant.handoff", "assistant.handoff_refused", "assistant.budget_refused",
     "assistant.reservation_expired", "assistant.unpriced_model", "assistant.reconcile",
-    # audit records (E)
-    "audit.prune",
+    # audit records and private conversations: retention, and what a superuser deletes (E)
+    "audit.prune", "conversation.prune", "admin.record_delete",
     # jobs and outbox (D)
-    "job.refused", "job.legacy_migrated", "outbox.failed",
+    "job.refused", "job.legacy_migrated", "outbox.failed", "outbox.unclear", "outbox.retry", "outbox.settle",
     # uploads and inputs (C)
     "upload.rejected", "request.rate_limited",
     # MFA secrets (K)

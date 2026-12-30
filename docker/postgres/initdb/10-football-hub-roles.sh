@@ -3,7 +3,11 @@
 # when it initialises an empty data directory (docker-entrypoint-initdb.d),
 # as the bootstrap superuser. It never runs against an existing cluster.
 #
-#   ${POSTGRES_USER}     superuser; used only here, at initialisation.
+#   ${POSTGRES_USER}     superuser; used only here, at initialisation. Its
+#                        password is removed at the end (W0-S2): from then on
+#                        it can sign in only on the container's own socket
+#                        (docker compose exec postgres psql), never over the
+#                        network.
 #   FH_MIGRATOR_ROLE     owns the schema: runs `migrate` (the one-shot
 #                        `migrate` service). Not a superuser.
 #   FH_APP_ROLE          the running app (web, worker): SELECT/INSERT/UPDATE/
@@ -44,4 +48,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE :"migrator" IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"app";
 ALTER DEFAULT PRIVILEGES FOR ROLE :"migrator" IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO :"app";
+ALTER ROLE CURRENT_USER PASSWORD NULL;
 SQL
