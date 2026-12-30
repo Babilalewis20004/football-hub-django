@@ -4,9 +4,11 @@ This document describes `.github/workflows/security.yml` — the automated
 security pipeline that runs on every feature-branch push, every Pull
 Request targeting `main`, and every push to `main` (including merged PRs).
 It complements, and doesn't replace, the point-in-time manual reviews in
-`SECURITY_AUDIT_2026-08-10.md`, the external penetration test of August 2026,
-the [2026-12-21 code review](security/review-2026-12-21.md), and the CSP
-notes in `docs/security/csp/`.
+`SECURITY_AUDIT_2026-08-10.md`, the author's own penetration test of an earlier
+version in August 2026, the
+[2026-12-21 code review](security/review-2026-12-21.md), and the CSP notes in
+`docs/security/csp/`. What all of them found, and what became of it, is in the
+[application security case study](case-study/application-security-case-study.md).
 
 Figures given below as a "status" are what a run found on the date named, not
 a promise about today. The results of the latest run are in GitHub Actions.
@@ -46,15 +48,17 @@ Security Pipeline (.github/workflows/security.yml)
 ├── trivy-fs                  — filesystem vulnerability + IaC/Dockerfile misconfig scan
 ├── trivy-image                — builds the Dockerfile and scans the resulting image
 ├── dast-zap                  — OWASP ZAP baseline scan against the running app
-└── security-gate             — aggregates the above into one required status check
+└── security-gate             — sums up all jobs in one result
 ```
+
+CodeQL has a workflow of its own (`codeql.yml`). It runs for pushes and pull
+requests to `main` and once a week.
 
 All jobs run in parallel and are independent — a failure in one doesn't
 block the others from reporting, which keeps feedback fast and each
 failure's cause unambiguous. `security-gate` (`needs: [...]`, `if: always()`)
-rolls every job's result into a single named check for convenience; the
-individual jobs remain visible and can also be required directly (see
-§9).
+rolls every job's result into a single named check for convenience. What a
+merge needs is decided per job, see §9.
 
 Permissions follow least privilege: the workflow-level default is
 `contents: read`; only the jobs that upload SARIF results elevate to
@@ -103,8 +107,8 @@ Permissions follow least privilege: the workflow-level default is
   exact behavior couldn't be executed on the Windows machine this pipeline
   was built on — the CLI flags are verified against Semgrep's documented,
   stable interface, and the job runs on `ubuntu-latest` in GitHub Actions
-  where Semgrep is fully supported. Review its first real run's output
-  before relying on it as a required check.
+  where Semgrep is fully supported. It runs there on every push and is a
+  required check.
 
 ## 5. Dependency scanning — pip-audit
 
@@ -232,11 +236,10 @@ rather than a static pattern in the code.
   those specific high-risk categories — not on every informational/
   low-risk finding. See `.zap/rules.tsv`'s header for exactly which rule
   IDs are covered and how they were verified.
-- **Tune after the first real run:** the starter rule set in
-  `.zap/rules.tsv` is intentionally conservative. Review the first few
-  `zap-report` artifacts for alert types this app actually surfaces and
-  expand the file from there, the same way Bandit's B105/B106 skip was
-  added only after reading every hit (§3).
+- **Extending it:** the rule set in `.zap/rules.tsv` is intentionally
+  conservative. Read the `zap-report` artifact before adding an alert type,
+  the same way Bandit's B105/B106 skip was added only after reading every
+  hit (§3).
 
 ## 8. SARIF / GitHub Security tab integration
 
@@ -276,43 +279,48 @@ that pattern (only SARIF-uploading jobs red, artifact uploads and
 severity-gate logs otherwise clean) is the signature to check for before
 assuming a real regression.
 
-## 9. Pull Request gating and required status checks
+## 9. Rules for `main` and required checks
 
-This pipeline is designed to be usable as a GitHub branch-protection
-requirement for `main`. Recommended configuration (**Settings → Branches
-→ Branch protection rules → main → Require status checks to pass**):
+`main` is protected by a GitHub ruleset named "Protect main" (state of 30
+December 2026). It applies to everybody, administrators included:
 
-| Check | Recommended | Why |
-|---|---|---|
-| `Security Pipeline Result` (the `security-gate` job) | **Required** | Single glance pass/fail; convenient minimum viable gate |
-| `Test Suite (pytest)` | **Required** | Existing test suite must stay green |
-| `Django Deployment Security Checks` | **Required** | Fails only on real `ERROR`-level Django system-check issues (see §11) |
-| `SAST - Bandit` | **Required** | Currently 0 findings; any medium+ finding should block merge |
-| `SAST - Semgrep` | **Required** (after first real run confirms the config, per §4's note) | Same reasoning |
-| `Dependency Scan - pip-audit` | **Required** | Currently 0 known vulnerabilities |
-| `Secret Scan - Gitleaks` | **Required** | Zero tolerance — any match should block merge |
-| `Filesystem Scan - Trivy` | **Required** | Currently expected clean at CRITICAL/HIGH+fixable |
-| `Container Scan - Trivy (Docker image)` | **Required** | Same |
-| `DAST - OWASP ZAP Baseline` | **Required** (after first real run confirms `.zap/rules.tsv`, per §7a's note) | Only fails on the verified high-risk alert types in `.zap/rules.tsv` |
+- no direct push, no force push and no deletion;
+- changes arrive through a pull request and are merged with a merge commit;
+- the ten checks below have to pass;
+- CodeQL must not report an open security alert of high severity or above, or
+  an error.
 
-Requiring the individual jobs (not just `security-gate`) gives clearer
-per-tool failure attribution directly in the PR checks list, at the cost
-of a longer required-checks list — either approach is valid; `security-gate`
-exists specifically so a minimal single-check setup is also an option.
+| Required check | Job |
+|---|---|
+| `Test Suite (pytest)` | `test` |
+| `Django Deployment Security Checks` | `django-security-checks` |
+| `SAST - Bandit` | `bandit` |
+| `SAST - Semgrep` | `semgrep` |
+| `Secret Scan - Gitleaks` | `gitleaks` |
+| `Filesystem Scan - Trivy` | `trivy-fs` |
+| `Container Scan - Trivy (Docker image)` | `trivy-image` |
+| `DAST - OWASP ZAP Baseline` | `dast-zap` |
+| `Analyze (python)`, `Analyze (javascript-typescript)` | the two jobs of `codeql.yml` |
 
-This workflow **never** merges, approves, or bypasses branch protection on
-its own — it only reports pass/fail. The merge decision (code review +
-these checks passing) stays entirely in GitHub's normal PR flow.
+**Not required at the moment:** `Dependency Scan - pip-audit`, and with it the
+summary `Security Pipeline Result`. Both are red because of one Pillow advisory
+without a fixed version (§5). Requiring them would block every merge, and an
+ignore entry would hide the finding. Before each merge a person therefore
+checks that pip-audit names this advisory and nothing else. Make both required
+once a fixed Pillow is installed.
+
+No approval by a second person is demanded, because the project has one
+maintainer. The workflow itself never merges anything; it only reports.
 
 ## 10. Severity and failure policy summary
 
-| Tool | Blocks merge on | Doesn't block on | Rationale |
+| Tool | Fails on | Doesn't fail on | Rationale |
 |---|---|---|---|
 | pytest | Any test failure | — | Existing suite, unmodified |
 | Django checks | `ERROR`-level system checks | `WARNING`-level | See §11 |
 | Bandit | Medium+ severity, medium+ confidence | Low severity / low confidence | Filters known test-fixture false positives |
 | Semgrep | `ERROR` severity | `WARNING`/`INFO` | Registry rulesets tier findings by real-world impact |
-| pip-audit | Any known vulnerability | — | Binary signal; no filtering needed |
+| pip-audit | Any known vulnerability | — | Binary signal; no filtering needed. Not a required check at the moment, see §9 |
 | Gitleaks | Any match | — | Binary signal; zero tolerance for secrets |
 | Trivy (fs + image) | `CRITICAL`/`HIGH` **with a fix available** | `MEDIUM`/`LOW`, or unfixed findings | Blocking on unfixable findings has no remediation path |
 | ZAP baseline (DAST) | The high-risk alert types listed in `.zap/rules.tsv` (XSS, SQLi, command injection, path traversal, RFI) | Everything else (default `WARN`/`INFO`) | Conservative, individually-verified starter set — see §7a |
@@ -326,7 +334,8 @@ adding a blanket `continue-on-error`.
 ## 11. Existing / pre-existing findings (as of 2026-08-16)
 
 These are recorded for transparency, not hidden by the pipeline's
-configuration:
+configuration. The results and the accepted risks of v1.0.0 are in the
+[assessment results](case-study/security-assessment-results.md):
 
 | Finding | Source | Status | Why it doesn't block CI |
 |---|---|---|---|

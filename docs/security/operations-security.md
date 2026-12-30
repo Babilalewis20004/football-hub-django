@@ -419,11 +419,13 @@ at most once a minute per process: alert on it.
   * workflow tokens default to read-only;
   * pip-audit gates on known vulnerabilities, and a CycloneDX SBOM of the
     production requirements is kept as a build artifact;
-  * Gitleaks scans the full history; Trivy scans the filesystem and image;
+  * Gitleaks scans the full history; Trivy scans the repository's files and
+    the application image;
   * Bandit, Semgrep and CodeQL run;
   * migration drift fails the build.
-* `.github/dependabot.yml` proposes pip, Actions and Docker updates. It never
-  auto-merges.
+* `.github/dependabot.yml` proposes updates for the pip packages, the Actions
+  and the base image in the `Dockerfile`. It never auto-merges. The images named
+  in the Compose files are not covered: update their digests by hand.
 * Images:
   * base images are pinned by digest;
   * the shipped application image contains no pip: the builder installs with
@@ -436,8 +438,8 @@ at most once a minute per process: alert on it.
     differ. The scanners look at the built image, not only at the list.
 * Repository settings outside these files are a GitHub configuration
   matter, not part of the repository:
-  * branch protection;
-  * required checks;
+  * the ruleset for `main` with its required checks
+    ([docs/security.md §9](../security.md#9-rules-for-main-and-required-checks));
   * secret-scanning push protection;
   * Dependabot alerts;
   * the default workflow permission set to read.

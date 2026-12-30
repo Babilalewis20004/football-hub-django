@@ -122,10 +122,11 @@ same image and have not been tried with this release.
 
 | Variable | Required? | Default | Purpose |
 |---|---|---|---|
-| `SECRET_KEY` | Yes (no default) | — | Django cryptographic signing key |
+| `SECRET_KEY` | Yes (no default) | — | Django cryptographic signing key. The assistant derives its hidden prompt marker and its rollout groups from it |
 | `DEBUG` | No | `False` | Debug pages. The hardened start refuses it |
 | `PRODUCTION` | No | on unless `DEBUG` is on | Expects HTTPS and makes the safe values below the defaults; an unsafe one stops the start. `docker-compose.override.yml` sets `False` for the local demo |
-| `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | Yes (no defaults) | — | PostgreSQL connection |
+| `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | Yes (no defaults) | — | PostgreSQL connection. Compose sets the user itself and takes the password from `./.secrets` |
+| `POSTGRES_DB`, `POSTGRES_USER` | With Compose | `football_blog`, `postgres` in `.env.example` | Database and bootstrap superuser that the Postgres container creates. `POSTGRES_DB` must match `DB_NAME` |
 | `ALLOWED_HOSTS` | No | `127.0.0.1,localhost` | Comma-separated host allowlist |
 | `REDIS_URL` | No | `""` (empty → in-memory channel layer) | Channels channel layer backend |
 | `SECURE_SSL_REDIRECT` | No | follows `PRODUCTION` | Force HTTPS redirect |
@@ -161,6 +162,7 @@ same image and have not been tried with this release.
 | `ASSISTANT_MONTHLY_BUDGET_USD`, `ASSISTANT_INPUT_PRICE_PER_MTOK`, `ASSISTANT_OUTPUT_PRICE_PER_MTOK` | No | `50`, `0`, `0` | Site-wide spend cap; prices override PydanticAI's price table |
 | `ASSISTANT_LINK_ALLOWED_HOSTS` | No | `""` | Extra hosts the assistant may link to |
 | `ASSISTANT_ALLOW_LOADTEST_MODEL` | No | `False` | Permits the offline `loadtest:stream` model; never enable in production |
+| `ASSISTANT_ALLOW_ZERO_PRICE` | No | `False` | Permits a model without a known price, such as a local one or the offline model. Leave it off with any paid provider |
 
 `SECRET_KEY` and the five `DB_*` variables have no defaults in code — the application will refuse to start without them. The table lists the ones that matter for a deployment; [`.env.example`](../../.env.example) documents every one.
 

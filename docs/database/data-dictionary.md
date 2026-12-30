@@ -1,6 +1,6 @@
 # Data Dictionary
 
-Flat, field-by-field reference across all project-defined models. For type/constraint detail see [schema.md](schema.md); for FK/M2M behavior see [relationships.md](relationships.md).
+Flat reference of the fields that need an explanation, model by model. Primary keys, most inherited fields and the tables for sign-in counters, recovery addresses and one-time authorisations are left out. For type/constraint detail see [schema.md](schema.md); for FK/M2M behavior see [relationships.md](relationships.md).
 
 ## `users.CustomUser`
 

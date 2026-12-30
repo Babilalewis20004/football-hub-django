@@ -2,6 +2,26 @@
 
 This is the most heavily engineered part of the codebase. Every control documented here is traced to a specific file.
 
+Why the most important ones look the way they do, with the tests behind them, is told in the [application security case study](../case-study/application-security-case-study.md).
+
+## Controls at a glance
+
+| Area | Control | Where |
+|---|---|---|
+| Authentication | Role must match the account; generic errors; no username enumeration | `users/views.py` |
+| Brute force | Lockout after 5 failures per account, longer when repeated, and after 20 per client address whatever the account; CAPTCHA after 2; wrong CAPTCHAs never count, so nobody can lock an account without guessing passwords | `users/throttle.py`, `users/security.py` |
+| 2FA | TOTP mandatory for Admin, Editor and Author, staff and superusers, enforced by middleware on every request including `/admin/`; seeds encrypted and recovery codes hashed with keys kept outside the database; a fresh code for sensitive actions | `users/twofactor.py`, `users/mfa_secrets.py`, `users/middleware.py` |
+| Sessions | DB-backed; 5-minute inactivity timeout, which background requests do not extend; single session for staff; WebSockets re-check logout, timeout and 2FA on every message and at least every 30 s, and close with `4403` | `users/middleware.py`, `chat/permissions.py`, `chat/consumers.py` |
+| Authorization | One set of rules for site, admin and WebSockets; hidden and missing objects answer the same 404; nobody approves their own text; support agents read only chats assigned to them | `blog/permissions.py`, `blog/workflow.py`, `chat/permissions.py` |
+| XSS | Auto-escaping; post HTML sanitized with nh3 in `Post.save()`, so admin and shell writes are covered too; assistant output rendered through a tag and link allowlist | `blog/models/post.py`, `assistant/guardrails.py` |
+| Uploads | Images only, limited in size and dimensions, re-encoded without metadata; an image is as visible as the post it belongs to | `core/media.py`, `blog/views/media.py` |
+| LLM | Tools scoped to published posts and the requesting user's own data, the only write being a handoff to staff that the reader confirms; prompt-leak canary; per-user rate limits, token budgets and a spend ledger that deleting conversations cannot reset | `assistant/` |
+| Abuse limits | Request sizes, search, listings, chat messages, connections, feedback, sign-ups, uploads and CSP reports are all bounded | `core/request_limits.py`, `core/ratelimit.py`, `chat/consumers.py` |
+| Logging | Separate rotating `security`, `errors`, `activity` and CSP logs per container, without tokens, links or message text; client IP never taken from `X-Forwarded-For` | `config/settings.py`, `users/security.py` |
+| Records | Account security events, sign-in attempts and AI usage can be added to but not changed or deleted by the application's own database role | `core/migrations`, `docker/postgres/` |
+| Headers | CSP (nonce-based, enforced), `X-Frame-Options: DENY`, `nosniff`, `same-origin` referrer, HttpOnly cookies; HTTPS, HSTS and Secure cookies in the hardened start | `config/settings.py` |
+| Containers | Ports on `127.0.0.1` only, the application without root rights or Linux capabilities, secrets as files per service, separate database and Redis accounts, limits on memory and processes | `docker-compose*.yml` |
+
 ## Security flow diagram
 
 ```mermaid

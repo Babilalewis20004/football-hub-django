@@ -6,20 +6,20 @@ Migrations run as the owner role; the application connects as a second role that
 
 ## Contents
 
-- [erd.md](erd.md) — Entity-Relationship Diagram (Mermaid) covering every project-defined model, plus a summary of third-party tables that exist in the schema but aren't defined in this codebase.
-- [schema.md](schema.md) — Full field-by-field table definitions, grouped by Django app, with the migration history that produced them.
+- [erd.md](erd.md) — Entity-Relationship Diagram (Mermaid) of the accounts, articles, chats and the assistant, without the tables for account security and outside messages, plus a summary of third-party tables that exist in the schema but aren't defined in this codebase.
+- [schema.md](schema.md) — Field-by-field table definitions, grouped by Django app, with the migration history that produced them. The account-recovery tables are documented on their model classes instead.
 - [relationships.md](relationships.md) — Foreign key `on_delete` behavior, many-to-many relationships, unique constraints, and the delete-cascade risks they create.
-- [data-dictionary.md](data-dictionary.md) — Flat reference of every field across every model, with defaults and behavioral notes.
+- [data-dictionary.md](data-dictionary.md) — Flat reference of the fields that need an explanation, with defaults and behavioral notes.
 
 ## Apps and their models
 
 | Django app | Models |
 |---|---|
-| `users` | `CustomUser` (custom `AUTH_USER_MODEL`), `LoginAttempt`, `LoginThrottle`, `RecoveryAddress`, `AccountSecurityGrant`, `AccountSecurityEvent`, `MfaKey`, `RecoveryCodeDigest` |
+| `users` | `CustomUser` (custom `AUTH_USER_MODEL`), `LoginAttempt`, `LoginThrottle`, `RecoveryThrottle`, `RecoveryAddress`, `AccountSecurityGrant`, `AccountSecurityEvent`, `MfaKey`, `RecoveryCodeDigest` |
 | `blog` | `Category`, `Post`, `Comment`, `Bookmark`, `Notification` |
 | `chat` | `ChatSession`, `ChatMessage` |
 | `pages` | `Feedback`, `Subscriber` |
-| `assistant` | `PostChunk`, `Conversation`, `Message`, `UsageEvent`, `UsageReservation`, `ToolCallRecord` |
+| `assistant` | `PostChunk`, `Conversation`, `Message`, `UsageEvent`, `UsageReservation` |
 | `core` | `OutboxEvent` |
 
 `config` (the Django project package) defines no models of its own.

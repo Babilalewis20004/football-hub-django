@@ -6,14 +6,18 @@ Football Hub is a Django 5.2 monolith: server-rendered templates + Bootstrap 5 +
 
 ## Contents
 
+### Application security case study
+- [case-study/application-security-case-study.md](case-study/application-security-case-study.md) — how the application was assessed, threat-modelled, corrected and tested before release v1.0.0, and what is still open
+- [case-study/security-assessment-results.md](case-study/security-assessment-results.md) — every number in it with its source and the tested version
+
 ### System design
 - [architecture/README.md](architecture/README.md) — architecture documentation index, plus architecture decisions and feature traceability
 - [architecture/system-architecture.md](architecture/system-architecture.md) — high-level component diagram and layer-by-layer explanation
 - [architecture/application-architecture.md](architecture/application-architecture.md) — internal Django structure: routing, views, forms, services, middleware, per-app breakdown
 - [architecture/security-architecture.md](architecture/security-architecture.md) — authentication, authorization, session security, application security controls
-- [architecture/deployment-architecture.md](architecture/deployment-architecture.md) — implied production topology, environment variables, dev-vs-prod differences, and current Docker setup
-- [deployment/README.md](deployment/README.md) — cloud deployment index; [deployment/aws.md](deployment/aws.md) (AWS/ECS) and [deployment/gcp.md](deployment/gcp.md) (GCP/Cloud Run) production deployment guides
-- [security.md](security.md) — DevSecOps pipeline: SAST, dependency/secret/container scanning, PR gating, and how to run the same scans locally
+- [architecture/deployment-architecture.md](architecture/deployment-architecture.md) — the two ways to start it with Docker, environment variables, database, Redis, secrets
+- [deployment/README.md](deployment/README.md) — cloud deployment index; [deployment/aws.md](deployment/aws.md) (AWS/ECS) and [deployment/gcp.md](deployment/gcp.md) (GCP/Cloud Run), written for the version of August 2026 and not tried with v1.0.0
+- [security.md](security.md) — DevSecOps pipeline: SAST, dependency/secret/container scanning, the rules for a merge, and how to run the same scans locally
 - [architecture/data-flow.md](architecture/data-flow.md) — six data flow diagrams covering auth, publishing, search, chat, Telegram, feedback/subscription
 - [architecture/authentication-flow.md](architecture/authentication-flow.md) — the complete login → lockout/CAPTCHA → 2FA → session flowchart
 - [architecture/realtime-chat-flow.md](architecture/realtime-chat-flow.md) — Django Channels architecture with sequence diagrams
@@ -69,7 +73,7 @@ This table records what the original documentation pass found; items marked *Res
 
 ## Validation performed
 
-This is the record of the run on 2026-12-21, after the fixes of that day's code review. Later runs are in GitHub Actions.
+This is the record of the run on 2026-12-21, after the fixes of that day's code review. The results for v1.0.0, with 1,369 tests, are in [case-study/security-assessment-results.md](case-study/security-assessment-results.md#4-tests-and-checks); later runs are in GitHub Actions.
 
 ```text
 python manage.py check                        → 0 errors, 1 warning (ckeditor.W001, see issue #12)
